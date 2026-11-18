@@ -113,7 +113,12 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     name: "pinPlugin",
     signature: "await pinPlugin(id, version?)",
     summary:
-      "Stop automatic updates for a plugin, optionally switching an official plugin to a version first; unpinPlugin(id) undoes it.",
+      "Stop automatic updates for a plugin, optionally switching an official plugin to a version first.",
+  },
+  {
+    name: "unpinPlugin",
+    signature: "await unpinPlugin(id)",
+    summary: "Let a pinned official plugin update automatically again.",
   },
   {
     name: "rollbackPlugin",

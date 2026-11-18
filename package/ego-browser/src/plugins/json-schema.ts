@@ -178,13 +178,15 @@ function visit(
         }
         continue;
       }
-      out[name] = visit(
+      const checked = visit(
         propertySchema,
         value[name],
         propertyPath,
         issues,
         applyDefaults,
       );
+      // Without defaults validation is read-only: results may be frozen.
+      if (applyDefaults) out[name] = checked;
     }
     if (schema.additionalProperties !== undefined) {
       for (const name of Object.keys(value)) {
@@ -198,13 +200,14 @@ function visit(
               : "is not allowed",
           });
         } else if (typeof schema.additionalProperties === "object") {
-          out[name] = visit(
+          const checked = visit(
             schema.additionalProperties,
             value[name],
             `${path}.${name}`,
             issues,
             applyDefaults,
           );
+          if (applyDefaults) out[name] = checked;
         }
       }
     }

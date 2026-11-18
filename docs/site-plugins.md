@@ -51,11 +51,11 @@ its own code.
 
 ## Sources and precedence
 
-| Source                  | Location                                           | Updates                            |
-| ----------------------- | -------------------------------------------------- | ---------------------------------- |
-| Local                   | `~/.ego-browser/plugins/local/<dir>/`              | Loaded as-is, reloaded when edited |
-| Installed               | `~/.ego-browser/plugins/installed/<id>/<version>/` | See below                          |
-| Official, not installed | Official index                                     | Installed silently on first use    |
+| Source                  | Location                                                  | Updates                            |
+| ----------------------- | --------------------------------------------------------- | ---------------------------------- |
+| Local                   | `~/.ego-browser/plugins/local/<dir>/`                     | Loaded as-is, reloaded when edited |
+| Installed               | `~/.ego-browser/plugins/installed/<id>/<version>+<hash>/` | See below                          |
+| Official, not installed | Official index                                            | Installed silently on first use    |
 
 A plugin id resolves to the local copy first, then the installed version, then
 the official index. A third-party plugin cannot use an official id.
@@ -104,7 +104,7 @@ permission prompt. Safety comes from the source:
 ```text
 ~/.ego-browser/plugins/            EGO_BROWSER_PLUGIN_HOME overrides
   package.json                     {"type":"module"} for .js entries
-  installed/<id>/<version>/        active and previous versions
+  installed/<id>/<version>+<hash>/ active and previous versions
   local/<dir>/                     local plugins
   lock.json                        active version, source, origin, integrity, pin
   index-cache.json                 last network index and fetch time

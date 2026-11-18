@@ -167,11 +167,15 @@ async function ensureOfficialCurrent(
   const version = installed.manifest.version;
   const revocation = revocationFor(catalog, id, version, installed.integrity);
   const pinned = Boolean(installed.lock?.pinned);
+  const intact = isIntact(installed);
+  // Pinning stops updates, not repair: modified files of a pinned version are
+  // restored from that exact version.
   const replacement =
     revocation || !pinned
       ? pickOfficialVersion(catalog, id, { sameMajorAs: version })
-      : undefined;
-  const intact = isIntact(installed);
+      : intact
+        ? undefined
+        : pickOfficialVersion(catalog, id, { exact: version });
   if (
     replacement &&
     (revocation || !intact || compareVersions(replacement.version, version) > 0)
@@ -248,7 +252,11 @@ function isIntact(plugin: ResolvedPlugin): boolean {
   try {
     return (
       bundleIntegrity(
-        readInstalledBundle(plugin.manifest.id, plugin.manifest.version),
+        readInstalledBundle(
+          plugin.manifest.id,
+          plugin.manifest.version,
+          plugin.integrity,
+        ),
       ) === plugin.integrity
     );
   } catch {

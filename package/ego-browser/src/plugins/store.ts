@@ -367,8 +367,26 @@ export type ResolvedPlugin = {
   lock?: LockEntry;
 };
 
-export function installedVersionDir(id: string, version: string): string {
-  return join(pluginPaths().installed, id, version);
+/**
+ * Directory of one installed bundle. The name includes a prefix of the
+ * integrity hash: Node caches ES modules by URL for the life of the process,
+ * so a reinstall with the same version but different files must land at a new
+ * path for its entry and shared modules to load fresh.
+ */
+export function installedVersionDir(
+  id: string,
+  version: string,
+  integrity: string,
+): string {
+  return join(
+    pluginPaths().installed,
+    id,
+    installedDirName(version, integrity),
+  );
+}
+
+function installedDirName(version: string, integrity: string): string {
+  return `${version}+${integrity.replace(/^sha256-/, "").slice(0, 16)}`;
 }
 
 /** Install a bundle as the active version of its plugin. */
@@ -383,7 +401,7 @@ export function installBundle(
   ensureHome();
   const { id, version } = bundle.manifest;
   const integrity = bundleIntegrity(bundle);
-  const target = installedVersionDir(id, version);
+  const target = installedVersionDir(id, version, integrity);
   const staging = `${target}.staging-${process.pid}-${Date.now()}`;
   rmSync(staging, { recursive: true, force: true });
   for (const [path, content] of Object.entries(bundle.files)) {
@@ -421,7 +439,11 @@ export function installBundle(
   if (!entry.previous) delete entry.previous;
   lock.plugins[id] = entry;
   writeLock(lock);
-  pruneVersions(id, [version, entry.previous?.version]);
+  pruneVersions(id, [
+    installedDirName(version, integrity),
+    entry.previous &&
+      installedDirName(entry.previous.version, entry.previous.integrity),
+  ]);
   return entry;
 }
 
@@ -456,14 +478,18 @@ export function removeInstalled(id: string): boolean {
 }
 
 /** Read an installed version back as a bundle to verify its integrity. */
-export function readInstalledBundle(id: string, version: string): PluginBundle {
-  return bundleFromDirectory(installedVersionDir(id, version));
+export function readInstalledBundle(
+  id: string,
+  version: string,
+  integrity: string,
+): PluginBundle {
+  return bundleFromDirectory(installedVersionDir(id, version, integrity));
 }
 
 export function resolveInstalled(id: string): ResolvedPlugin | undefined {
   const entry = readLock().plugins[id];
   if (!entry) return undefined;
-  const dir = installedVersionDir(id, entry.version);
+  const dir = installedVersionDir(id, entry.version, entry.integrity);
   const manifest = readJsonFile<unknown>(join(dir, MANIFEST_FILE));
   if (!manifest) return undefined;
   return {

@@ -212,7 +212,7 @@ export async function updatePlugin(id?: string) {
       if (entry.source === "official") {
         const latest = pickOfficialVersion(catalog, pluginId);
         const broken = !existsSync(
-          installedVersionDir(pluginId, entry.version),
+          installedVersionDir(pluginId, entry.version, entry.integrity),
         );
         if (
           !latest ||
@@ -344,7 +344,10 @@ export async function rollbackPlugin(id: string): Promise<PluginInfo> {
       plugin: id,
     });
   const previous = entry.previous;
-  if (!previous || !existsSync(installedVersionDir(id, previous.version))) {
+  if (
+    !previous ||
+    !existsSync(installedVersionDir(id, previous.version, previous.integrity))
+  ) {
     throw new PluginError(
       "PLUGIN_NOT_FOUND",
       `${id} has no previous version to roll back to`,

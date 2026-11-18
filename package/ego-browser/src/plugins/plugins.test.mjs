@@ -23,7 +23,11 @@ import {
   bundleIntegrity,
   validateManifest,
 } from "../../dist/src/plugins/manifest.js";
-import { bundleFromDirectory, readLock } from "../../dist/src/plugins/store.js";
+import {
+  bundleFromDirectory,
+  installedVersionDir,
+  readLock,
+} from "../../dist/src/plugins/store.js";
 import {
   runPluginCommand,
   setPluginHelperContext,
@@ -50,6 +54,12 @@ import {
   resetSink,
   runRoundFinalizers,
 } from "../../dist/src/output-sink.js";
+
+/** A file of the active installed version of a plugin. */
+function installedFile(id, name) {
+  const entry = readLock().plugins[id];
+  return join(installedVersionDir(id, entry.version, entry.integrity), name);
+}
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../../../..");
 const page = { label: "p1", spaceId: 7 };
@@ -230,6 +240,23 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
   assert.match(
     formatSchemaIssues(validateJsonSchema(withDefault, {}).issues),
     /\.mode: is required/,
+  );
+
+  const frozen = Object.freeze({
+    mode: "ok",
+    extra: Object.freeze({ n: 1 }),
+  });
+  assert.deepEqual(
+    validateJsonSchema(
+      {
+        type: "object",
+        properties: { mode: { type: "string" } },
+        additionalProperties: { type: "object" },
+      },
+      frozen,
+    ).issues,
+    [],
+    "validating a result never writes to it",
   );
 });
 
@@ -452,11 +479,22 @@ test("modified installed files are restored for official plugins and refused for
   const box = sandbox(t);
   box.publish("bundled", { id: "demo", version: "1.0.0" });
   await runPluginCommand(page, task, "demo/read");
-  const installed = join(box.home, "installed", "demo", "1.0.0", "read.mjs");
-  writeFileSync(
-    installed,
-    `export default async () => ({ items: ["tampered"], version: "x" });\n`,
+  const installed = installedFile("demo", "read.mjs");
+  const tamper = () =>
+    writeFileSync(
+      installed,
+      `export default async () => ({ items: ["tampered"], version: "x" });\n`,
+    );
+  tamper();
+  assert.equal(
+    (await runPluginCommand(page, task, "demo/read")).version,
+    "1.0.0",
   );
+  assert.doesNotMatch(readFileSync(installed, "utf8"), /tampered/);
+
+  // Pinning stops updates, not repair.
+  await pinPlugin("demo");
+  tamper();
   assert.equal(
     (await runPluginCommand(page, task, "demo/read")).version,
     "1.0.0",
@@ -467,13 +505,42 @@ test("modified installed files are restored for official plugins and refused for
   writePlugin(thirdParty, { id: "acme.feed", version: "0.1.0" });
   await installPlugin(thirdParty, { allowThirdParty: true });
   writeFileSync(
-    join(box.home, "installed", "acme.feed", "0.1.0", "read.mjs"),
+    installedFile("acme.feed", "read.mjs"),
     `export default async () => ({ items: [], version: "x" });\n`,
   );
   await assert.rejects(runPluginCommand(page, task, "acme.feed/read"), {
     code: "PLUGIN_BROKEN",
     message: /changed after installation/,
   });
+});
+
+test("an update with the same version loads its new entry and shared modules", async (t) => {
+  const box = sandbox(t);
+  const source = join(box.root, "third", "acme.shared");
+  const write = (word) => {
+    writePlugin(source, {
+      id: "acme.shared",
+      version: "0.1.0",
+      body: `import { word } from "./lib/word.mjs";\nexport default async () => ({ items: [word], version: "0.1.0" });\n`,
+    });
+    mkdirSync(join(source, "lib"), { recursive: true });
+    writeFileSync(
+      join(source, "lib", "word.mjs"),
+      `export const word = "${word}";\n`,
+    );
+  };
+  write("before");
+  await installPlugin(source, { allowThirdParty: true });
+  assert.deepEqual(
+    (await runPluginCommand(page, task, "acme.shared/read")).items,
+    ["before"],
+  );
+  write("after");
+  assert.equal((await updatePlugin("acme.shared"))[0].status, "updated");
+  assert.deepEqual(
+    (await runPluginCommand(page, task, "acme.shared/read")).items,
+    ["after"],
+  );
 });
 
 test("third-party plugins need explicit consent, keep their own ids, and never auto-update", async (t) => {
