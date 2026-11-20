@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign in | Expenses (staging)</title>
+    <style>
+      body { font: 16px/1.5 system-ui, sans-serif; max-width: 360px; margin: 64px auto; padding: 0 16px; }
+      .env { display: inline-block; padding: 2px 8px; border-radius: 6px; background: #fff3cd; font-size: 13px; }
+      label { display: block; margin-top: 12px; font-size: 14px; }
+      input { width: 100%; box-sizing: border-box; padding: 8px; font: inherit; }
+      button { margin-top: 16px; padding: 8px 16px; font: inherit; }
+      .error { color: #b00020; }
+    </style>
+  </head>
+  <body>
+    <span class="env">Staging</span>
+    <h1>Sign in to Expenses</h1>
+    <!--ERROR-->
+    <form method="post" action="/login">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="username" required />
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required />
+      <button type="submit">Sign in</button>
+    </form>
+  </body>
+</html>

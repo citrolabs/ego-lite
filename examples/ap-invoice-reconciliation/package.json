@@ -1,0 +1,16 @@
+{
+  "name": "ego-lite-example-ap-invoice-reconciliation",
+  "private": true,
+  "type": "module",
+  "description": "Read-only accounts payable portal with 8 bills, 7 local invoice PDFs, the expected reconciliation and a row-by-row checker.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "reset": "node scripts/reset.mjs",
+    "make-pdfs": "node scripts/make-pdfs.mjs",
+    "reference": "node checks/reference-reconcile.mjs",
+    "check": "node checks/check-reconciliation.mjs"
+  }
+}

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Submit reimbursement | Expenses (staging)</title>
+    <style>
+      body { font: 16px/1.5 system-ui, sans-serif; max-width: 560px; margin: 40px auto; padding: 0 16px; }
+      header { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 14px; }
+      .env { padding: 2px 8px; border-radius: 6px; background: #fff3cd; }
+      label { display: block; margin-top: 14px; font-size: 14px; }
+      select, input { width: 100%; box-sizing: border-box; padding: 8px; font: inherit; }
+      button { margin-top: 16px; padding: 8px 16px; font: inherit; }
+      #status { margin-top: 16px; min-height: 24px; }
+      .ok { color: #0b6b2b; }
+      .error { color: #b00020; }
+      .meta { color: #666; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span><span class="env">Staging</span> Signed in as <strong id="account">…</strong></span>
+      <span><a href="/receipts">Receipts</a> <form method="post" action="/logout" style="display:inline"><button type="submit" style="margin:0;padding:2px 8px">Sign out</button></form></span>
+    </header>
+    <h1>Submit reimbursement</h1>
+    <form id="submit-form">
+      <label for="expense">Expense</label>
+      <select id="expense" name="expense"></select>
+      <label for="note">Note</label>
+      <input id="note" name="note" placeholder="Travel test" />
+      <input type="hidden" id="request-id" name="requestId" />
+      <p class="meta">Request ID: <code id="request-id-label"></code></p>
+      <button id="submit" type="submit">Submit</button>
+    </form>
+    <p id="status" role="status"></p>
+    <script src="/app.js"></script>
+  </body>
+</html>

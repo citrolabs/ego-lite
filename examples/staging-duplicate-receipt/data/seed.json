@@ -1,0 +1,25 @@
+{
+  "account": {
+    "email": "alpha@practice.test",
+    "password": "practice-alpha",
+    "displayName": "Alpha Travel Desk (practice)"
+  },
+  "expenses": [
+    {
+      "id": "EXP-017",
+      "employee": "Jordan Lee",
+      "category": "Travel",
+      "amount": 86.4,
+      "currency": "USD"
+    },
+    {
+      "id": "EXP-018",
+      "employee": "Jordan Lee",
+      "category": "Meals",
+      "amount": 42.1,
+      "currency": "USD"
+    }
+  ],
+  "receipts": [],
+  "nextReceiptNumber": 1
+}

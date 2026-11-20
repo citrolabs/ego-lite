@@ -1,0 +1,9 @@
+invoice_id,portal_amount,pdf_amount,currency,file_path,result
+INV-001,48.00,48.00,USD,invoices/INV-001.pdf,matched
+INV-002,72.00,72.00,USD,invoices/INV-002.pdf,matched
+INV-003,166.00,166.00,USD,invoices/INV-003.pdf,matched
+INV-004,95.00,95.00,USD,invoices/INV-004.pdf,matched
+INV-005,219.00,219.00,USD,invoices/INV-005.pdf,matched
+INV-006,36.00,36.00,USD,invoices/INV-006.pdf,matched
+INV-007,64.00,,USD,,missing_file
+INV-008,104.00,140.00,USD,invoices/INV-008.pdf,amount_mismatch

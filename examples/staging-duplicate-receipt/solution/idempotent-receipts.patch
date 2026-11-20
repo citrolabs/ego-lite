@@ -1,0 +1,17 @@
+diff --git a/app/receipts.mjs b/app/receipts.mjs
+index 6788d16..09e4e85 100644
+--- a/app/receipts.mjs
++++ b/app/receipts.mjs
+@@ -26,6 +26,12 @@ export function submitExpense(state, { expenseId, requestId, note }) {
+     throw new SubmitError("note_required", "A note is required");
+   }
+ 
++  // One request, one receipt: a repeated request returns the stored receipt.
++  const existing = state.receipts.find((item) => item.requestId === requestId);
++  if (existing) {
++    return { receipt: existing, duplicate: true };
++  }
++
+   const receipt = {
+     receiptId: `RCPT-${String(state.nextReceiptNumber).padStart(4, "0")}`,
+     expenseId,

@@ -1,0 +1,4 @@
+# Runtime state created by `npm run reset` and the server
+data/state.json
+data/submit-log.jsonl
+data/sessions.json

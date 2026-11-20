@@ -1,0 +1,15 @@
+{
+  "name": "ego-lite-example-staging-duplicate-receipt",
+  "private": true,
+  "type": "module",
+  "description": "Practice staging site with a duplicate-receipt bug, plus checks that read the stored receipts.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node --watch server.mjs",
+    "reset": "node scripts/reset.mjs",
+    "test": "node --test \"checks/*.test.mjs\"",
+    "accept": "node checks/acceptance.mjs"
+  }
+}

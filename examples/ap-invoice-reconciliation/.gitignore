@@ -1,0 +1,4 @@
+# Runtime files created by the portal and the checks
+data/audit.json
+data/sessions.json
+/reconciliation.csv

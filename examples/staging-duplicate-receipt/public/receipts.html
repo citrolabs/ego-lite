@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Receipts | Expenses (staging)</title>
+    <style>
+      body { font: 15px/1.5 system-ui, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 16px; }
+      table { width: 100%; border-collapse: collapse; }
+      th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #ddd; }
+      .env { padding: 2px 8px; border-radius: 6px; background: #fff3cd; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <p><span class="env">Staging</span> <a href="/">Back to the form</a></p>
+    <h1>Receipts (<span id="receipt-count">{{COUNT}}</span>)</h1>
+    <table>
+      <thead><tr><th>Receipt</th><th>Expense</th><th>Request ID</th><th>Note</th><th>Amount</th><th>Created</th></tr></thead>
+      <tbody>{{ROWS}}</tbody>
+    </table>
+  </body>
+</html>

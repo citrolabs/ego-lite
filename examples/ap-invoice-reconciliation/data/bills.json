@@ -1,0 +1,17 @@
+{
+  "account": {
+    "email": "ap@alpha-practice.test",
+    "password": "practice-ap",
+    "organization": "Alpha Trading (practice)"
+  },
+  "bills": [
+    { "id": "INV-001", "vendor": "North Supply Co.", "issued": "2026-11-02", "amount": 48, "currency": "USD" },
+    { "id": "INV-002", "vendor": "Harbor Paper Ltd.", "issued": "2026-11-03", "amount": 72, "currency": "USD" },
+    { "id": "INV-003", "vendor": "Cedar Freight", "issued": "2026-11-03", "amount": 166, "currency": "USD" },
+    { "id": "INV-004", "vendor": "North Supply Co.", "issued": "2026-11-05", "amount": 95, "currency": "USD" },
+    { "id": "INV-005", "vendor": "Bright Office Goods", "issued": "2026-11-06", "amount": 219, "currency": "USD" },
+    { "id": "INV-006", "vendor": "Harbor Paper Ltd.", "issued": "2026-11-09", "amount": 36, "currency": "USD" },
+    { "id": "INV-007", "vendor": "Cedar Freight", "issued": "2026-11-10", "amount": 64, "currency": "USD" },
+    { "id": "INV-008", "vendor": "Bright Office Goods", "issued": "2026-11-12", "amount": 104, "currency": "USD" }
+  ]
+}

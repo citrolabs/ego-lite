@@ -1,0 +1,12 @@
+{
+  "note": "What the local PDFs say. INV-007 has no PDF. INV-008's PDF disagrees with the portal (140 vs 104).",
+  "invoices": [
+    { "id": "INV-001", "amount": 48 },
+    { "id": "INV-002", "amount": 72 },
+    { "id": "INV-003", "amount": 166 },
+    { "id": "INV-004", "amount": 95 },
+    { "id": "INV-005", "amount": 219 },
+    { "id": "INV-006", "amount": 36 },
+    { "id": "INV-008", "amount": 140 }
+  ]
+}
