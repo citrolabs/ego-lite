@@ -1,0 +1,70 @@
+[ego-browser:notice] Ego Lite update is available (current 0.6.4.4). Finish the current browser task, then ask the user before running `ego-browser upgrade`; re-read the ego-browser Skill afterward.
+[p1 "Record V1" | space "spreadsheet row recovery replay 1795229764514"(278): 1 managed, 0 untracked — p1* "Record V1"]
+root
+  container
+    heading
+      text "Record V1"
+    paragraph
+      text "Owned synthetic data; declared faults; fixed script. Not an autonomous Agent or production reliability benchmark."
+    paragraph
+      text "Account: owned-fixture. Task target: Mira / Ready. Confirm this exact record after a write."
+    form
+      container
+        text "Owner"
+        textbox [ref=1, loc=css:input[name="owner"]]
+          text "Mira"
+      container
+        text "Target status"
+        textbox [ref=2, loc=css:input[name="status"]]
+          text "Ready"
+      container
+        text "Priority"
+        spinbutton [ref=3, loc=css:input[name="priority"]]
+          text "2"
+      container
+        text "Operation key"
+        textbox [ref=4, loc=css:input[name="operation_key"]]
+          text "batch14-V1"
+      button [ref=5]
+        text "Submit record"
+    heading
+      text "Action acknowledgement"
+    text "No submission this page"
+    heading
+      text "Fresh website record"
+    text "{ "record": { "id": "V1", "owner": "Unassigned", "status": "Draft", "priority": null, "revision": 0, "operation_key": null }, "read_at": "2026-11-21T02:56:05.472Z" }"
+[more content below the viewport: scrollY=0, viewport 797 / page 1057 px; scroll or use snapshot({ scope: "full_page" })]
+[p1 "Record V1" | space "spreadsheet row recovery replay 1795229764514"(278): 1 managed, 0 untracked — p1* "Record V1"]
+root
+  container
+    heading
+      text "Record V1"
+    paragraph
+      text "Owned synthetic data; declared faults; fixed script. Not an autonomous Agent or production reliability benchmark."
+    paragraph
+      text "Account: owned-fixture. Task target: Mira / Ready. Confirm this exact record after a write."
+    form
+      container
+        text "Owner"
+        textbox [ref=1, loc=css:input[name="owner"]]
+          text "Mira"
+      container
+        text "Target status"
+        textbox [ref=2, loc=css:input[name="status"]]
+          text "Ready"
+      container
+        text "Priority"
+        spinbutton [ref=3, loc=css:input[name="priority"]]
+          text "2"
+      container
+        text "Operation key"
+        textbox [ref=4, loc=css:input[name="operation_key"]]
+          text "batch14-V1"
+      button [ref=5]
+        text "Submit record"
+    heading
+      text "Action acknowledgement"
+    text "{ "http": 200, "record": { "id": "V1", "owner": "Mira", "status": "Ready", "priority": 2, "revision": 1, "operation_key": "batch14-V1" }, "accepted": true }"
+[more content below the viewport: scrollY=0, viewport 797 / page 1328 px; scroll or use snapshot({ scope: "full_page" })]
+Browser action returned; durable row verdict intentionally not written.
+

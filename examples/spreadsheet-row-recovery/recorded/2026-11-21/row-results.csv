@@ -1,0 +1,5 @@
+row,record,input,website_now,submit_priorities,accepted_writes,verdict
+"R1","V1","Mira / Ready / priority 2","Mira / Ready / priority 2 / revision 1","2","1","verified_after_interruption"
+"R2","V2","Mira / Ready / priority 2","Mira / Ready / priority 2 / revision 1","","0","verified_preexisting"
+"R3","V3","Mira / Ready / priority 0","Mira / Ready / priority 2 / revision 1","0 2","1","verified_after_correction"
+"R4","V4","Mira / Ready / priority 2","Mira / Pending approval / priority 2 / revision 1","2","1","pending_approval"

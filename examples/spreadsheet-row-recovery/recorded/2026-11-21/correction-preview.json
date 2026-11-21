@@ -1,0 +1,16 @@
+{
+  "at": "2026-11-21T02:56:09.426Z",
+  "record": "V3",
+  "before": {
+    "priority": 0
+  },
+  "after": {
+    "priority": 2
+  },
+  "source": "Declared fixed-fixture plan, not a live human approval",
+  "excluded": [
+    "V1",
+    "V2",
+    "V4"
+  ]
+}

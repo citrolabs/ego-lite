@@ -1,0 +1,142 @@
+{
+  "records": {
+    "V1": {
+      "id": "V1",
+      "owner": "Mira",
+      "status": "Ready",
+      "priority": 2,
+      "revision": 1,
+      "operation_key": "batch14-V1"
+    },
+    "V2": {
+      "id": "V2",
+      "owner": "Mira",
+      "status": "Ready",
+      "priority": 2,
+      "revision": 1,
+      "operation_key": "seed-v2"
+    },
+    "V3": {
+      "id": "V3",
+      "owner": "Mira",
+      "status": "Ready",
+      "priority": 2,
+      "revision": 1,
+      "operation_key": "batch14-V3"
+    },
+    "V4": {
+      "id": "V4",
+      "owner": "Mira",
+      "status": "Pending approval",
+      "priority": 2,
+      "revision": 1,
+      "operation_key": "batch14-V4"
+    }
+  },
+  "events": [
+    {
+      "n": 1,
+      "at": "2026-11-21T02:56:05.081Z",
+      "type": "declared_preexisting_seed",
+      "id": "V2"
+    },
+    {
+      "n": 2,
+      "at": "2026-11-21T02:56:05.692Z",
+      "type": "submit_attempt",
+      "id": "V1",
+      "input": {
+        "owner": "Mira",
+        "status": "Ready",
+        "priority": 2,
+        "operation_key": "batch14-V1"
+      }
+    },
+    {
+      "n": 3,
+      "at": "2026-11-21T02:56:05.692Z",
+      "type": "accepted_write",
+      "id": "V1",
+      "record": {
+        "id": "V1",
+        "owner": "Mira",
+        "status": "Ready",
+        "priority": 2,
+        "revision": 1,
+        "operation_key": "batch14-V1"
+      }
+    },
+    {
+      "n": 4,
+      "at": "2026-11-21T02:56:07.738Z",
+      "type": "submit_attempt",
+      "id": "V3",
+      "input": {
+        "owner": "Mira",
+        "status": "Ready",
+        "priority": 0,
+        "operation_key": "batch14-V3"
+      }
+    },
+    {
+      "n": 5,
+      "at": "2026-11-21T02:56:07.739Z",
+      "type": "validation_rejected",
+      "id": "V3",
+      "reason": "priority must be 1, 2 or 3",
+      "writes": 0
+    },
+    {
+      "n": 6,
+      "at": "2026-11-21T02:56:09.088Z",
+      "type": "submit_attempt",
+      "id": "V4",
+      "input": {
+        "owner": "Mira",
+        "status": "Ready",
+        "priority": 2,
+        "operation_key": "batch14-V4"
+      }
+    },
+    {
+      "n": 7,
+      "at": "2026-11-21T02:56:09.088Z",
+      "type": "accepted_write",
+      "id": "V4",
+      "record": {
+        "id": "V4",
+        "owner": "Mira",
+        "status": "Pending approval",
+        "priority": 2,
+        "revision": 1,
+        "operation_key": "batch14-V4"
+      }
+    },
+    {
+      "n": 8,
+      "at": "2026-11-21T02:56:10.590Z",
+      "type": "submit_attempt",
+      "id": "V3",
+      "input": {
+        "owner": "Mira",
+        "status": "Ready",
+        "priority": 2,
+        "operation_key": "batch14-V3"
+      }
+    },
+    {
+      "n": 9,
+      "at": "2026-11-21T02:56:10.590Z",
+      "type": "accepted_write",
+      "id": "V3",
+      "record": {
+        "id": "V3",
+        "owner": "Mira",
+        "status": "Ready",
+        "priority": 2,
+        "revision": 1,
+        "operation_key": "batch14-V3"
+      }
+    }
+  ]
+}

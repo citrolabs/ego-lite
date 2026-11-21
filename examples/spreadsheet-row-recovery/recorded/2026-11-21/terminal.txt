@@ -1,0 +1,36 @@
+
+$ ego-browser nodejs -e 'taskSpace(...)'
+SPACE_ID=278
+date: 2026-11-21T02:56:04Z
+os: Darwin 25.6.0 arm64
+ego-browser: ego-browser 0.6.4.4   chromium 158.0.8127.37   node v26.13.0 
+node: v22.22.2
+python (make-input, interrupt-worker): Python 3.15.0, openpyxl 3.1.5
+python (batch-worker): Python 3.9.6
+
+$ python3 make-input.py
+4 workbook rows verified
+exit 0
+
+$ node batch-server.mjs &
+Owned durable batch fixture on 8814
+
+$ python3 interrupt-worker.py
+{"at": "2026-11-21T02:56:05.866060+00:00", "pid": 68595, "command": ["/usr/bin/python3", "<run-folder>/batch-worker.py"], "signal": "SIGKILL", "return_code": -9, "barrier": {"pid": 68595, "browser_command_exit": 0, "stage": "after returned browser submit; before durable row verdict"}, "website_record": {"id": "V1", "owner": "Mira", "status": "Ready", "priority": 2, "revision": 1, "operation_key": "batch14-V1"}, "journal_verdict": "in_flight", "browser_action_completed_before_process_kill": true, "server_restarted": false, "limitation": "Runner interruption after browser action returned, not a network-timeout or server-crash experiment."}
+exit 0
+
+$ ego-browser nodejs < resume-batch.mjs
+RETRY_MANIFEST [ 'V3' ]
+{ submit_attempts: 4, accepted_writes: 3, preexisting_seeds: 1, rejections: 1, duplicate_submits: 0, verified_rows: 3, pending_rows: 1 }
+exit 0 (full output in resume-batch.txt)
+
+$ node checks/check-results.mjs <run-folder>
+R1  V1  input: Mira / Ready / priority 2      website now: Mira / Ready / priority 2 / revision 1           submits at priority [2]    verified_after_interruption
+R2  V2  input: Mira / Ready / priority 2      website now: Mira / Ready / priority 2 / revision 1           submits at priority []     verified_preexisting
+R3  V3  input: Mira / Ready / priority 0      website now: Mira / Ready / priority 2 / revision 1           submits at priority [0,2]  verified_after_correction
+R4  V4  input: Mira / Ready / priority 2      website now: Mira / Pending approval / priority 2 / revision 1 submits at priority [2]    pending_approval
+Totals: 4 submit attempts, 3 accepted writes, 1 preexisting seed, 1 no-write rejection, 0 duplicate submits, 3 verified rows, 1 pending row
+Retry list after the interruption: V3. V4 stays Pending approval.
+PASS  all checks
+exit 0
+TaskSpace 278 finished. Results: <run-folder>

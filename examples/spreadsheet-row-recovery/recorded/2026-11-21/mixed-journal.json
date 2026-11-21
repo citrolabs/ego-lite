@@ -1,0 +1,208 @@
+{
+  "rows": [
+    {
+      "row": "R1",
+      "record": "V1",
+      "owner": "Mira",
+      "target_status": "Ready",
+      "priority": 2,
+      "condition": "Runner interrupted after submit, before durable row result",
+      "verdict": "verified_after_interruption",
+      "actual": {
+        "id": "V1",
+        "owner": "Mira",
+        "status": "Ready",
+        "priority": 2,
+        "revision": 1,
+        "operation_key": "batch14-V1"
+      },
+      "checked_at": "2026-11-21T02:56:06.429Z",
+      "operation_key": "batch14-V1",
+      "intent_saved_at": "2026-11-21T02:56:05.438Z",
+      "proof": {
+        "ui": {
+          "record": {
+            "id": "V1",
+            "owner": "Mira",
+            "status": "Ready",
+            "priority": 2,
+            "revision": 1,
+            "operation_key": "batch14-V1"
+          },
+          "read_at": "2026-11-21T02:56:06.329Z"
+        },
+        "authority": {
+          "record": {
+            "id": "V1",
+            "owner": "Mira",
+            "status": "Ready",
+            "priority": 2,
+            "revision": 1,
+            "operation_key": "batch14-V1"
+          },
+          "read_at": "2026-11-21T02:56:06.424Z"
+        },
+        "checked_at": "2026-11-21T02:56:06.429Z"
+      },
+      "resubmitted": false
+    },
+    {
+      "row": "R2",
+      "record": "V2",
+      "owner": "Mira",
+      "target_status": "Ready",
+      "priority": 2,
+      "condition": "Matching record already exists on website",
+      "verdict": "verified_preexisting",
+      "actual": {
+        "id": "V2",
+        "owner": "Mira",
+        "status": "Ready",
+        "priority": 2,
+        "revision": 1,
+        "operation_key": "seed-v2"
+      },
+      "checked_at": "2026-11-21T02:56:06.534Z",
+      "proof": {
+        "ui": {
+          "record": {
+            "id": "V2",
+            "owner": "Mira",
+            "status": "Ready",
+            "priority": 2,
+            "revision": 1,
+            "operation_key": "seed-v2"
+          },
+          "read_at": "2026-11-21T02:56:06.468Z"
+        },
+        "authority": {
+          "record": {
+            "id": "V2",
+            "owner": "Mira",
+            "status": "Ready",
+            "priority": 2,
+            "revision": 1,
+            "operation_key": "seed-v2"
+          },
+          "read_at": "2026-11-21T02:56:06.534Z"
+        },
+        "checked_at": "2026-11-21T02:56:06.534Z"
+      },
+      "resubmitted": false
+    },
+    {
+      "row": "R3",
+      "record": "V3",
+      "owner": "Mira",
+      "target_status": "Ready",
+      "priority": 0,
+      "condition": "Priority0 rejected; declared correction to2 before retry",
+      "verdict": "rejected_no_write",
+      "actual": {
+        "id": "V3",
+        "owner": "Unassigned",
+        "status": "Draft",
+        "priority": null,
+        "revision": 0,
+        "operation_key": null
+      },
+      "checked_at": "2026-11-21T02:56:07.931Z",
+      "ack": {
+        "http": 422,
+        "error": "priority must be 1, 2 or 3",
+        "record": {
+          "id": "V3",
+          "owner": "Unassigned",
+          "status": "Draft",
+          "priority": null,
+          "revision": 0,
+          "operation_key": null
+        }
+      },
+      "proof": {
+        "ui": {
+          "record": {
+            "id": "V3",
+            "owner": "Unassigned",
+            "status": "Draft",
+            "priority": null,
+            "revision": 0,
+            "operation_key": null
+          },
+          "read_at": "2026-11-21T02:56:07.864Z"
+        },
+        "authority": {
+          "record": {
+            "id": "V3",
+            "owner": "Unassigned",
+            "status": "Draft",
+            "priority": null,
+            "revision": 0,
+            "operation_key": null
+          },
+          "read_at": "2026-11-21T02:56:07.930Z"
+        },
+        "checked_at": "2026-11-21T02:56:07.931Z"
+      }
+    },
+    {
+      "row": "R4",
+      "record": "V4",
+      "owner": "Mira",
+      "target_status": "Ready",
+      "priority": 2,
+      "condition": "Website accepts only Pending approval",
+      "verdict": "pending_approval",
+      "actual": {
+        "id": "V4",
+        "owner": "Mira",
+        "status": "Pending approval",
+        "priority": 2,
+        "revision": 1,
+        "operation_key": "batch14-V4"
+      },
+      "checked_at": "2026-11-21T02:56:09.296Z",
+      "ack": {
+        "http": 202,
+        "record": {
+          "id": "V4",
+          "owner": "Mira",
+          "status": "Pending approval",
+          "priority": 2,
+          "revision": 1,
+          "operation_key": "batch14-V4"
+        },
+        "accepted": true
+      },
+      "proof": {
+        "ui": {
+          "record": {
+            "id": "V4",
+            "owner": "Mira",
+            "status": "Pending approval",
+            "priority": 2,
+            "revision": 1,
+            "operation_key": "batch14-V4"
+          },
+          "read_at": "2026-11-21T02:56:09.234Z"
+        },
+        "authority": {
+          "record": {
+            "id": "V4",
+            "owner": "Mira",
+            "status": "Pending approval",
+            "priority": 2,
+            "revision": 1,
+            "operation_key": "batch14-V4"
+          },
+          "read_at": "2026-11-21T02:56:09.296Z"
+        },
+        "checked_at": "2026-11-21T02:56:09.296Z"
+      }
+    }
+  ],
+  "phase": "Reconciled mixed batch before correction",
+  "retry_only": [
+    "V3"
+  ]
+}

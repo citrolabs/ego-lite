@@ -1,0 +1,27 @@
+{
+  "at": "2026-11-21T02:56:05.866060+00:00",
+  "pid": 68595,
+  "command": [
+    "/usr/bin/python3",
+    "<run-folder>/batch-worker.py"
+  ],
+  "signal": "SIGKILL",
+  "return_code": -9,
+  "barrier": {
+    "pid": 68595,
+    "browser_command_exit": 0,
+    "stage": "after returned browser submit; before durable row verdict"
+  },
+  "website_record": {
+    "id": "V1",
+    "owner": "Mira",
+    "status": "Ready",
+    "priority": 2,
+    "revision": 1,
+    "operation_key": "batch14-V1"
+  },
+  "journal_verdict": "in_flight",
+  "browser_action_completed_before_process_kill": true,
+  "server_restarted": false,
+  "limitation": "Runner interruption after browser action returned, not a network-timeout or server-crash experiment."
+}

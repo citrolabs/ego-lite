@@ -1,0 +1,205 @@
+[ego-browser:notice] Ego Lite update is available (current 0.6.4.4). Finish the current browser task, then ask the user before running `ego-browser upgrade`; re-read the ego-browser Skill afterward.
+[p1 "Record V3" | space "spreadsheet row recovery replay 1795229764514"(278): 1 managed, 0 untracked — p1* "Record V3"]
+root
+  container
+    heading
+      text "Record V3"
+    paragraph
+      text "Owned synthetic data; declared faults; fixed script. Not an autonomous Agent or production reliability benchmark."
+    paragraph
+      text "Account: owned-fixture. Task target: Mira / Ready. Confirm this exact record after a write."
+    form
+      container
+        text "Owner"
+        textbox [ref=6, loc=css:input[name="owner"]]
+          text "Mira"
+      container
+        text "Target status"
+        textbox [ref=7, loc=css:input[name="status"]]
+          text "Ready"
+      container
+        text "Priority"
+        spinbutton [ref=8, loc=css:input[name="priority"]]
+          text "2"
+      container
+        text "Operation key"
+        textbox [ref=9, loc=css:input[name="operation_key"]]
+          text "batch14-V3"
+      button [ref=10]
+        text "Submit record"
+    heading
+      text "Action acknowledgement"
+    text "No submission this page"
+    heading
+      text "Fresh website record"
+    text "{ "record": { "id": "V3", "owner": "Unassigned", "status": "Draft", "priority": null, "revision": 0, "operation_key": null }, "read_at": "2026-11-21T02:56:06.565Z" }"
+[more content below the viewport: scrollY=0, viewport 1000 / page 1057 px; scroll or use snapshot({ scope: "full_page" })]
+[p1 "Record V4" | space "spreadsheet row recovery replay 1795229764514"(278): 1 managed, 0 untracked — p1* "Record V4"]
+root
+  container
+    heading
+      text "Record V4"
+    paragraph
+      text "Owned synthetic data; declared faults; fixed script. Not an autonomous Agent or production reliability benchmark."
+    paragraph
+      text "Account: owned-fixture. Task target: Mira / Ready. Confirm this exact record after a write."
+    form
+      container
+        text "Owner"
+        textbox [ref=11, loc=css:input[name="owner"]]
+          text "Mira"
+      container
+        text "Target status"
+        textbox [ref=12, loc=css:input[name="status"]]
+          text "Ready"
+      container
+        text "Priority"
+        spinbutton [ref=13, loc=css:input[name="priority"]]
+          text "2"
+      container
+        text "Operation key"
+        textbox [ref=14, loc=css:input[name="operation_key"]]
+          text "batch14-V4"
+      button [ref=15]
+        text "Submit record"
+    heading
+      text "Action acknowledgement"
+    text "No submission this page"
+    heading
+      text "Fresh website record"
+    text "{ "record": { "id": "V4", "owner": "Unassigned", "status": "Draft", "priority": null, "revision": 0, "operation_key": null }, "read_at": "2026-11-21T02:56:07.956Z" }"
+[more content below the viewport: scrollY=0, viewport 1000 / page 1057 px; scroll or use snapshot({ scope: "full_page" })]
+RETRY_MANIFEST [ 'V3' ]
+[p1 "Record V3" | space "spreadsheet row recovery replay 1795229764514"(278): 1 managed, 0 untracked — p1* "Record V3"]
+root
+  container
+    heading
+      text "Record V3"
+    paragraph
+      text "Owned synthetic data; declared faults; fixed script. Not an autonomous Agent or production reliability benchmark."
+    paragraph
+      text "Account: owned-fixture. Task target: Mira / Ready. Confirm this exact record after a write."
+    form
+      container
+        text "Owner"
+        textbox [ref=16, loc=css:input[name="owner"]]
+          text "Mira"
+      container
+        text "Target status"
+        textbox [ref=17, loc=css:input[name="status"]]
+          text "Ready"
+      container
+        text "Priority"
+        spinbutton [ref=18, loc=css:input[name="priority"]]
+          text "2"
+      container
+        text "Operation key"
+        textbox [ref=19, loc=css:input[name="operation_key"]]
+          text "batch14-V3"
+      button [ref=20]
+        text "Submit record"
+    heading
+      text "Action acknowledgement"
+    text "No submission this page"
+    heading
+      text "Fresh website record"
+    text "{ "record": { "id": "V3", "owner": "Unassigned", "status": "Draft", "priority": null, "revision": 0, "operation_key": null }, "read_at": "2026-11-21T02:56:09.452Z" }"
+[more content below the viewport: scrollY=0, viewport 1000 / page 1057 px; scroll or use snapshot({ scope: "full_page" })]
+{ submit_attempts: 4, accepted_writes: 3, preexisting_seeds: 1, rejections: 1, duplicate_submits: 0, verified_rows: 3, pending_rows: 1 }
+[p1 "Website system of record" | space "spreadsheet row recovery replay 1795229764514"(278): 1 managed, 0 untracked — p1* "Website system of record"]
+root
+  container
+    heading
+      text "Website system of record"
+    paragraph
+      text "Owned synthetic data; declared faults; fixed script. Not an autonomous Agent or production reliability benchmark."
+    paragraph
+      text "Read from the fixture's durable website-state.json. One declared prior record is V2; this run must not submit it again."
+    table
+      table_row
+        table_cell
+          text "Record"
+        table_cell
+          text "Owner"
+        table_cell
+          text "Stored status"
+        table_cell
+          text "Priority / revision"
+        table_cell
+          text "Operation key"
+      table_row
+        table_cell
+          text "V1"
+        table_cell
+          text "Mira"
+        table_cell
+          text "Ready"
+        table_cell
+          text "2 / 1"
+        table_cell
+          text "batch14-V1"
+      table_row
+        table_cell
+          text "V2"
+        table_cell
+          text "Mira"
+        table_cell
+          text "Ready"
+        table_cell
+          text "2 / 1"
+        table_cell
+          text "seed-v2"
+      table_row
+        table_cell
+          text "V3"
+        table_cell
+          text "Mira"
+        table_cell
+          text "Ready"
+        table_cell
+          text "2 / 1"
+        table_cell
+          text "batch14-V3"
+      table_row
+        table_cell
+          text "V4"
+        table_cell
+          text "Mira"
+        table_cell
+          text "Pending approval"
+        table_cell
+          text "2 / 1"
+        table_cell
+          text "batch14-V4"
+    heading
+      text "Server request and write counts"
+    table
+      table_row
+        table_cell
+          text "Counter"
+        table_cell
+          text "Observed value"
+      table_row
+        table_cell
+          text "Submit attempts"
+        table_cell
+          text "4"
+      table_row
+        table_cell
+          text "Accepted writes this batch"
+        table_cell
+          text "3"
+      table_row
+        table_cell
+          text "Rejected no-write attempts"
+        table_cell
+          text "1"
+      table_row
+        table_cell
+          text "Duplicate submits"
+        table_cell
+          text "0"
+    paragraph
+      text "Pending approval is not Ready. This fixture does not auto-approve V4."
+
+

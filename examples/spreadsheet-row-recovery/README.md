@@ -116,9 +116,13 @@ correction it is empty. V4 is still Pending approval: an approver has to act on 
 retry nor the resume script will change that.
 
 The full record of that run is in `recorded/2026-11-21/`: `terminal.txt` with every step's output
-and exit status, `interruption-proof.json`, `row-journal.json` and `mixed-journal.json`,
-`correction-preview.json`, `website-state.json` with the event log, `batch-results.json`, and
-`row-results.csv`. The original November 14 results are in `recorded/2026-11-14/`.
+and exit status, `first-row-output.txt` and `resume-batch-output.txt` with the complete ego-browser
+output including page snapshots, `interruption-proof.json`, `row-journal.json` and
+`mixed-journal.json`, `correction-preview.json`, `website-state.json` with the event log,
+`batch-results.json`, and `row-results.csv`. Absolute paths are replaced with `<run-folder>`. The
+run was made with `replay.sh` from a clean `git archive` export of this folder. Running
+`node checks/check-results.mjs recorded/2026-11-21` re-checks it without a browser. The original
+November 14 results are in `recorded/2026-11-14/`.
 
 ## Check it yourself
 
