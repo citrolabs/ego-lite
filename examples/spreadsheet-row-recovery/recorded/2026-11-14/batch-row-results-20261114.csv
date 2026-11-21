@@ -1,0 +1,5 @@
+row,record_id,expected_owner,expected_status,initial_priority,effective_priority,actual_owner,actual_status,actual_priority,verdict,checked_at_utc
+R1,V1,Mira,Ready,2,2,Mira,Ready,2,verified_after_interruption,2026-11-14T02:09:21.663Z
+R2,V2,Mira,Ready,2,2,Mira,Ready,2,verified_preexisting,2026-11-14T02:09:21.841Z
+R3,V3,Mira,Ready,0,2,Mira,Ready,2,verified_after_correction,2026-11-14T02:09:25.362Z
+R4,V4,Mira,Ready,2,2,Mira,Pending approval,2,pending_approval,2026-11-14T02:09:24.794Z
