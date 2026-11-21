@@ -56,7 +56,8 @@ website keeps its state in the run folder. It then:
    original scripts.
 3. Runs `make-input.py`, which writes the input workbook, `batch-plan.json`, and an empty
    `row-journal.json`.
-4. Starts `batch-server.mjs` (only this process is stopped at the end).
+4. Starts `batch-server.mjs`. At the end it stops only this process: SIGTERM first, then SIGKILL
+   after 3 seconds, because the server's SIGTERM handler can wait on an open browser connection.
 5. Runs `interrupt-worker.py`. It starts `batch-worker.py`, which submits V1 through ego-browser,
    then kills the worker before it records the row verdict. It writes `interruption-proof.json`
    only after checking that V1 is saved on the website and the journal still says `in_flight`.

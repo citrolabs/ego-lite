@@ -66,7 +66,17 @@ echo "exit ${PIPESTATUS[0]}" | tee -a "$LOG"
 step "node batch-server.mjs &"
 node batch-server.mjs > server.txt 2>&1 &
 SERVER_PID=$!
-trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+# batch-server.mjs answers SIGTERM with server.close(), which can wait indefinitely while the
+# browser keeps a connection open. Stop only this process: SIGTERM, then SIGKILL after 3 seconds.
+stop_server() {
+	kill "$SERVER_PID" 2>/dev/null || return 0
+	for _ in $(seq 1 30); do
+		kill -0 "$SERVER_PID" 2>/dev/null || return 0
+		sleep 0.1
+	done
+	kill -9 "$SERVER_PID" 2>/dev/null || true
+}
+trap stop_server EXIT
 for _ in $(seq 1 50); do
 	(echo > "/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break
 	sleep 0.1
