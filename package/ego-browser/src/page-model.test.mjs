@@ -7119,6 +7119,46 @@ test("a navigation during snapshot capture is retried against the new document",
   });
 });
 
+test("a large full-page snapshot does not keep the page ledger large after navigating away", async () => {
+  await withFixture(async (fixture) => {
+    let loaderId = "big";
+    const refCount = () => (loaderId === "big" ? 9000 : 80);
+    const baseCdp = fixture.services.cdp;
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree")
+          return { frameTree: { frame: { id: "main", loaderId } } };
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot() {
+        const refs = Array.from({ length: refCount() }, (_, index) => ({
+          refId: index + 1,
+          backendNodeId: index + 1,
+          frameId: "main",
+        }));
+        return {
+          content: refs.map((ref) => `button [ref=${ref.refId}]`).join("\n"),
+          refs,
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/big");
+    await page.snapshot({ scope: "full_page" });
+    loaderId = "small";
+    await page.snapshot();
+
+    const stored = await new PageLedgerStore({
+      rootDir: fixture.rootDir,
+    }).getPage(7, page.label);
+    assert.equal(stored.refs.refs.filter((ref) => ref.active).length, 80);
+    assert.ok(
+      stored.refs.refs.length <= 80 + 500,
+      `the persisted ledger keeps ${stored.refs.refs.length} refs`,
+    );
+    await assert.rejects(() => page.click("@9000"), /Stale ref: @9000/);
+  });
+});
+
 test("a subtree snapshot whose root document commits away is stale, not retried with the old root", async () => {
   await withFixture(async (fixture) => {
     let loaderId = "before";
@@ -7165,6 +7205,60 @@ test("a subtree snapshot whose root document commits away is stale, not retried 
     assert.equal(
       fixture.services.pageRefs.isInvalidated(page.targetId, "21"),
       true,
+    );
+  });
+});
+
+test("a subtree root pruned with its superseded document is stale, not retried", async () => {
+  await withFixture(async (fixture) => {
+    let loaderId = "before";
+    const requestedRoots = [];
+    const baseCdp = fixture.services.cdp;
+    const bigRefs = () =>
+      Array.from({ length: 900 }, (_, index) => ({
+        refId: index + 1,
+        backendNodeId: index + 1,
+        frameId: "main",
+      }));
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree")
+          return { frameTree: { frame: { id: "main", loaderId } } };
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot(options) {
+        const refs = bigRefs();
+        if (options.scope === "subtree") {
+          requestedRoots.push(options.root);
+          // The navigation commits while the subtree capture is in flight.
+          loaderId = "after";
+        }
+        return {
+          content: refs.map((ref) => `button [ref=${ref.refId}]`).join("\n"),
+          refs,
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/big");
+    await page.snapshot({ scope: "full_page" });
+
+    await assert.rejects(
+      () => page.snapshot({ scope: "subtree", root: "@1" }),
+      (error) => {
+        assert.match(error.message, /Stale ref: @1; take a new snapshot/);
+        assert.equal(error.kind, "permanent");
+        return true;
+      },
+    );
+    assert.deepEqual(
+      requestedRoots,
+      [1],
+      "the pruned root's old backend id is not reused for a retry",
+    );
+    assert.equal(
+      fixture.services.pageRefs.isInvalidated(page.targetId, "1"),
+      false,
+      "the root ref was pruned rather than kept as a tombstone",
     );
   });
 });
@@ -7403,6 +7497,39 @@ test("Page click gives up when neither wheel input nor the fallback scroll moves
   });
 });
 
+test("Page fill falls back to a programmatic scroll when the page acknowledges wheel input slowly", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/map");
+    fixture.trapClickPoints();
+    // A throttled Task Space renderer acknowledges each wheel event only on
+    // its next frame, about once a second.
+    fixture.setWheelDispatchDuration(1_000);
+    const startedAt = fixture.services.now();
+
+    await page.fill("#below-the-map", "hello", { timeout: 3_000 });
+
+    const elapsed = fixture.services.now() - startedAt;
+    assert(elapsed < 3_000, `fill finished within its budget: ${elapsed}ms`);
+    const wheelCalls = fixture.calls.filter(
+      ([kind, method, params]) =>
+        kind === "cdp" &&
+        method === "Input.dispatchMouseEvent" &&
+        params.type === "mouseWheel",
+    );
+    assert.equal(
+      wheelCalls.length,
+      1,
+      "the motion stops after the first slow wheel event",
+    );
+    const fallbacks = fixture.calls.filter(
+      ([kind, method]) =>
+        kind === "cdp" && method === "DOM.scrollIntoViewIfNeeded",
+    );
+    assert.equal(fallbacks.length, 1, "the fallback scroll runs once");
+  });
+});
+
 test("Page fill stops auto-scrolling at the action deadline and reports the real duration", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
@@ -7411,10 +7538,24 @@ test("Page fill stops auto-scrolling at the action deadline and reports the real
     // A map that zooms on every wheel event keeps the renderer busy, so each
     // dispatched wheel event takes about two seconds to be acknowledged.
     fixture.setWheelDispatchDuration(2_000);
+    // The programmatic scroll is accepted but changes nothing either, so the
+    // action can only end at its deadline.
+    const stuck = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId, timeoutMs) {
+        const result = await fixture.services.cdp(
+          method,
+          params,
+          sessionId,
+          timeoutMs,
+        );
+        if (method === "DOM.scrollIntoViewIfNeeded") fixture.trapClickPoints();
+        return result;
+      },
+    }).page(page.label);
     const startedAt = fixture.services.now();
 
     await assert.rejects(
-      () => page.fill("#below-the-map", "hello", { timeout: 3_000 }),
+      () => stuck.fill("#below-the-map", "hello", { timeout: 3_000 }),
       (error) => {
         const elapsed = fixture.services.now() - startedAt;
         const reported = Number(
