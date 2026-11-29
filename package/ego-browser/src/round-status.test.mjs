@@ -71,7 +71,7 @@ test("only ready and finished spaces list Pages", () => {
   touchRoundSpace(6, "");
   assert.equal(
     line(),
-    `[${[...cases.map(([id, , text]) => `${id} "" ${text}`), '6 "" unknown'].join("; ")}]\n`,
+    `[${[...cases.map(([id, , text]) => `${id} "" ${text}`), '6 "" unknown (status not verified before exit, check listTaskSpaces())'].join("; ")}]\n`,
   );
 });
 
@@ -130,7 +130,7 @@ test("refresh reads only spaces the agent may still operate", async () => {
   assert.match(line(), /^\[1 "" ready: p1 "fresh 1"; 2 "" user_control;/);
 });
 
-test("a refresh that fails or runs out of time reports unknown(-)", async () => {
+test("unknown distinguishes a failed status check from a timeout", async () => {
   resetRoundStatus();
   touchRoundSpace(1, "", async () => {
     throw new Error("listTabs failed");
@@ -140,7 +140,32 @@ test("a refresh that fails or runs out of time reports unknown(-)", async () => 
 
   await refreshRoundStatus(20);
 
-  assert.equal(line(), '[1 "" unknown; 2 "" unknown]\n');
+  assert.equal(
+    line(),
+    '[1 "" unknown (status check failed, check listTaskSpaces()); 2 "" unknown (round status deadline reached, check listTaskSpaces())]\n',
+  );
+});
+
+test("a shared deadline explains why the next space was never checked", async (t) => {
+  resetRoundStatus();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const checked = [];
+  for (const id of [1, 2]) {
+    touchRoundSpace(id, "", () => {
+      checked.push(id);
+      return new Promise(() => {});
+    });
+  }
+
+  const refresh = refreshRoundStatus(20);
+  t.mock.timers.tick(20);
+  await refresh;
+
+  assert.deepEqual(checked, [1]);
+  assert.equal(
+    line(),
+    '[1 "" unknown (round status deadline reached, check listTaskSpaces()); 2 "" unknown (round status deadline reached, check listTaskSpaces())]\n',
+  );
 });
 
 test("a timed-out refresh is aborted and its late cache writes are ignored", async () => {
@@ -155,5 +180,8 @@ test("a timed-out refresh is aborted and its late cache writes are ignored", asy
   assert.equal(seenSignal.aborted, true, "the refresher is told to stop");
 
   recordRoundSpaceStatus(7, { state: "ready", pages: [page("p1", "late")] });
-  assert.equal(line(), '[7 "" unknown]\n');
+  assert.equal(
+    line(),
+    '[7 "" unknown (round status deadline reached, check listTaskSpaces())]\n',
+  );
 });

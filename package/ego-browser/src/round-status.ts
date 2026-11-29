@@ -51,8 +51,11 @@ const REFRESH_TIMEOUT_MS = 1_500;
 
 const touched = new Map<number, TouchedSpace>();
 const statuses = new Map<number, RoundSpaceStatus>();
-/** Spaces whose refresh timed out: their status stays `unknown`. */
-const expired = new Set<number>();
+/** A failed final check freezes the status and explains why it is unknown. */
+const refreshFailures = new Map<
+  number,
+  "round status deadline reached" | "status check failed"
+>();
 
 /**
  * Record that the script operated this space. The latest handle's refresher
@@ -71,7 +74,7 @@ export function recordRoundSpaceStatus(
   spaceId: number,
   status: RoundSpaceStatus,
 ): void {
-  if (expired.has(spaceId)) return;
+  if (refreshFailures.has(spaceId)) return;
   statuses.set(spaceId, status);
 }
 
@@ -82,7 +85,7 @@ export function recordRoundSpaceStatus(
  */
 export function forgetRoundSpaceStatus(spaceId: number): void {
   statuses.delete(spaceId);
-  expired.delete(spaceId);
+  refreshFailures.delete(spaceId);
 }
 
 /** Update a cached ready Page list after a Page was opened in this round. */
@@ -119,22 +122,28 @@ export async function refreshRoundStatus(
   const deadline = Date.now() + timeoutMs;
   for (const [spaceId, space] of pending) {
     const remaining = deadline - Date.now();
-    const unknown: RoundSpaceStatus = { state: "unknown", pages: null };
     const controller = new AbortController();
-    let status = unknown;
+    // An exhausted shared deadline also means no more time to check this space.
+    let status: RoundSpaceStatus | undefined;
+    let checkFailed = false;
     if (remaining > 0) {
-      status = await withTimeout(
-        space.refresh!(controller.signal),
-        remaining,
-      ).catch(() => unknown);
+      try {
+        status = await withTimeout(
+          space.refresh!(controller.signal),
+          remaining,
+        );
+      } catch {
+        checkFailed = true;
+      }
     }
-    if (status === unknown) {
-      // Stop the refresher between operations and keep any late result from
-      // replacing what the output already reported.
+    if (!status) {
       controller.abort();
-      expired.add(spaceId);
+      refreshFailures.set(
+        spaceId,
+        checkFailed ? "status check failed" : "round status deadline reached",
+      );
     }
-    statuses.set(spaceId, status);
+    statuses.set(spaceId, status ?? { state: "unknown", pages: null });
   }
 }
 
@@ -164,13 +173,19 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
   const folded = new Set<UnhandledPageNotice>();
   const parts = [...touched].map(([spaceId, space]) => {
     const status = statuses.get(spaceId) ?? { state: "unknown", pages: null };
+    const head = `${spaceId} ${JSON.stringify(space.name)} ${status.state}`;
+    if (status.state === "unknown") {
+      // The SDK can reach synchronous exit without a completed final check.
+      const reason =
+        refreshFailures.get(spaceId) ?? "status not verified before exit";
+      return `${head} (${reason}, check listTaskSpaces())`;
+    }
     const pages = (status.pages ?? []).map((page) => {
       const notice = noticeByTarget.get(noticeKey(spaceId, page.targetId));
       if (notice) folded.add(notice);
       const tags = pageTags(page, notice);
       return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
     });
-    const head = `${spaceId} ${JSON.stringify(space.name)} ${status.state}`;
     return pages.length > 0 ? `${head}: ${pages.join(", ")}` : head;
   });
   return {
@@ -183,7 +198,7 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
 export function resetRoundStatus(): void {
   touched.clear();
   statuses.clear();
-  expired.clear();
+  refreshFailures.clear();
 }
 
 /** Ledger-label order: p2 before p10. */
@@ -212,15 +227,15 @@ function noticeKey(spaceId: number, targetId: string): string {
   return `${spaceId}:${targetId}`;
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   // The timer is deliberately not unref'd: on the SDK path it keeps the event
   // loop alive while `beforeExit` waits for the refresh.
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error("round status timed out")),
-      timeoutMs,
-    );
+  const timeout = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), timeoutMs);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }

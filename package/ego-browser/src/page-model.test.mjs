@@ -1909,7 +1909,10 @@ async function expireRefreshDuringRead(probe, nthRead) {
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(probe.tabLists, 0, "no tab list after the deadline");
   assert.equal(probe.reconciles, 0, "no ledger write after the deadline");
-  assert.equal(await roundStatusLine(), '[7 "research" unknown]');
+  assert.equal(
+    await roundStatusLine(),
+    '[7 "research" unknown (round status deadline reached, check listTaskSpaces())]',
+  );
 }
 
 test("a timed-out round status refresh starts no browser call or ledger write", async () => {
@@ -1948,7 +1951,10 @@ test("a refresh queued behind a busy gate does not select the space after its de
       false,
       "the expired refresh never selects the space",
     );
-    assert.equal(await roundStatusLine(), '[7 "research" unknown]');
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" unknown (round status deadline reached, check listTaskSpaces())]',
+    );
   });
 });
 

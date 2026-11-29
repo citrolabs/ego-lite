@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 
 import {
@@ -10,8 +11,6 @@ import {
 } from "../dist/src/output-sink.js";
 import { touchRoundSpace } from "../dist/src/round-status.js";
 
-// installLifecycleFlush registers once per process, so this file holds the
-// only SDK-path lifecycle scenario.
 test("beforeExit refreshes the round status before the SDK path flushes", async () => {
   resetSink();
   const chunks = [];
@@ -55,4 +54,28 @@ test("beforeExit refreshes the round status before the SDK path flushes", async 
   lifecycle.emit("exit");
 
   assert.equal(chunks.join(""), 'result\n[7 "research" ready: p1 "Done"]\n');
+});
+
+test("an uncaught SDK error explains an unverified space and preserves the error", () => {
+  const script = `
+    import { installLifecycleFlush } from "./output-sink.js";
+    import { touchRoundSpace } from "./round-status.js";
+    installLifecycleFlush(process.stdout);
+    touchRoundSpace(7, "research", async () => ({ state: "ready", pages: [] }));
+    throw new Error("click intercepted");
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    {
+      cwd: new URL("../dist/src/", import.meta.url),
+      encoding: "utf8",
+    },
+  );
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Error: click intercepted/);
+  assert.equal(
+    result.stdout,
+    '[7 "research" unknown (status not verified before exit, check listTaskSpaces())]\n',
+  );
 });
