@@ -71,6 +71,14 @@ task-space selection, takeover, or browser interaction is part of a successful
 run. A fresh agent can use this command without any context from an earlier
 debugging session.
 
+The launcher forwards no environment variables, so the suite configures the SDK
+by writing to `process.env` in its scripts. ego lite runs every
+`ego-browser nodejs` call in one long-lived Node process, which means other
+ego-browser scripts on the machine see the same values while the suite runs: a
+three-Page budget, a shorter response timeout, and the suite's own state
+directory. Do not run other agents alongside it. The suite removes the values
+after its last case; if a run is interrupted before that, restart ego lite.
+
 A full pass is remembered: when the build output, the suite and the CLI binary
 are unchanged, the next `npm run e2e` reports that it is skipping and exits 0.
 Set `EGO_BROWSER_REAL_E2E_FORCE=1` to rerun it regardless. The pre-push Git hook

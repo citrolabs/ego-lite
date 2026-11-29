@@ -121,7 +121,10 @@ These rules apply to every `SKILL.md` in this repo and to the files it points to
   hook (pre-commit runs only the fast checks against one shared build). It
   builds the current checkout, passes the resulting absolute bundle through
   `--sdk-path`, starts a local fixture server, uses a unique temporary task
-  space, and cleans it up. A full pass records a fingerprint of `dist/out`, the
+  space, and cleans it up. Its test settings live in `process.env` of the Node
+  process that every `ego-browser nodejs` call on the machine shares, and it
+  removes them after the last case; an interrupted run leaves them until ego
+  lite restarts. A full pass records a fingerprint of `dist/out`, the
   suite and the CLI under `node_modules/.cache/`; an unchanged rerun skips, and
   `EGO_BROWSER_REAL_E2E_FORCE=1` overrides that.
   Do not link another runtime, reuse a prior E2E space, or manually take control

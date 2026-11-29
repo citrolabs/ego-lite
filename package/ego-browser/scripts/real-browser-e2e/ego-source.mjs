@@ -1,3 +1,30 @@
+/**
+ * A script that removes the suite's configuration from the SDK Node process.
+ *
+ * ego lite runs every `ego-browser nodejs` call in one long-lived Node
+ * process, and a value a script writes to process.env stays there. Without
+ * this, every later call on the machine, from any agent, would keep the
+ * suite's three-Page budget, its short response timeout, and a state
+ * directory that no longer exists.
+ *
+ * It runs once after the last case rather than at the end of each one: the
+ * SDK still reads the state directory after a script returns, to report the
+ * round status.
+ */
+export function resetSdkEnvironmentSource() {
+  const names = [
+    "EGO_BROWSER_STATE_DIR",
+    "EGO_BROWSER_PAGE_BUDGET",
+    // Set by the cases that shorten the CDP response timeout.
+    "EGO_BROWSER_RESPONSE_TIMEOUT_MS",
+  ];
+  return `
+    const names = ${JSON.stringify(names)};
+    for (const name of names) delete process.env[name];
+    cliLog(JSON.stringify({ sdkEnvironmentReset: names }));
+  `;
+}
+
 export function egoSource(body, context) {
   const {
     taskName,
@@ -36,7 +63,8 @@ export function egoSource(body, context) {
 
     // The ego lite launcher does not forward arbitrary environment variables
     // to the SDK Node process. Set isolated test configuration before the first
-    // taskSpace() call; page-model reads these values lazily.
+    // taskSpace() call; page-model reads these values lazily. The runner
+    // removes them after the last case (see resetSdkEnvironmentSource).
     process.env.EGO_BROWSER_STATE_DIR = join(tempDir, "runtime-state");
     process.env.EGO_BROWSER_PAGE_BUDGET = "3";
 
