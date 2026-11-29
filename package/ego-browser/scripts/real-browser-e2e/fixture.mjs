@@ -693,7 +693,12 @@ export async function startFixtureServer(taskName) {
     fixtureServer.listen(0, "127.0.0.1", () => resolve());
   });
   const address = fixtureServer.address();
-  crossSiteBaseUrl = `http://localhost:${address.port}`;
+  // Chromium resolves any *.localhost name to loopback, and a subdomain is a
+  // site of its own. Plain "localhost" is not: Chromium puts a cross-site
+  // iframe into the renderer process of an open tab of the same site, whatever
+  // the port, so a developer's own localhost tab would share its process, and
+  // its backend node id counter, with the fixture's iframes.
+  crossSiteBaseUrl = `http://ego-e2e.localhost:${address.port}`;
   return {
     server: fixtureServer,
     baseUrl: `http://127.0.0.1:${address.port}`,
