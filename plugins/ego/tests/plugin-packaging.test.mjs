@@ -14,8 +14,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative } from "node:path";
-import { spawnSync } from "node:child_process";
+import { dirname, join, relative } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
@@ -59,6 +59,15 @@ const npmNames = {
   "deepseek-harness": "@ego-lite/dsh-plugin",
   pi: "@ego-lite/pi-plugin",
 };
+
+// A commit hook runs these tests with GIT_INDEX_FILE pointing at the commit's
+// index, so a fixture repository must not inherit Git's environment.
+const env = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+);
+function git(root, ...args) {
+  return execFileSync("git", args, { cwd: root, encoding: "utf8", env });
+}
 
 function write(path, value) {
   mkdirSync(dirname(path), { recursive: true });
@@ -124,10 +133,6 @@ function addPlugin(root, name, version, skillName, npmPackages, npmVersion) {
     join(root, "skills", skillName, "references", "install.md"),
     `canonical ${skillName} reference\n`,
   );
-  write(
-    join(root, "skills", skillName, "references", ".DS_Store"),
-    "must not ship\n",
-  );
   for (const path of [
     "mcp/server.js",
     "node_modules/fixture/index.js",
@@ -148,13 +153,18 @@ function createFixture() {
   );
   addPlugin(root, "ego", "1.3.1", "ego-browser", npmNames, "1.0.0");
   addPlugin(root, "sample", "2.4.0", "sample-skill");
+  git(root, "init", "-q");
+  git(root, "add", "-A");
+  // Only tracked files ship, so these two must stay out of every artifact.
+  for (const path of ["draft.md", "references/.DS_Store"])
+    write(join(root, "skills", "ego-browser", path), "must not ship\n");
   return root;
 }
 function runPackager(root, args) {
   return spawnSync(
     process.execPath,
     [join(root, "plugins", "scripts", "package-plugins.mjs"), ...args],
-    { cwd: root, encoding: "utf8" },
+    { cwd: root, encoding: "utf8", env },
   );
 }
 function assertSuccess(result) {
@@ -209,9 +219,10 @@ function assertArtifacts(root, output, name, version, skillName) {
   );
   const extracted = mkdtempSync(join(tmpdir(), "ego-plugin-extracted-"));
   const packages = new Map();
-  const skillFiles = files(join(root, "skills", skillName)).filter(
-    (path) => basename(path) !== ".DS_Store",
-  );
+  const skillFiles = git(root, "ls-files", "-z", "--", `skills/${skillName}`)
+    .split("\0")
+    .filter(Boolean)
+    .map((path) => relative(join("skills", skillName), path));
   const sourcePackage = JSON.parse(
     readFileSync(join(root, "plugins", name, "package.json"), "utf8"),
   );
@@ -568,7 +579,7 @@ test("the documented npm command builds all ten artifacts with working isolated 
       spawnSync(
         "npm",
         ["--prefix", "plugins/ego", "run", "package", "--", "--output", output],
-        { cwd: repositoryRoot, encoding: "utf8" },
+        { cwd: repositoryRoot, encoding: "utf8", env },
       ),
     );
     const { version } = JSON.parse(
