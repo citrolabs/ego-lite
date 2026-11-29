@@ -65,7 +65,7 @@ type Waiter = {
 };
 
 /**
- * Orders native operations that rely on Ego Lite's process-wide selected task
+ * Orders native operations that rely on ego lite's process-wide selected task
  * space. The selected space cannot change while any operation that selected it
  * is still in flight: a lease on one space lasts until its last holder ends.
  *
