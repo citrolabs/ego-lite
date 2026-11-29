@@ -163,7 +163,7 @@ test("versioned guide restores v2 Pages across script rounds", () => {
 
   assert.match(
     skill.replace(/\s+/g, " "),
-    /Each round starts a new Node\.js process: JavaScript variables are lost, but the space, its tabs, and Page labels remain/,
+    /JavaScript variables are lost between rounds, but the space, its tabs, and Page labels remain/,
   );
   assert.match(
     skill,

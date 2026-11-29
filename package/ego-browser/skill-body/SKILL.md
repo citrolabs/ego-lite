@@ -28,12 +28,12 @@ date: "2026-11-29"
   When a page is stuck, blocked, timed out, or misbehaving, recover in the
   current space rather than creating a new one; if you cannot, stop and ask the
   user.
-- **Stop when the user takes over.** When the user takes control, or the space
-  becomes inactive or unassigned, stop; do not retry or work around it. When a
-  step needs the user, hand off control (see "When the user must act"); do not
-  guess credentials.
-- **Do not close the user's Pages.** A Page with `openedBy: "unknown"` belongs
-  to the user; you may operate it, but close it only when the user asks.
+- **Stop when the user takes over.** When the user takes control or ends the
+  task, stop; do not retry or work around it. When a step needs the user, hand
+  off control (see "When the user must act"); do not guess credentials.
+- **Do not close the user's Pages.** A Page marked `(user)` in the last line of
+  output (`openedBy: "unknown"`) belongs to the user; you may operate it, but
+  close it only when the user asks.
 - **When the goal is done, call `task.finish({ keep: [] })` in a new round.** Do
   not ask whether to keep Pages, and do not call it when you stopped because the
   user took over or an error occurred. See "Finishing when done".
@@ -116,10 +116,10 @@ in the current conversation.
 
 ### Later rounds
 
-Each round starts a new Node.js process: JavaScript variables are lost, but the
-space, its tabs, and Page labels remain. Later rounds must use the exact name
-the space was created with, or they create a duplicate. This example assumes the
-space is named `"trip"` and the previous round's snapshot showed a sign-in form:
+JavaScript variables are lost between rounds, but the space, its tabs, and Page
+labels remain. Later rounds must use the exact name the space was created with,
+or they create a duplicate. This example assumes the space is named `"trip"` and
+the previous round's snapshot showed a sign-in form:
 
 ```js
 const task = await taskSpace("trip");
@@ -274,9 +274,7 @@ For rich text and editable tables, verify one small edit before repeating it in
 bulk.
 
 Pointer actions can take a short `label` of 3–6 words, so the description next
-to the Agent cursor matches the action. `click()`, `dblclick()`, `hover()`,
-`dragAndDrop()`, `mouse.click()`, `mouse.move()`, and `mouse.wheel()` accept it;
-for other methods, see "Easily confused APIs and options".
+to the Agent cursor matches the action.
 
 ## Managing Pages and control
 
@@ -518,9 +516,6 @@ system.
 
 ### Easily confused APIs and options
 
-- **Passing `label` is rejected.** Only the pointer actions listed above accept
-  the action description `label`. In `selectOption(selector, { label })`,
-  `label` is the option's visible text, not the description next to the cursor.
 - **A Page label cannot be found.** The handle from `task.page(label)` is always
   truthy, so neither `task.page("p2") || await task.newPage()` nor `if (!page)`
   tests whether the Page exists.
