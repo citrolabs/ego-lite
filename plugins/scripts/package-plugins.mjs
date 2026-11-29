@@ -335,6 +335,9 @@ async function packagePlugin(repositoryRoot, name, outputRoot) {
         await cp(join(repositoryRoot, "skills", skill), destination, {
           recursive: true,
           preserveTimestamps: true,
+          // Finder writes this into any folder it opens; npm pack already
+          // drops it, so the zip artifacts must too.
+          filter: (source) => basename(source) !== ".DS_Store",
         });
         await readFile(join(destination, "SKILL.md"), "utf8");
       }

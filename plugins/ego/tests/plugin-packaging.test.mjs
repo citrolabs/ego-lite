@@ -10,10 +10,11 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -123,6 +124,10 @@ function addPlugin(root, name, version, skillName, npmPackages, npmVersion) {
     join(root, "skills", skillName, "references", "install.md"),
     `canonical ${skillName} reference\n`,
   );
+  write(
+    join(root, "skills", skillName, "references", ".DS_Store"),
+    "must not ship\n",
+  );
   for (const path of [
     "mcp/server.js",
     "node_modules/fixture/index.js",
@@ -204,6 +209,9 @@ function assertArtifacts(root, output, name, version, skillName) {
   );
   const extracted = mkdtempSync(join(tmpdir(), "ego-plugin-extracted-"));
   const packages = new Map();
+  const skillFiles = files(join(root, "skills", skillName)).filter(
+    (path) => basename(path) !== ".DS_Store",
+  );
   const sourcePackage = JSON.parse(
     readFileSync(join(root, "plugins", name, "package.json"), "utf8"),
   );
@@ -219,9 +227,7 @@ function assertArtifacts(root, output, name, version, skillName) {
       const expected = [
         "LICENSE",
         "README.md",
-        ...files(join(root, "skills", skillName)).map(
-          (path) => `skills/${skillName}/${path}`,
-        ),
+        ...skillFiles.map((path) => `skills/${skillName}/${path}`),
       ];
       const readme = readFileSync(join(contents, "README.md"), "utf8");
       assert.ok(readme.includes(title));
@@ -317,7 +323,7 @@ function assertArtifacts(root, output, name, version, skillName) {
         expected.sort(),
         `${id} must include only its host entry points and the complete Skill`,
       );
-      for (const path of files(join(root, "skills", skillName))) {
+      for (const path of skillFiles) {
         assert.deepEqual(
           readFileSync(join(plugin, "skills", skillName, path)),
           readFileSync(join(root, "skills", skillName, path)),
@@ -519,7 +525,8 @@ for (const kind of [
         );
       if (kind === "output-link") symlinkSync(join(root, "outside"), output);
       if (kind === "missing-skill" || kind === "different-skill") {
-        rmSync(skillLink);
+        // rmSync() refuses a symlink to a directory on Node 24.4.
+        unlinkSync(skillLink);
         symlinkSync(
           join(root, kind === "missing-skill" ? "missing" : "outside"),
           skillLink,
