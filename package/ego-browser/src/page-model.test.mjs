@@ -5439,6 +5439,46 @@ test("Page focus and selector-scoped press resolve and focus one element", async
   });
 });
 
+test("actions that show no label accept one and pass it nowhere", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a", { platform: "darwin" });
+    const label = "describe this action";
+
+    const form = await openTestPage(task, "https://example.test/form");
+    assert.deepEqual(await form.selectOption("#country", "nl", { label }), [
+      "nl",
+    ]);
+
+    const input = await openTestPage(task, "https://example.test/first");
+    assert.deepEqual(await input.fill("#text-input", "filled", { label }), {});
+
+    const editor = await openTestPage(task, "https://example.test/editor");
+    await editor.goto("https://example.test/editor", { label });
+    assert.deepEqual(await editor.focus("[contenteditable]", { label }), {});
+    // page.press hands its options on to keyboard.press, which checks them
+    // a second time.
+    assert.deepEqual(
+      await editor.press("[contenteditable]", "ControlOrMeta+A", { label }),
+      {},
+    );
+    await editor.keyboard.press("Enter", { label });
+    await editor.keyboard.type("hi", { label });
+    await editor.mouse.down({ label });
+    await editor.mouse.up({ label });
+
+    assert.equal(
+      JSON.stringify(fixture.calls).includes(label),
+      false,
+      "an ignored label reaches neither CDP nor the native bindings",
+    );
+    await assert.rejects(
+      editor.snapshot({ label }),
+      /page\.snapshot received unknown option: label/,
+      "methods that are not actions still reject it",
+    );
+  });
+});
+
 test("Page focus accepts a uniquely retargeted descendant", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
