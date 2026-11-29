@@ -13,7 +13,8 @@ date: "2026-11-29"
 - **Page**: a tab in a task space, referred to by a label such as `p1` or `p2`.
 - **Round**: one run of a JavaScript script through `ego-browser nodejs`. The
   script runs in Node.js and can also call the browser APIs in this guide
-  directly.
+  directly. It does not run in the shell's working directory, so use absolute
+  paths for every file.
 
 ## Rules
 
@@ -494,9 +495,8 @@ system.
   Wrap the code in single quotes and use double quotes for JavaScript strings;
   if the code itself contains single quotes, escape them the way your shell
   requires.
-- **The script cannot find local files or environment variables.** It does not
-  run in the shell's working directory or inherit its environment variables. Use
-  absolute paths for every file, and write each input into the script instead of
+- **The script cannot read environment variables.** It does not inherit the
+  shell's environment variables; write each input into the script instead of
   reading `process.env`. The script is an ES module; load built-in modules with
   a dynamic import such as `await import("node:fs/promises")`.
 
