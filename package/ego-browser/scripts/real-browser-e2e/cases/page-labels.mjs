@@ -397,12 +397,15 @@ export function pageBasicOperationsCase() {
       "waitForTimeout does not activate its Page"
     );
     const baselineSnapshot = await first.snapshot();
-    assertIncludes(
-      baselineSnapshot,
-      "[" + first.label + " ",
-      "snapshot identifies its source Page"
+    const snapshotHeader = baselineSnapshot.split("\\n")[0];
+    assert(
+      snapshotHeader.startsWith("[" + first.label + ' "ego-lite helper e2e"'),
+      "snapshot identifies its source Page: " + snapshotHeader
     );
-    assertIncludes(baselineSnapshot, 'space "' + taskName + '"', "snapshot identifies its task space");
+    assert(
+      !snapshotHeader.includes(taskName),
+      "the snapshot header leaves the space to the round status line: " + snapshotHeader
+    );
     await first.evaluate(() => {
       const marker = document.createElement("p");
       marker.textContent = "Snapshot diff marker";

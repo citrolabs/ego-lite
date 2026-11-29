@@ -2114,7 +2114,6 @@ class Page {
   readonly keyboard: PageKeyboard;
   readonly #task: TaskSpace;
   readonly #services: PageModelServices;
-  readonly #spaceName: string;
   #targetId?: string;
   #openedBy?: PageOrigin;
   #pendingFileChooser?: PendingFileChooser;
@@ -2130,7 +2129,6 @@ class Page {
     this.label = label;
     this.spaceId = task.id;
     this.#task = task;
-    this.#spaceName = task.name;
     this.#services = services;
     this.#targetId = entry?.targetId;
     this.#openedBy = entry?.openedBy;
@@ -4028,12 +4026,10 @@ class Page {
         currentTargetId: page.targetId,
         ledger,
         pageBudget: this.#services.pageBudget,
-        spaceId: this.spaceId,
-        spaceName: this.#spaceName,
         tabs,
       });
     } catch {
-      return `[${this.label} | space ${JSON.stringify(this.#spaceName)}(${this.spaceId})]`;
+      return `[${this.label}]`;
     }
   }
 
@@ -4089,39 +4085,29 @@ function pageSnapshotOptionsError(message: string): TypeError {
   return new TypeError(`${message}. Expected: ${signature}`);
 }
 
+/**
+ * First line of a snapshot: which Page it shows. The space and its other
+ * Pages are in the round status line, so only a Page budget that is about to
+ * run out is added here, where the script can still reuse a Page instead of
+ * failing on newPage().
+ */
 function snapshotSourceHeader(input: {
   currentLabel: string;
   currentTargetId: string;
   ledger: PageLedger;
   pageBudget: number;
-  spaceId: number;
-  spaceName: string;
   tabs: RuntimeTab[];
 }): string {
-  const tabsByTarget = new Map(input.tabs.map((tab) => [tab.targetId, tab]));
-  const managedTargets = new Set(
-    Object.values(input.ledger.pages).map((page) => page.targetId),
+  const current = input.tabs.find(
+    (tab) => tab.targetId === input.currentTargetId,
   );
-  const current = tabsByTarget.get(input.currentTargetId);
-  const currentTitle = compactPageTitle(
-    current?.title || current?.url || "untitled",
-  );
-  const pages = Object.entries(input.ledger.pages).map(([label, page]) => {
-    const tab = tabsByTarget.get(page.targetId);
-    const title = compactPageTitle(tab?.title || tab?.url || "untitled");
-    return `${label}${page.targetId === input.currentTargetId ? "*" : ""} ${JSON.stringify(title)}`;
-  });
-  const untracked = input.tabs.filter(
-    (tab) => !managedTargets.has(tab.targetId),
-  ).length;
-  const managed = pages.length;
+  const title = compactPageTitle(current?.title || current?.url || "untitled");
   const budgeted = budgetedPageCount(input.ledger);
   const budget =
     budgeted >= input.pageBudget - 1
       ? ` | budget ${budgeted}/${input.pageBudget}`
       : "";
-  const inventory = pages.length > 0 ? ` — ${pages.join(", ")}` : "";
-  return `[${input.currentLabel} ${JSON.stringify(currentTitle)} | space ${JSON.stringify(input.spaceName)}(${input.spaceId}): ${managed} managed, ${untracked} untracked${inventory}${budget}]`;
+  return `[${input.currentLabel} ${JSON.stringify(title)}${budget}]`;
 }
 
 async function evaluateInSession<T>(

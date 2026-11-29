@@ -2677,7 +2677,7 @@ test("a page label restores in a new round and goto reuses its target", async ()
     assert.deepEqual(receipt, {});
     assert.match(
       await restored.snapshot(),
-      /\[p1 .*space "research"\(7\).*\]\nsnapshot:https:\/\/example\.test\/second/,
+      /^\[p1 "https:\/\/example\.test\/second"\]\nsnapshot:https:\/\/example\.test\/second/,
     );
   });
 });
@@ -3335,7 +3335,7 @@ test("snapshot activates the addressed page, not whichever tab was current", asy
     assert.equal(fixture.activeTarget(), "target-2");
     assert.match(
       await first.snapshot(),
-      /\[p1 .*space "research"\(7\).*\]\nsnapshot:https:\/\/example\.test\/first/,
+      /^\[p1 "https:\/\/example\.test\/first"\]\nsnapshot:https:\/\/example\.test\/first/,
     );
     assert.equal(fixture.activeTarget(), "target-1");
   });
@@ -3907,7 +3907,7 @@ test("subtree snapshot resolves its root in the addressed Page", async () => {
 
     assert.match(
       await first.snapshot({ scope: "subtree", root: "ref=21" }),
-      /\[p1 .*space "research"\(7\).*\]\nsnapshot:https:\/\/example\.test\/first/,
+      /^\[p1 "https:\/\/example\.test\/first"\]\nsnapshot:https:\/\/example\.test\/first/,
     );
     assert.equal(fixture.activeTarget(), "target-1");
     assert.deepEqual(fixture.snapshotOptions.at(-1), {
@@ -8232,6 +8232,11 @@ test("newPage rejects before creating a tab when the managed budget is full", as
       fixture.tabs.size,
       2,
       "budget rejection must happen before createTab",
+    );
+    assert.match(
+      await first.snapshot(),
+      /^\[p1 "https:\/\/example\.test\/first" \| budget 2\/2\]\n/,
+      "a snapshot warns about a Page budget that is about to run out",
     );
 
     await first.close();
