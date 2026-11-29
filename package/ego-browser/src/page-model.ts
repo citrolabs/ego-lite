@@ -1056,7 +1056,7 @@ export function createTaskSpaceHandle(
   if (!descriptor || !Number.isInteger(descriptor.id)) {
     throw new TypeError("TaskSpace requires a numeric id");
   }
-  // Ego Lite imports the SDK before it evaluates the submitted script. Resolve
+  // ego lite imports the SDK before it evaluates the submitted script. Resolve
   // environment-backed settings lazily so SDK callers can configure a round
   // before their first taskSpace() call.
   defaultLedger ||= new PageLedgerStore({
@@ -1585,13 +1585,13 @@ class TaskSpace {
     }
     if (this.#finished) {
       return new Error(
-        `${error.message}. Task space ${this.id} already finished, which ended its Page labels; do not use Pages after task.finish()`,
+        `${error.message}. Task space ${taskSpaceLocatorText(this)} already finished, which ended its Page labels; do not use Pages after task.finish()`,
         { cause: error },
       );
     }
     if (this.ownership !== "agent") {
       return new Error(
-        `${error.message}. Task space ${this.id} is owned by the user; claim it with claimTaskSpace(${this.id}) before using its Pages, and only when the user continues this task`,
+        `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages, and only when the user continues this task`,
         { cause: error },
       );
     }
@@ -1599,7 +1599,7 @@ class TaskSpace {
       (await this.#services.ledger.read(this.id)).pages,
     );
     return new Error(
-      `${error.message}. Managed Pages in task space ${this.id}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`,
+      `${error.message}. Managed Pages in task space ${taskSpaceLocatorText(this)}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`,
       { cause: error },
     );
   }
@@ -1671,7 +1671,7 @@ class TaskSpace {
         throw new Error(
           this.ownership === "agent"
             ? `tab ${targetId} is the SDK's blank anchor tab, not a Page; create one with await task.newPage()`
-            : `task space ${this.id} is not under Agent control, so its tabs are not Pages yet`,
+            : `task space ${taskSpaceLocatorText(this)} is not under Agent control, so its tabs are not Pages yet`,
         );
       }
       if (options.as !== undefined && options.as !== label) {
@@ -1751,7 +1751,7 @@ class TaskSpace {
         });
       } catch (error) {
         // A tab without a committed label cannot be returned safely. Close it
-        // only when createTab produced a new target. Ego Lite may reuse a blank
+        // only when createTab produced a new target. ego lite may reuse a blank
         // anchor tab; closing a pre-existing target on a ledger error could
         // destroy a page the runtime does not own.
         if (!existedBeforeCreate) {
@@ -3083,7 +3083,7 @@ class Page {
         throw new Error(`page ${this.label} was closed`);
       }
       if (tabs.length <= 1) {
-        // Ego Lite destroys a task space when its last tab closes, so open a
+        // ego lite destroys a task space when its last tab closes, so open a
         // blank anchor first. It is SDK-owned: recording it as an agent-origin
         // unmanaged tab keeps reconcile from adopting it as a managed Page and
         // lets finish() close it instead of protecting it as a user tab.
@@ -3131,7 +3131,7 @@ class Page {
   async #resolve(): Promise<PageTarget> {
     if (this.#task[finishedTaskToken]) {
       throw new Error(
-        `page ${this.label}: task space ${this.spaceId} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
+        `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
       );
     }
     this.#task[touchRoundToken]();
@@ -3852,7 +3852,7 @@ class Page {
       described.message =
         `${head}, but it still answers JavaScript (document.readyState is "${readyState}"), so no navigation is pending and nothing was stopped. ` +
         (error.method === "Page.captureScreenshot"
-          ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry; page.snapshot() and page.evaluate() work meanwhile."
+          ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry at most once; page.snapshot() and page.evaluate() work meanwhile, and page.evaluate() can read a canvas through canvas.toDataURL('image/png')."
           : "Retry the call once the Page has finished loading (page.waitForLoadState()), use page.snapshot() or page.evaluate() meanwhile, or continue on a new Page from task.newPage().");
       return described;
     }
@@ -3872,7 +3872,7 @@ class Page {
       described.message =
         `${head}: a main-frame navigation had started but not committed. ` +
         `It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}. ` +
-        "Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().";
+        "Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.";
     }
     return described;
   }
@@ -4342,7 +4342,7 @@ function evaluationExecutionDeadlineError(
   timeoutMs: number,
 ): PageEvaluationTimeoutError {
   return new PageEvaluationTimeoutError(
-    `${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects.`,
+    `${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
     {
       timeoutMs,
       executionStopped: true,
@@ -4389,7 +4389,7 @@ async function recoverPageEvaluationTimeout(
     (await pageEvaluationHealthProbe(services, sessionId))
   ) {
     return new PageEvaluationTimeoutError(
-      `${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects.`,
+      `${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
       {
         timeoutMs,
         executionStopped: true,
@@ -4406,7 +4406,7 @@ async function recoverPageEvaluationTimeout(
   const recovered = await stopPendingNavigationInSession(services, sessionId);
   if (recovered !== "hung") {
     const error = new PageEvaluationTimeoutError(
-      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().`,
+      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Reload or close the Page when that would be unsafe. Otherwise retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.`,
       {
         timeoutMs,
         executionStopped: false,
@@ -4871,10 +4871,18 @@ function pageBudgetError(
       "",
       ...lines,
       "",
-      `Close: await task.page('${suggestion}').close()`,
       `Reuse: await task.page('${suggestion}').goto(url)`,
+      `Close: await task.page('${suggestion}').close()`,
     ].join("\n"),
   );
+}
+
+/**
+ * How error text refers to a task space: by the name the user sees in the
+ * browser, which every space locator accepts, or by id when it has no name.
+ */
+function taskSpaceLocatorText(space: { id: number; name: string }): string {
+  return space.name ? JSON.stringify(space.name) : String(space.id);
 }
 
 /** Tabs still showing a blank document, such as an untouched SDK anchor. */

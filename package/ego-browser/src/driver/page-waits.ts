@@ -687,7 +687,7 @@ function pendingNavigationNote(
   retry: string,
 ): string {
   if (outcome === "stopped") {
-    return `; ${what} had not committed and was stopped, so the Page still shows its previous document. Retry ${retry} with a longer timeout, or continue on a new Page from task.newPage().`;
+    return `; ${what} had not committed and was stopped, so the Page still shows its previous document. Retry ${retry} with a longer timeout.`;
   }
   if (outcome === "committed") {
     return `; ${what} committed at the deadline but its loading was stopped. Call page.reload({ timeout }) if the rest of the document is required.`;

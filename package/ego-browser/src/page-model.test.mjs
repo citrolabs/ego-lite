@@ -2463,7 +2463,10 @@ test("Page reports existing labels when an Agent uses one it never created", asy
       () => guessed.url(),
       (error) => {
         assert.match(error.message, /^page label not found: p2\. /);
-        assert.match(error.message, /Managed Pages in task space 7: p1\./);
+        assert.match(
+          error.message,
+          /Managed Pages in task space "research": p1\./,
+        );
         assert.match(error.message, /await task\.newPage\(\)/);
         return true;
       },
@@ -2481,7 +2484,7 @@ test("Page reports a finished task when used after finish in the same round", as
 
     await assert.rejects(
       () => page.url(),
-      /^Error: page p1: task space 7 already finished; do not use Pages after task\.finish\(\)/,
+      /^Error: page p1: task space "research" already finished; do not use Pages after task\.finish\(\)/,
     );
   });
 });
@@ -2503,7 +2506,7 @@ test("Page reports user ownership for an unknown label in a space the user owns"
     );
     await assert.rejects(
       () => nextRound.page("p9").url(),
-      /^Error: page label not found: p9\. Task space 7 is owned by the user; claim it with claimTaskSpace\(7\)/,
+      /^Error: page label not found: p9\. Task space "research" is owned by the user; claim it with claimTaskSpace\("research"\)/,
     );
   });
 });
@@ -2917,7 +2920,8 @@ test("Page.goto stops a navigation that has not committed by its timeout", async
           /^page\.goto timed out after 100ms waiting for load; the navigation to "https:\/\/example\.test\/held" had not committed and was stopped, so the Page still shows its previous document\./,
         );
         assert.match(error.message, /Retry page\.goto\(url, \{ timeout \}\)/);
-        assert.match(error.message, /task\.newPage\(\)/);
+        // The Page works again, so the message must not send the Agent to a new one.
+        assert.doesNotMatch(error.message, /task\.newPage\(\)/);
         return true;
       },
     );
@@ -4215,6 +4219,7 @@ test("Page evaluate gives synchronous code an execution deadline", async () => {
         assert.equal(error.mayHaveLateEffects, true);
         assert.equal(error.pageResponsive, true);
         assert.match(error.message, /execution was stopped/i);
+        assert.match(error.message, /Reload or close the Page when/);
         return true;
       },
     );
@@ -4313,6 +4318,7 @@ test("Page evaluate terminates execution only after its health probe also times 
         assert.equal(error.mayHaveLateEffects, true);
         assert.equal(error.pageResponsive, true);
         assert.match(error.message, /renderer stopped responding/i);
+        assert.match(error.message, /Reload or close the Page when/);
         return true;
       },
     );
@@ -5139,7 +5145,7 @@ test("Page pointer methods dispatch through the addressed target session", async
   });
 });
 
-test("Page mouse movement updates the Ego Lite agent cursor", async () => {
+test("Page mouse movement updates the ego lite agent cursor", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
     const page = await openTestPage(task, "https://example.test/first");
@@ -8873,7 +8879,11 @@ test("a screenshot of a committed Page that has not rendered yet does not stop i
         );
         assert.match(error.message, /has not rendered one yet/);
         assert.match(error.message, /render-blocking resources/);
-        assert.match(error.message, /page\.waitForLoadState\(\)/);
+        assert.match(
+          error.message,
+          /page\.waitForLoadState\(\) and retry at most once/,
+        );
+        assert.match(error.message, /canvas\.toDataURL\('image\/png'\)/);
         assert.doesNotMatch(error.message, /not committed/);
         return true;
       },
@@ -9012,6 +9022,7 @@ test("evaluate stops a pending navigation when the Page never answers", async ()
           error.message,
           /^page\.evaluate on Page p1 timed out after \d+ms: a main-frame navigation had started but not committed, so the Page answered nothing\. It was stopped once that wait ran out, so the Page answers again and shows https:\/\/example\.test\/previous; the evaluation may still run late/,
         );
+        assert.match(error.message, /Reload or close the Page when/);
         assert.match(error.message, /page\.goto\(url, \{ timeout \}\)/);
         return true;
       },

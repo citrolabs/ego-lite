@@ -239,7 +239,7 @@ test("taskspace e2e useOrCreateTaskSpace reports a user-owned name as in use wit
   await assert.rejects(
     () =>
       runTaskspaceScript(ego, `await useOrCreateTaskSpace("checkout-flow")`),
-    /already exists and belongs to the user \(id 7\)/,
+    /already exists and belongs to the user\.\n.*claimTaskSpace\("checkout-flow"\)/,
   );
   assert.deepEqual(ego.calls, [["listTaskSpaces"]]);
 });
