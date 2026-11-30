@@ -136,8 +136,9 @@ observe the new state:
 
 - When you can already plan several actions on one page, do them in one round;
   observe in between only when the result would change the next action.
-- End the round with the wait for the final state and a snapshot, printed last;
-  otherwise you spend another browser call just to observe.
+- Keep the actions, the wait for their final result, and the snapshot in one
+  round, and print the snapshot last; otherwise you spend another browser call
+  just to observe.
 - Fetch only the page state the next step needs, in the cheapest form. Do not
   screenshot what a snapshot can tell you.
 - Once the page clearly shows the requested result, stop and go to "Finishing
@@ -217,10 +218,11 @@ Use the refs from that snapshot to act inside the iframe.
 
 ### Waiting for the result
 
-A click, fill, or select only sends the action. Then use `waitForURL()`,
-`waitForSelector()`, `waitForFunction()`, or `waitForLoadState()` to wait until
-the app shows the expected result; do not use a fixed delay. All time parameters
-are in milliseconds.
+Wait for the expected result: `waitForURL()` for a URL change,
+`waitForSelector()` for an element appearing or disappearing, and
+`waitForFunction()` for any other condition, checked in the page. Do not use
+`waitForTimeout()` in their place, or after `goto()`, which has already waited
+for the page's `load` event. All time parameters are in milliseconds.
 
 `snapshot()` does not wait for the page to settle, and element actions stop
 waiting for a missing target once the page is idle; when the content you expect
@@ -275,16 +277,16 @@ plain text.
 For rich text and editable tables, verify one small edit before repeating it in
 bulk.
 
-Pointer actions can take a `label` of 3–6 words, shown next to the Agent cursor
-to say what the action does.
+Give pointer actions a `label` of 3–6 words that says what the action does; it
+is shown next to the Agent cursor.
 
 ## Managing Pages and control
 
 ### Using several Pages
 
-Before opening a new Page, reuse one you are done with by calling `goto()` on
-it; if there is none, create a blank Page with `await task.newPage()` and
-navigate it.
+By default, work in one Page and open each URL in turn with `goto()`. Create a
+blank Page with `await task.newPage()` and navigate it only when two Pages must
+be open at the same time.
 
 `await task.pages()` returns the Pages in the space; `await task.tabs()` lists
 every tab as `{ label?, page, targetId, title, url, active, openedBy }`.
@@ -584,8 +586,7 @@ const userPage = task.userPage();
 Inspect the current page before deciding whether to retry; do not repeat blindly
 or switch to coordinates or raw CDP right away. Check whether the target is
 right, whether the app is still processing, and whether a JavaScript dialog or a
-new Page has appeared. Then choose a wait condition as in "Waiting for the
-result".
+new Page has appeared.
 
 ### CDP parameters and console events
 

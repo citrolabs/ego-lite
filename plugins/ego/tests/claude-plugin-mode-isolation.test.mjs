@@ -75,8 +75,8 @@ function assertTaskSpaceSafety(skill, label) {
   );
   assert.match(
     text,
-    /only sends the action\. Then use .*? to wait until the app shows the expected result/,
-    `${label} must distinguish sending an action from a verified outcome`,
+    /Wait for the expected result: `waitForURL\(\)` for a URL change/,
+    `${label} must tell the agent to wait for the outcome of an action`,
   );
 }
 
