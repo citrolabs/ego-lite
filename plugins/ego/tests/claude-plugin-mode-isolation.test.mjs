@@ -45,12 +45,12 @@ function assertTaskSpaceSafety(skill, label) {
   );
   assert.match(
     text,
-    /To continue an earlier goal, find its space by name and continue there if it still exists, whatever state it was left in/,
+    /is a follow-up to that goal: find its space by name and continue there if it still exists, whatever state it was left in/,
     `${label} must resume the existing TaskSpace across rounds`,
   );
   assert.match(
     text,
-    /another space that belongs to the user or is inactive\.\*\* Claim it only when the user explicitly asks/,
+    /another space that belongs to the user or whose task has ended\.\*\* Claim it only when the user explicitly asks/,
     `${label} must not implicitly claim a user-owned TaskSpace`,
   );
   assert.match(
@@ -170,7 +170,10 @@ test("versioned guide restores v2 Pages across script rounds", () => {
     /await taskSpace\("trip"\);\s+const page = task\.page\("p1"\);/,
   );
   assert.doesNotMatch(skill, /task\.adopt\(|task\.release\(/);
-  assert.match(skill, /After the page changes,\s+take a new snapshot/);
+  assert.match(
+    skill.replace(/\s+/g, " "),
+    /After the page changes, take a new snapshot/,
+  );
   assert.doesNotMatch(
     skill,
     /switchTaskSpace|completeTaskSpace|closeTaskSpace/,

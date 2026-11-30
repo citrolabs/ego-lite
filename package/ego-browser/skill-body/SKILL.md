@@ -7,7 +7,7 @@ date: "2026-11-29"
 
 ## Core concepts
 
-- **User goal**: one thing the user asks for, plus the follow-up requests that
+- **User goal**: one thing the user wants done, plus the follow-up requests that
   continue it.
 - **Task space (TaskSpace)**: holds the tabs for one user goal.
 - **Page**: a tab in a task space, referred to by a label such as `p1` or `p2`.
@@ -165,9 +165,11 @@ the original Page, check this one first.
 
 ### When the user sends a new message
 
-After a new user message, the first script chooses the space. For a new goal,
-call `taskSpace()` with a new name. To continue an earlier goal, find its space
-by name and continue there if it still exists, whatever state it was left in:
+After a new user message, the first script chooses the space. A message
+unrelated to any earlier goal is a new goal: call `taskSpace()` with a new name.
+A message related to an earlier goal, including one that builds on its result,
+is a follow-up to that goal: find its space by name and continue there if it
+still exists, whatever state it was left in:
 
 ```js
 const NAME = "trip"; // the earlier goal's space name
@@ -186,8 +188,8 @@ console.log(await task.tabs());
 
 ### Choosing elements from a snapshot
 
-Take a snapshot before choosing an unfamiliar target. After the page changes,
-take a new snapshot and use the refs from it.
+Take a snapshot before acting on an element you have not seen yet. After the
+page changes, take a new snapshot and use the refs from it.
 
 Element actions accept these target forms:
 
@@ -202,16 +204,16 @@ Element actions accept these target forms:
 
 Snapshot node names are accessibility roles and work directly in `loc=role:`.
 Use a ref for the current action, and `loc=...` to find the element again later.
-When a useful node has no ref, build a selector from its role, text, or context.
-A selector must match exactly one element; see "Selectors and page scope" for
-the matching rules.
+When the node you need has no ref, build a selector from its role, text, or
+context. A selector must match exactly one element; see "Selectors and page
+scope" for the matching rules.
 
 `page.snapshot()` covers only the current viewport by default;
 `page.snapshot({ scope: "full_page" })` covers the whole page. For an iframe,
 take a subtree snapshot rooted at the ref on its `iframe` line:
 `console.log(await page.snapshot({ scope: "subtree", root: "@12" }));`
 
-Act inside the iframe with the refs it returns.
+Use the refs from that snapshot to act inside the iframe.
 
 ### Waiting for the result
 
@@ -242,8 +244,8 @@ When an action fails, see "An action did not produce the expected result".
 ### Screenshots, mouse, and keyboard
 
 Canvases, maps, rich text editors, and spreadsheets may expose too little DOM.
-Then take a screenshot, find the position with an image viewer, and use the
-mouse and keyboard:
+In that case, take a screenshot, view it to find the position, and use the mouse
+and keyboard:
 
 ```js
 const path = await page.screenshot({ path: "/absolute/path/before.png" });
@@ -273,24 +275,25 @@ plain text.
 For rich text and editable tables, verify one small edit before repeating it in
 bulk.
 
-Pointer actions can take a short `label` of 3–6 words, so the description next
-to the Agent cursor matches the action.
+Pointer actions can take a `label` of 3–6 words, shown next to the Agent cursor
+to say what the action does.
 
 ## Managing Pages and control
 
 ### Using several Pages
 
-When you need a new Page, first reuse one you no longer need with `goto()`; if
-there is none, create a blank Page with `await task.newPage()` and navigate it.
+Before opening a new Page, reuse one you are done with by calling `goto()` on
+it; if there is none, create a blank Page with `await task.newPage()` and
+navigate it.
 
 `await task.pages()` returns the Pages in the space; `await task.tabs()` lists
 every tab as `{ label?, page, targetId, title, url, active, openedBy }`.
 
 ### When the user must act
 
-Set site permissions in advance as in "Browser permission requests"; leave
-permission prompts already showing, device choosers, and other browser-owned
-prompts to the user.
+Set site permissions in advance as in "Browser permission requests"; the user
+handles permission prompts that are already showing, device choosers, and other
+prompts the browser itself shows.
 
 For a login without credentials from the user, a CAPTCHA, human verification,
 two-factor authentication, or another manual step, call `await task.handOff()`,
@@ -316,7 +319,7 @@ const task = await taskSpace("trip");
 // Default: close your Pages, including ones kept earlier.
 await task.finish({ keep: [] });
 
-// Exception, instead of the default: keep only the result Page for the user.
+// Exception (replaces the default above): keep only the result Page for the user.
 await task.finish({ keep: ["p2"] });
 ```
 
@@ -347,9 +350,9 @@ await popupPage.waitForLoadState();
 ```
 
 Actions such as `click()` also return a receipt, and `receipt.popups` lists the
-popups noticed right away as `{ label, targetId }` entries. Get the Page with
-`task.page(receipt.popups[0].label)` and continue there; when the destination
-matters, also wait for the URL.
+popups that opened immediately as `{ label, targetId }` entries. Get the Page
+with `task.page(receipt.popups[0].label)` and continue there; when the
+destination matters, also wait for the URL.
 
 Synchronous JavaScript dialogs appear in `receipt.dialog` or `page.info()`.
 Accept or dismiss the dialog before continuing:
@@ -392,9 +395,9 @@ await download.saveAs("/absolute/path/report.pdf");
 
 `download.saveAs()` must be called before the current script ends. The temporary
 file from `download.path()` is deleted when the round ends. `failure()`,
-`cancel()`, and `delete()` report a failure, cancel the download, or delete the
-file. The runtime manages the download directory; do not set another through raw
-CDP.
+`cancel()`, and `delete()` report a failure, cancel the download, or delete its
+temporary file. The runtime manages the download directory; do not set another
+through raw CDP.
 
 ## Page code and requests
 
@@ -439,7 +442,8 @@ const response = await page.fetch("/api/items", {
 Save a binary response straight to a file instead of converting it to text:
 `await page.fetch("/image.png", { saveAs: "/absolute/path/image.png" });`
 
-For requests that need none of that, use the standard Node.js `fetch()`.
+For requests that do not need the page's cookies or Service Worker, use
+Node.js's own `fetch()`.
 
 ### Using CDP
 
@@ -455,7 +459,7 @@ events".
 ## API reference
 
 For exact signatures and less common options, call `help()` or
-`help("page.click")` in a script; it prints by itself, so do not wrap it in
+`help("page.click")` in a script; it prints its own output, so do not wrap it in
 `console.log`.
 
 ### TaskSpace
@@ -522,10 +526,10 @@ system.
 
 ### Browser permission requests
 
-Browser permissions that CDP supports can be set before the site asks, for the
-current round only. Set the permission type in `permission`; use `denied` for
-requests unrelated to the task, and `granted` only after the user explicitly
-allows it. This example uses geolocation:
+Browser permissions that CDP supports can be set before the site asks; the
+setting lasts only for the current round. Set the permission type in
+`permission`; use `denied` for requests unrelated to the task, and `granted`
+only after the user explicitly allows it. This example uses geolocation:
 
 ```js
 const { targetInfo } = await page.cdp("Target.getTargetInfo");
@@ -540,13 +544,13 @@ await page.cdp("Browser.setPermission", {
 ### Space names and resuming
 
 - **The name is already in use.** When `taskSpace(name)` fails with
-  `EGO_TASK_SPACE_NAME_IN_USE` and the space is one you finished for the current
-  goal with Pages kept, claim it as in "When the user sends a new message";
-  otherwise follow the error.
-- **You need to enter another space that belongs to the user or is inactive.**
-  Claim it only when the user explicitly asks. Find it with `listTaskSpaces()`,
-  then claim it by name. If the user's space has no name or shares one with
-  another space, use the entry's `id` field instead.
+  `EGO_TASK_SPACE_NAME_IN_USE`: if you finished that space earlier for the
+  current goal and kept Pages in it, claim it as in "When the user sends a new
+  message"; otherwise follow the error.
+- **You need to enter another space that belongs to the user or whose task has
+  ended.** Claim it only when the user explicitly asks. Find it with
+  `listTaskSpaces()`, then claim it by name. If the user's space has no name or
+  shares one with another space, use the entry's `id` field instead.
 
 ```js
 const spaces = await listTaskSpaces();
