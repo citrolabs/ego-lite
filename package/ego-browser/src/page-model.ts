@@ -383,6 +383,8 @@ type PageWaitForFileChooserOptions = {
   timeout?: number;
 };
 
+type PageLoadState = "domcontentloaded" | "load" | "networkidle";
+
 type PageWaitForEventOptions = {
   timeout?: number;
 };
@@ -2777,15 +2779,33 @@ class Page {
   }
 
   async waitForLoadState(
-    state: "domcontentloaded" | "load" | "networkidle" = "load",
+    state:
+      | PageLoadState
+      | (PageWaitForLoadStateOptions & { state?: PageLoadState }) = "load",
     options: PageWaitForLoadStateOptions = {},
   ): Promise<void> {
+    // Agents also write waitForLoadState({ state, timeout }), after the shape
+    // of waitForSelector(selector, { state }). Rejecting it stops a script
+    // whose navigation already ran, so read it as the positional form.
+    let loadState: PageLoadState;
+    if (typeof state === "object") {
+      const { state: named = "load", ...rest } = state ?? {};
+      options = { ...rest, ...options };
+      loadState = named;
+    } else {
+      loadState = state;
+    }
     validatePublicApiOptions("Page.waitForLoadState", options);
     const page = await this.#resolve();
     return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       try {
-        await waitForLoadStateInPage(this.#services, sessionId, state, options);
+        await waitForLoadStateInPage(
+          this.#services,
+          sessionId,
+          loadState,
+          options,
+        );
       } finally {
         await this.#invalidateRefs(page);
       }

@@ -6752,6 +6752,30 @@ test("Page wait methods reject invalid states and millisecond timeouts", async (
       () => page.waitForLoadState("commit"),
       /supports only "domcontentloaded", "load", and "networkidle"/,
     );
+
+    // The state may also arrive inside the options object.
+    await page.waitForLoadState({ state: "domcontentloaded", timeout: 1 });
+    fixture.setDocumentLifecycle({
+      readyState: "complete",
+      domContentLoaded: true,
+    });
+    await page.waitForLoadState({ timeout: 10 });
+    fixture.setDocumentLifecycle({
+      readyState: "interactive",
+      domContentLoaded: true,
+    });
+    await assert.rejects(
+      () => page.waitForLoadState({ state: "load", timeout: 1 }),
+      /waitForLoadState\(load\) timed out after 1ms/,
+    );
+    await assert.rejects(
+      () => page.waitForLoadState({ state: "complete" }),
+      /supports only "domcontentloaded", "load", and "networkidle"/,
+    );
+    await assert.rejects(
+      () => page.waitForLoadState({ state: "load", waitUntil: "load" }),
+      /received unknown option: waitUntil/,
+    );
     await assert.rejects(
       () => page.waitForSelector("#ready", { timeout: 0 }),
       /positive number of milliseconds/,
