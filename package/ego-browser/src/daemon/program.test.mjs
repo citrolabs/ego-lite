@@ -466,6 +466,26 @@ test("an uninitialized var redeclaration keeps the value; let initializes", asyn
   assert.deepEqual((await runCell(cell, "redeclare")).value, [1, null]);
 });
 
+test("a shared reference serializes in full; only a real cycle is marked", async () => {
+  const cell = wrapProgram(
+    rewriteProgram(
+      'const row = { id: 1 };\nconst loop = { name: "l" }; loop.self = loop;\n({ first: row, second: row, list: [row, row], loop })',
+    ),
+    {
+      requestId: "shared",
+      timeoutMs: 1_000,
+      spillDir: "/s",
+      inlineLimit: 1_000_000,
+    },
+  );
+  assert.deepEqual((await runCell(cell, "shared")).value, {
+    first: { id: 1 },
+    second: { id: 1 },
+    list: [{ id: 1 }, { id: 1 }],
+    loop: { name: "l", self: "[Circular]" },
+  });
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.

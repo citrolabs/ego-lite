@@ -141,9 +141,40 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         process.stderr.write("[ego-run] daemon is not running\n");
         return 0;
       }
-      await request(paths, { cmd: "shutdown" }, { timeoutMs: 5_000 });
-      process.stderr.write("[ego-run] daemon stopping\n");
-      return 0;
+      const reply = await request(
+        paths,
+        { cmd: "shutdown" },
+        { timeoutMs: 5_000 },
+      );
+      if (reply.ok) {
+        process.stderr.write("[ego-run] daemon stopping\n");
+        return 0;
+      }
+      // A daemon from another release refuses requests of this protocol
+      // version. Its lock names the process, which belongs to this user.
+      const pid = Number(
+        (() => {
+          try {
+            return readFileSync(paths.lockFile, "utf8").trim();
+          } catch {
+            return "";
+          }
+        })(),
+      );
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        try {
+          process.kill(pid, "SIGTERM");
+          process.stderr.write(
+            `[ego-run] daemon (pid ${pid}) refused the request (${(reply as ErrorResponse).error?.message ?? "unknown error"}); sent it SIGTERM\n`,
+          );
+          return 0;
+        } catch {
+          // fall through to the failure below
+        }
+      }
+      fail(
+        `[ego-run] the daemon did not accept the stop request: ${(reply as ErrorResponse).error?.message ?? "unknown error"}`,
+      );
     }
     if (sub === "status") {
       const status = await daemonStatus(paths);

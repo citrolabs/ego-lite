@@ -402,15 +402,18 @@ ${program.body}
   }
 })();
 function ${P}replacer() {
-  const seen = new WeakSet();
+  // The objects on the path from the root to the value being visited: only
+  // a value that contains itself is circular, not one referenced twice.
+  const ancestors = [];
   return function (key, value) {
     if (typeof value === "bigint") return value.toString() + "n";
     if (typeof value === "function") return "[Function " + (value.name || "anonymous") + "]";
     if (typeof value === "symbol") return value.toString();
     if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };
     if (value && typeof value === "object") {
-      if (seen.has(value)) return "[Circular]";
-      seen.add(value);
+      while (ancestors.length && ancestors[ancestors.length - 1] !== this) ancestors.pop();
+      if (ancestors.includes(value)) return "[Circular]";
+      ancestors.push(value);
       if (typeof value.label === "string" && typeof value.goto === "function") return { "$page": value.label };
       if (typeof value.spaceId !== "undefined" && typeof value.finish === "function") return { "$taskSpace": value.spaceId, name: value.name };
     }

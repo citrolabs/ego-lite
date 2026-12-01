@@ -366,7 +366,9 @@ export class Daemon {
         ),
       );
     }
-    if (request.v !== PROTOCOL_VERSION) {
+    // `shutdown` is exempt: it is how a client with another protocol version
+    // replaces this daemon, and it is still checked against the token below.
+    if (request.v !== PROTOCOL_VERSION && request.cmd !== "shutdown") {
       return failure(
         id,
         new ProtocolError(
