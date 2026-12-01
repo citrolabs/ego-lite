@@ -33,8 +33,6 @@ const HOST_PROGRAM_LISTENERS = Symbol.for("ego-browser.hostProgramListeners");
  * `process`: `ego:script-start` before a program runs and `ego:script-end`
  * after it settled, whose listeners it awaits (2 s cap) before taking the
  * program's output. A direct run emits neither and keeps the beforeExit path.
- * Installed once per process, even when two copies of the SDK load (the
- * bundled one and a `--sdk-path` one).
  */
 /**
  * End a program for a host that keeps the context alive: release the program
@@ -46,20 +44,38 @@ async function endHostProgram(): Promise<void> {
   await finalizeRoundStatus();
 }
 
+type HostProgramHooks = {
+  start(): void;
+  end(thrown: boolean): Promise<void>;
+};
+
 function installHostProgramListeners(): void {
-  const host = process as unknown as Record<symbol, boolean | undefined>;
-  if (host[HOST_PROGRAM_LISTENERS]) return;
-  host[HOST_PROGRAM_LISTENERS] = true;
-  process.on("ego:script-start", () => {
-    // Output written between programs (a timer the last one left) belongs to
-    // no program; the host drops its own capture of it the same way.
-    resetSink();
-    beginProgram();
-  });
-  process.on("ego:script-end", async (event?: { thrown?: boolean }) => {
-    await endHostProgram();
-    flushRound(process.stdout, Boolean(event?.thrown));
-  });
+  const host = process as unknown as Record<
+    symbol,
+    HostProgramHooks | undefined
+  >;
+  const installed = host[HOST_PROGRAM_LISTENERS] !== undefined;
+  // The listeners are process-wide, but each SDK copy has its own output sink
+  // and program scope. They delegate to the copy installed last, which is the
+  // one whose helpers and console the scripts use (a `--sdk-path` copy loads
+  // after the bundled one).
+  host[HOST_PROGRAM_LISTENERS] = {
+    start() {
+      // Output written between programs (a timer the last one left) belongs
+      // to no program; the host drops its own capture of it the same way.
+      resetSink();
+      beginProgram();
+    },
+    async end(thrown) {
+      await endHostProgram();
+      flushRound(process.stdout, thrown);
+    },
+  };
+  if (installed) return;
+  process.on("ego:script-start", () => host[HOST_PROGRAM_LISTENERS]?.start());
+  process.on("ego:script-end", (event?: { thrown?: boolean }) =>
+    host[HOST_PROGRAM_LISTENERS]?.end(Boolean(event?.thrown)),
+  );
 }
 
 type HelperFunction = (...args: unknown[]) => unknown;

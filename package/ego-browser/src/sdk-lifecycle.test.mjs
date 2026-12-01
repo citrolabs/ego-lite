@@ -1,9 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 test("disposeEgoSdk releases native callbacks and rejects pending CDP work", () => {
   const sdkUrl = new URL("../dist/src/index.js", import.meta.url).href;
@@ -84,14 +93,27 @@ test("disposeEgoSdk releases native callbacks and rejects pending CDP work", () 
 
 test("the SDK follows a host's program lifecycle events and drains each program's output at its end", () => {
   const sdkUrl = new URL("../dist/src/index.js", import.meta.url).href;
+  // An independent module graph: its own index, output sink and page model.
+  const copyDir = mkdtempSync(join(tmpdir(), "ego-sdk-copy-"));
+  cpSync(new URL("../dist/src", import.meta.url), join(copyDir, "src"), {
+    recursive: true,
+  });
+  symlinkSync(
+    new URL("../node_modules", import.meta.url),
+    join(copyDir, "node_modules"),
+  );
+  writeFileSync(join(copyDir, "package.json"), '{"type":"module"}');
+  const secondCopyUrl = pathToFileURL(join(copyDir, "src/index.js")).href;
   const script = `
     const chunks = [];
     let phase = "before";
     process.stdout.write = (chunk) => { chunks.push([phase, String(chunk)]); return true; };
     globalThis.ego = { sendCDPMessage() {} };
     await import(${JSON.stringify(sdkUrl)});
-    // A second copy of the SDK (bundled plus --sdk-path) must not double the listeners.
-    await import(${JSON.stringify(sdkUrl + "?second-copy")});
+    // A second copy of the SDK (bundled plus --sdk-path) must not double the
+    // listeners, and the copy loaded last owns the console the scripts use, so
+    // the listeners must drive its sink, not the first copy's.
+    await import(${JSON.stringify(secondCopyUrl)});
     const end = async (id, thrown) => {
       for (const listener of process.listeners("ego:script-end")) await listener({ id, thrown });
     };
@@ -120,6 +142,7 @@ test("the SDK follows a host's program lifecycle events and drains each program'
       encoding: "utf8",
     },
   );
+  rmSync(copyDir, { recursive: true, force: true });
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stderr.trim().split("\n").pop());
   assert.equal(report.starts, 1, "one start listener for two SDK copies");

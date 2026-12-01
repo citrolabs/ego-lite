@@ -265,6 +265,7 @@ test("queue time counts against the deadline and a late program never starts", a
     { cmd: "exec", session: "s", program: "1", timeoutMs: 5000 },
     "req-1",
   );
+  const queuedAt = Date.now();
   await assert.rejects(
     sessions.exec(
       { cmd: "exec", session: "s", program: "2", timeoutMs: 1000 },
@@ -272,6 +273,10 @@ test("queue time counts against the deadline and a late program never starts", a
     ),
     (error) =>
       error.code === "EGO_RUN_DEADLINE" && /did not start/.test(error.message),
+  );
+  assert.ok(
+    Date.now() - queuedAt < 1250,
+    "the queued request is answered at its own deadline, before req-1 ends",
   );
   assert.equal((await first).ok, true);
   assert.equal(transports[0].cells.length, 1, "req-2 was never sent");

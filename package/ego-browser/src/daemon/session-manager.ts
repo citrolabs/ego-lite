@@ -155,7 +155,26 @@ export class SessionManager {
     }
     const queuedAt = this.#now();
     session.queued += 1;
+    // A program still queued when its deadline passes is answered then, not
+    // when the program ahead of it finally ends; `run` sees the same expiry
+    // when its turn comes and does not start it.
+    let started = false;
+    let queueTimer: NodeJS.Timeout | undefined;
+    const expiredInQueue = new Promise<never>((_, reject) => {
+      queueTimer = setTimeout(() => {
+        if (started) return;
+        reject(
+          new ProtocolError(
+            ErrorCodes.DEADLINE,
+            `the ${timeoutMs} ms deadline passed while waiting for session ${session.id}; the program did not start`,
+          ),
+        );
+      }, timeoutMs);
+      queueTimer.unref?.();
+    });
     const run = async (): Promise<ExecResponse> => {
+      started = true;
+      clearTimeout(queueTimer);
       session.queued -= 1;
       session.busy = true;
       const queueMs = this.#now() - queuedAt;
@@ -264,7 +283,7 @@ export class SessionManager {
     };
     const result = session.chain.then(run, run);
     session.chain = result.catch(() => {});
-    return result;
+    return Promise.race([result, expiredInQueue]);
   }
 
   #assertOpen(session: Session) {
