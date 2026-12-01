@@ -2940,14 +2940,10 @@ class Page {
           // Raw CDP can navigate or mutate the document, so existing refs are no
           // longer safe even when the command looked observational.
           await this.#invalidateRefs(page);
-          // Raw input carries user activation like the input helpers do,
-          // so the page may have focused another tab.
-          if (
-            method === "Target.activateTarget" ||
-            method === "Page.bringToFront" ||
-            method.startsWith("Input.")
-          )
-            invalidateActivation();
+          // Raw CDP can move the foreground in more ways than can be listed
+          // (activation, input, an evaluation with userGesture), so no raw
+          // command leaves the cached activation in place.
+          invalidateActivation();
         }
       },
       // Raw input events need the space to themselves like other input.
@@ -3379,6 +3375,9 @@ class Page {
     const page = await this.#resolve();
     return this.#sharedPage(page, async ({ sessionId }) => {
       if (activate) await this.#activate(page.targetId);
+      // Page code may focus another tab (a script can carry user activation
+      // over from earlier input); the next call must not trust the cache.
+      invalidateActivation();
       try {
         return await evaluateInSession<T>(
           this.#services,

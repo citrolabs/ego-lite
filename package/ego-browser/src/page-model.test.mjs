@@ -6313,6 +6313,34 @@ test("repeated handles of one space share a single browser-event subscription", 
   });
 });
 
+test("an evaluation or any raw CDP command drops the cached activation", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/first");
+    const activations = () =>
+      fixture.calls.filter(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Target.activateTarget" &&
+          params.targetId === "target-1",
+      ).length;
+    await page.snapshot();
+    await page.evaluate("1 + 1");
+    let before = activations();
+    await page.snapshot();
+    assert.equal(activations(), before + 1, "after page.evaluate");
+
+    await page.cdp("Runtime.evaluate", { expression: "1" });
+    before = activations();
+    await page.snapshot();
+    assert.equal(activations(), before + 1, "after a raw Runtime.evaluate");
+
+    before = activations();
+    await page.snapshot();
+    assert.equal(activations(), before, "observations still share one");
+  });
+});
+
 test("raw CDP input drops the cached activation like the input helpers", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
