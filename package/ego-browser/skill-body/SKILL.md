@@ -34,9 +34,9 @@ date: "2026-11-29"
 - **Do not close the user's Pages.** A Page marked `(user)` in the last line of
   output (`openedBy: "unknown"`) belongs to the user; you may operate it, but
   close it only when the user asks.
-- **When the goal is done, call `task.finish({ keep: [] })` in a new round.** Do
-  not ask whether to keep Pages, and do not call it when you stopped because the
-  user took over or an error occurred. See "Finishing when done".
+- **Every time a goal is done, call `task.finish({ keep: [] })` in a new
+  round.** Do not ask whether to keep Pages, and do not call it when you stopped
+  because the user took over or an error occurred. See "Finishing when done".
 - **Before clearing cookies, cache, or storage, read
   `references/clearing-state.md`** in the ego-browser Skill directory; some
   clearing operations affect the whole browser profile.
@@ -284,10 +284,10 @@ is shown next to the Agent cursor.
 
 ### Using several Pages
 
-The last line of output lists the open Pages. To open a new URL, call `goto()`
-on one of your own Pages that you are done with; this saves memory. For parallel
-work, create blank Pages with `await task.newPage()` and navigate them, and try
-to keep at most five open.
+The last line of output lists the open Pages. To open a new URL, **call `goto()`
+on one of your own Pages that you have already used instead of opening a new
+one**, to save precious RAM. Create blank Pages with `await task.newPage()` and
+navigate them only for parallel work, and try to keep at most five open.
 
 `await task.pages()` returns the Pages in the space; `await task.tabs()` lists
 every tab as `{ label?, page, targetId, title, url, active, openedBy }`.
