@@ -138,7 +138,10 @@ export async function waitForPosts(page, context, { emptyIsOk = true } = {}) {
   try {
     await page.waitForSelector(ARTICLE, { timeout: 15_000 });
     return true;
-  } catch {
+  } catch (error) {
+    // Native errors (the user took control, the space ended) carry an
+    // error_code and must reach the Agent unchanged.
+    if (error?.error_code) throw error;
     const state = await page.evaluate(pageStateInPage);
     if (state.articles > 0) return true;
     if (state.loginWall) {

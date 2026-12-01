@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import {
   existsSync,
@@ -894,11 +895,27 @@ export async function bundleFromOrigin(
 
 // ---------------------------------------------------------------------------
 
+const networkCancellation = new AsyncLocalStorage<AbortSignal>();
+
+/**
+ * Run `fn` so that the plugin store's network requests (index refresh,
+ * bundle downloads) started inside it abort when `signal` does.
+ */
+export function withNetworkCancellation<T>(
+  signal: AbortSignal,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return networkCancellation.run(signal, fn);
+}
+
 async function readUrlText(url: string, timeoutMs: number): Promise<string> {
   if (url.startsWith("file:")) return readFileSync(fileURLToPath(url), "utf8");
   if (isAbsolute(url)) return readFileSync(url, "utf8");
+  const cancelled = networkCancellation.getStore();
   const response = await fetch(url, {
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: cancelled
+      ? AbortSignal.any([AbortSignal.timeout(timeoutMs), cancelled])
+      : AbortSignal.timeout(timeoutMs),
     headers: { accept: "application/json" },
   });
   if (!response.ok) {

@@ -1079,7 +1079,13 @@ test("the timeout covers resolving the plugin too", async (t) => {
   const box = sandbox(t);
   box.publish("bundled", { id: "demo", version: "1.0.0" });
   // The network index never answers; the stale cache makes resolution wait.
-  const server = createServer(() => {});
+  let requestClosed;
+  const closed = new Promise((resolve) => {
+    requestClosed = resolve;
+  });
+  const server = createServer((request) => {
+    request.socket.on("close", requestClosed);
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.closeAllConnections?.() ?? server.close());
   t.after(() => server.close());
@@ -1093,6 +1099,35 @@ test("the timeout covers resolving the plugin too", async (t) => {
     { code: "TIMEOUT", message: /including installing or updating/ },
   );
   assert.ok(Date.now() - started < 2_000);
+  // The request itself was aborted, so it cannot keep the process alive.
+  await Promise.race([
+    closed,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("request still open")), 2_000),
+    ),
+  ]);
+});
+
+test("SITE_CHANGED is not retried after the round recorded a hard stop", async (t) => {
+  const box = sandbox(t);
+  resetSink();
+  t.after(resetSink);
+  globalThis.__markHardStop = markHardStop;
+  box.publish("bundled", {
+    id: "hidden",
+    version: "1.0.0",
+    body: `export default async (args, { fail }) => {
+      globalThis.__markHardStop("The user is controlling this task space.");
+      fail("SITE_CHANGED", "selector wait failed");
+    };\n`,
+  });
+  await installPlugin("hidden");
+  // A fixed version exists, which a SITE_CHANGED retry would install.
+  box.publish("remote", { id: "hidden", version: "1.0.1" });
+  await assert.rejects(runPluginCommand(page, task, "hidden/read"), {
+    code: "SITE_CHANGED",
+  });
+  assert.equal(readLock().plugins.hidden.version, "1.0.0");
 });
 
 test("a nested plugin call stops when the outer plugin times out", async (t) => {

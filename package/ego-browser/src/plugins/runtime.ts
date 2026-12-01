@@ -6,7 +6,11 @@ import {
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { bufferOutput, createRoundConsole } from "../output-sink.js";
+import {
+  bufferOutput,
+  createRoundConsole,
+  hardStopRecorded,
+} from "../output-sink.js";
 import { validatePublicApiOptions } from "../public-api-schema.js";
 import { PluginError, attributePluginError } from "./errors.js";
 import {
@@ -37,6 +41,7 @@ import {
   refreshOfficialIndex,
   resolveInstalled,
   snapshotLocalPlugin,
+  withNetworkCancellation,
   revocationFor,
   scanLocalPlugins,
   type OfficialCatalog,
@@ -86,7 +91,11 @@ export async function runPluginCommand(
       `did not finish within ${timeoutMs} ms (including installing or updating it)`,
       { plugin: `${id}/${command}` },
     );
-  let plugin = await withinDeadline(resolveForRun(id), remaining, timedOut);
+  let plugin = await withinDeadline(
+    () => resolveForRun(id),
+    remaining,
+    timedOut,
+  );
   notePluginUsed(page.spaceId, task.name, id);
   try {
     return await executeCommand(
@@ -101,6 +110,8 @@ export async function runPluginCommand(
     if (
       !(error instanceof PluginError) ||
       error.code !== "SITE_CHANGED" ||
+      // A plugin that hid a hard stop behind SITE_CHANGED must not be retried.
+      hardStopRecorded() ||
       plugin.source !== "official" ||
       plugin.lock?.pinned ||
       // A command that changes site data may have done so before its result
@@ -110,7 +121,7 @@ export async function runPluginCommand(
       throw error;
     }
     const updated = await withinDeadline(
-      updateOfficialAfterSiteChange(plugin),
+      () => updateOfficialAfterSiteChange(plugin),
       remaining,
       timedOut,
     ).catch(() => undefined);
@@ -129,18 +140,25 @@ export async function runPluginCommand(
 
 /** Reject with `timedOut()` once the call's deadline passes. */
 async function withinDeadline<T>(
-  work: Promise<T>,
+  work: () => Promise<T>,
   remaining: () => number,
   timedOut: () => Error,
 ): Promise<T> {
-  work.catch(() => {});
   if (remaining() <= 0) throw timedOut();
+  // Network requests started by `work` abort at the deadline, so none keeps
+  // the round's process alive after the caller saw TIMEOUT.
+  const controller = new AbortController();
+  const running = withNetworkCancellation(controller.signal, work);
+  running.catch(() => {});
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      work,
+      running,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(timedOut()), remaining());
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(timedOut());
+        }, remaining());
       }),
     ]);
   } finally {

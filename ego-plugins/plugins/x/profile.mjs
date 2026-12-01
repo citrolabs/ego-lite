@@ -15,7 +15,10 @@ export default async function profile(args, context) {
         timeout: 15_000,
       },
     );
-  } catch {
+  } catch (error) {
+    // Native errors (the user took control, the space ended) carry an
+    // error_code and must reach the Agent unchanged.
+    if (error?.error_code) throw error;
     context.fail("SITE_CHANGED", "the profile header did not appear");
   }
   const result = await page.evaluate((expected) => {

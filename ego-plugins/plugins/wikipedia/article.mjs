@@ -29,7 +29,10 @@ export default async function article(args, context) {
   }
   try {
     await page.waitForSelector("#mw-content-text", { timeout: 15_000 });
-  } catch {
+  } catch (error) {
+    // Native errors (the user took control, the space ended) carry an
+    // error_code and must reach the Agent unchanged.
+    if (error?.error_code) throw error;
     context.fail("SITE_CHANGED", `no #mw-content-text on ${url}`);
   }
   const result = await page.evaluate(extractArticleInPage, {
