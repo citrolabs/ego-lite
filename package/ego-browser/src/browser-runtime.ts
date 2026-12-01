@@ -553,9 +553,13 @@ type HeldInput = {
 };
 const heldInput = new WeakMap<AbortSignal, Map<string, HeldInput>>();
 
-function trackHeldInput(method: string, params: any, sessionId?: string) {
+function trackHeldInput(
+  method: string,
+  params: any,
+  sessionId?: string,
+): (() => void) | undefined {
   const signal = ambientAbortSignal();
-  if (!signal || !method.startsWith("Input.")) return;
+  if (!signal || !method.startsWith("Input.")) return undefined;
   let held = heldInput.get(signal);
   if (!held) heldInput.set(signal, (held = new Map()));
   const type = params?.type;
@@ -573,7 +577,7 @@ function trackHeldInput(method: string, params: any, sessionId?: string) {
           nativeVirtualKeyCode: params.nativeVirtualKeyCode,
         },
       });
-    } else if (type === "keyUp") held.delete(key);
+    } else if (type === "keyUp") return () => held.delete(key);
   } else if (method === "Input.dispatchMouseEvent") {
     const key = `mouse:${sessionId}:${params.button}`;
     if (type === "mousePressed") {
@@ -588,7 +592,7 @@ function trackHeldInput(method: string, params: any, sessionId?: string) {
           clickCount: params.clickCount ?? 1,
         },
       });
-    } else if (type === "mouseReleased") held.delete(key);
+    } else if (type === "mouseReleased") return () => held.delete(key);
   } else if (method === "Input.dispatchTouchEvent") {
     const key = `touch:${sessionId}`;
     if (type === "touchStart") {
@@ -597,8 +601,11 @@ function trackHeldInput(method: string, params: any, sessionId?: string) {
         sessionId,
         params: { type: "touchCancel", touchPoints: [] },
       });
-    } else if (type === "touchEnd" || type === "touchCancel") held.delete(key);
+    } else if (type === "touchEnd" || type === "touchCancel") {
+      return () => held.delete(key);
+    }
   }
+  return undefined;
 }
 
 /**
@@ -612,12 +619,13 @@ export async function releaseHeldInput(signal: AbortSignal): Promise<void> {
   resetAmbientInput(signal);
   const held = heldInput.get(signal);
   if (!held || held.size === 0) return;
-  const pending = [...held.values()];
-  held.clear();
+  // An entry stays recorded until its release was sent, so a failed one can
+  // be retried by a later cleanup.
   await Promise.allSettled(
-    pending.map(({ method, params, sessionId }) =>
-      browserCdp(method, params, sessionId, 2_000),
-    ),
+    [...held].map(async ([key, { method, params, sessionId }]) => {
+      await browserCdp(method, params, sessionId, 2_000);
+      held.delete(key);
+    }),
   );
 }
 
@@ -687,7 +695,20 @@ export async function browserCdp(
   timeoutMs = responseTimeoutMs(),
 ) {
   if (!isInputRelease(method, params)) throwIfAmbientAborted();
-  trackHeldInput(method, params, sessionId);
+  // A press is recorded before it is sent; a release clears the record only
+  // once it was sent, so a failed release is still retried by the cleanup.
+  const released = trackHeldInput(method, params, sessionId);
+  const response = await sendBrowserCdp(method, params, sessionId, timeoutMs);
+  released?.();
+  return response;
+}
+
+async function sendBrowserCdp(
+  method,
+  params: any = {},
+  sessionId = undefined,
+  timeoutMs = responseTimeoutMs(),
+) {
   // Test mock: cdpOverride bypasses everything including session injection.
   // Include the effective timeout so tests can verify timing contracts without
   // waiting for a real CDP deadline.

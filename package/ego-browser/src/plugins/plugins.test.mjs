@@ -1320,6 +1320,52 @@ test("after a timeout the real keyboard controller no longer holds the released 
   assert.equal(down.modifiers, 0, "a plain press sends no Ctrl");
 });
 
+test("a key-up that failed is sent again by the plugin's cleanup", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const delivered = [];
+  let rejectNextKeyUp = true;
+  const previous = state.cdpOverride;
+  state.cdpOverride = async (method, params) => {
+    if (params.type === "keyUp" && rejectNextKeyUp) {
+      rejectNextKeyUp = false;
+      throw new Error("renderer busy");
+    }
+    delivered.push(params.type);
+    return {};
+  };
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    async hold() {
+      await browserCdp(
+        "Input.dispatchKeyEvent",
+        { type: "keyDown", key: "Shift", code: "ShiftLeft" },
+        "S1",
+      );
+      await browserCdp(
+        "Input.dispatchKeyEvent",
+        { type: "keyUp", key: "Shift", code: "ShiftLeft" },
+        "S1",
+      );
+    }
+  }
+  box.publish("bundled", {
+    id: "failup",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => { await page.hold(); };\n`,
+  });
+  await assert.rejects(runPluginCommand(new Page(), task, "failup/read"), {
+    code: "PLUGIN_BROKEN",
+    message: /renderer busy/,
+  });
+  assert.deepEqual(delivered, ["keyDown", "keyUp"], "cleanup sent the key-up");
+});
+
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const calls = [];
