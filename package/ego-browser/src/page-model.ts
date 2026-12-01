@@ -124,7 +124,7 @@ import {
   subscribeUnhandledPageNotices,
   type UnhandledPageNotice,
 } from "./page-discovery.js";
-import { bufferOutput } from "./output-sink.js";
+import { bufferOutput, withHardStopsSuppressed } from "./output-sink.js";
 import {
   addRoundStatusPage,
   forgetRoundSpaceStatus,
@@ -779,10 +779,12 @@ async function disposeProgramScope(scope: ProgramScope): Promise<void> {
   scope.probeRestorers.clear();
   if (guards.length === 0 && restorers.length === 0) return;
   for (const [sessionId] of restorers) fileInputProbes.delete(sessionId);
-  await Promise.all([
-    ...guards.map((guard) => guard.dispose().catch(() => {})),
-    ...restorers.map(([, restore]) => restore().catch(() => {})),
-  ]);
+  await withHardStopsSuppressed(() =>
+    Promise.all([
+      ...guards.map((guard) => guard.dispose().catch(() => {})),
+      ...restorers.map(([, restore]) => restore().catch(() => {})),
+    ]),
+  );
 }
 
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");

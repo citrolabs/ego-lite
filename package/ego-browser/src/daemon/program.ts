@@ -33,6 +33,21 @@ export type RewrittenProgram = {
   body: string;
 };
 
+/** Globals the result wrapper uses after the program ran. */
+const WRAPPER_GLOBALS = new Set([
+  "JSON",
+  "Object",
+  "Error",
+  "Promise",
+  "String",
+  "WeakSet",
+  "globalThis",
+  "process",
+  "performance",
+  "setTimeout",
+  "clearTimeout",
+]);
+
 /** Lines that the CLI's cell reader treats as commands; a program must not contain them. */
 const CELL_COMMANDS = new Set([".cell", ".end", ".cancel", ".exit"]);
 
@@ -216,7 +231,17 @@ export function rewriteProgram(source: string): RewrittenProgram {
     rewritten =
       rewritten.slice(0, edit.start) + edit.text + rewritten.slice(edit.end);
   }
-  return { hoisted: [...new Set(hoisted)], body: rewritten };
+  const names = [...new Set(hoisted)];
+  // Top-level names live in the scope the result wrapper runs in, for this
+  // program and every later one of the session.
+  const reserved = names.find((name) => WRAPPER_GLOBALS.has(name));
+  if (reserved) {
+    throw new ProtocolError(
+      ErrorCodes.PROGRAM_SYNTAX,
+      `a top-level declaration named ${reserved} would replace the built-in that ego-run needs to return results; use another name`,
+    );
+  }
+  return { hoisted: names, body: rewritten };
 }
 
 function assignmentSource(source: string, declarator: AnyNode): string {

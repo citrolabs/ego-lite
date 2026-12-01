@@ -486,6 +486,24 @@ test("a shared reference serializes in full; only a real cycle is marked", async
   });
 });
 
+test("a top-level declaration that would replace a built-in the wrapper needs is refused", () => {
+  for (const program of [
+    "const JSON = {}; 42",
+    "function setTimeout() {}",
+    "var { process } = {};",
+  ]) {
+    assert.throws(
+      () => rewriteProgram(program),
+      (error) =>
+        error.code === "EGO_RUN_PROGRAM_SYNTAX" &&
+        /use another name/.test(error.message),
+      program,
+    );
+  }
+  // Nested scopes are the program's own business.
+  assert.doesNotThrow(() => rewriteProgram("{ const JSON = 1; }\n1"));
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.

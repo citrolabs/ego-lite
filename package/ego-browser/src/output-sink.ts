@@ -139,6 +139,23 @@ export async function finalizeRoundStatus(): Promise<void> {
   }
 }
 
+/**
+ * Run cleanup whose browser commands may be refused (the user took the space
+ * back, or it was handed off) without that refusal becoming a hard stop: the
+ * program has finished, and its output must survive its own teardown.
+ */
+export async function withHardStopsSuppressed<T>(
+  work: () => Promise<T>,
+): Promise<T> {
+  const generation = sinkGeneration;
+  hardStopsSuppressed += 1;
+  try {
+    return await work();
+  } finally {
+    if (generation === sinkGeneration) hardStopsSuppressed -= 1;
+  }
+}
+
 /** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */
 export function resetSink(): void {
   sinkGeneration += 1;

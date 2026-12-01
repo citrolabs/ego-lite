@@ -68,6 +68,8 @@ function releaseActiveProgramInterceptions(): Promise<void> | null {
   return (release ?? releaseProgramInterceptions)();
 }
 
+const HOST_END_BUDGET_MS = 1_500;
+
 type HostProgramHooks = {
   start(): void;
   end(thrown: boolean): Promise<void>;
@@ -97,9 +99,23 @@ function installHostProgramListeners(): void {
     },
     async end(thrown) {
       const ended = generation;
-      await endProgram();
-      if (ended !== generation) return;
-      await finalizeRoundStatus();
+      // The host waits two seconds for this hook. Teardown and the status
+      // refresh share a shorter budget, so the program's output is flushed
+      // while the host is still listening even when a command to a Page that
+      // no longer answers is waiting out its timeout; the teardown itself
+      // keeps running.
+      const cleanup = (async () => {
+        await endProgram();
+        if (ended === generation) await finalizeRoundStatus();
+      })().catch(() => {});
+      let budget: NodeJS.Timeout | undefined;
+      await Promise.race([
+        cleanup,
+        new Promise<void>((resolve) => {
+          budget = setTimeout(resolve, HOST_END_BUDGET_MS);
+        }),
+      ]);
+      clearTimeout(budget);
       if (ended !== generation) return;
       flushRound(process.stdout, thrown);
     },
