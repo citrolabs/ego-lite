@@ -174,21 +174,30 @@ export async function waitForPosts(page, context, { emptyIsOk = true } = {}) {
  */
 export async function collectPosts(
   page,
-  { limit, budgetMs = 60_000, skip } = {},
+  { limit, budgetMs = 60_000, skip, cut } = {},
 ) {
   const collected = new Map();
   const deadline = Date.now() + budgetMs;
   let idleRounds = 0;
   while (collected.size < limit && idleRounds < 4 && Date.now() < deadline) {
     const batch = await page.evaluate(extractPostsInPage);
+    // `cut` names rendered posts past the end of the wanted list and whether
+    // that end is on screen, so collection stops there.
+    const end = cut ? await cut() : { exclude: new Set(), reached: false };
     let added = 0;
     for (const post of batch) {
-      if (collected.has(post.id) || (skip && skip(post))) continue;
+      if (
+        collected.has(post.id) ||
+        end.exclude.has(post.id) ||
+        (skip && skip(post))
+      ) {
+        continue;
+      }
       collected.set(post.id, post);
       added += 1;
       if (collected.size >= limit) break;
     }
-    if (collected.size >= limit) break;
+    if (collected.size >= limit || end.reached) break;
     idleRounds = added > 0 ? 0 : idleRounds + 1;
     await page.evaluate(() =>
       window.scrollBy(0, Math.round(window.innerHeight * 1.5)),

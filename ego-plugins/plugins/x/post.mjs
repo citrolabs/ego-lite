@@ -7,9 +7,7 @@ import {
 /** One post by URL or id, optionally with its first replies. */
 export default async function post(args, context) {
   const { page } = context;
-  const id = String(args.url ?? args.id ?? "").match(
-    /(?:status\/)?(\d{5,25})(?:[/?#]|$)/,
-  )?.[1];
+  const id = postId(args);
   if (!id) {
     context.fail(
       "INVALID_ARGS",
@@ -46,6 +44,65 @@ export default async function post(args, context) {
   const replies = await collectPosts(page, {
     limit: args.replies,
     skip: (item) => item.id === id || above.has(item.id),
+    // Below the replies X may add a headed section of recommended posts.
+    cut: async () => {
+      const { after, reached } = await page.evaluate(conversationEndInPage, id);
+      return { exclude: new Set(after), reached };
+    },
   });
   return { post: focal, replies };
+}
+
+/** The post id from { url } (an x.com status URL) or a numeric { id }. */
+function postId({ url, id }) {
+  if (id !== undefined) {
+    const value = String(id).trim();
+    return /^\d{5,25}$/.test(value) ? value : undefined;
+  }
+  if (url === undefined) return undefined;
+  let parsed;
+  try {
+    parsed = new URL(String(url).trim());
+  } catch {
+    return undefined;
+  }
+  if (
+    !/^(?:www\.|mobile\.)?(?:x|twitter)\.com$/i.test(parsed.hostname) ||
+    !/^https?:$/.test(parsed.protocol)
+  ) {
+    return undefined;
+  }
+  return parsed.pathname.match(/^\/[^/]+\/status\/(\d{5,25})(?:\/|$)/)?.[1];
+}
+
+/**
+ * Find where the conversation ends: the first section heading after the
+ * focal post (X titles its recommendations below a thread). Returns the ids
+ * of posts rendered after that heading. Runs in the page.
+ */
+function conversationEndInPage(focalId) {
+  const idOf = (cell) =>
+    cell
+      .querySelector('article[data-testid="tweet"] time')
+      ?.closest('a[href*="/status/"]')
+      ?.getAttribute("href")
+      ?.match(/\/status\/(\d+)/)?.[1];
+  const cells = [...document.querySelectorAll('[data-testid="cellInnerDiv"]')];
+  // Once the focal post scrolled out of the list, every cell is below it.
+  let below = !cells.some((cell) => idOf(cell) === focalId);
+  let reached = false;
+  const after = [];
+  for (const cell of cells) {
+    const id = idOf(cell);
+    if (!below) {
+      if (id === focalId) below = true;
+      continue;
+    }
+    if (reached) {
+      if (id) after.push(id);
+      continue;
+    }
+    if (!id && cell.querySelector('h2, [role="heading"]')) reached = true;
+  }
+  return { after, reached };
 }
