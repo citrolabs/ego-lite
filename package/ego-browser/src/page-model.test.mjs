@@ -27,6 +27,7 @@ import { refreshRoundStatus } from "../dist/src/round-status.js";
 import {
   beginProgram,
   endProgram,
+  releaseProgramInterceptions,
   captureTaskSpaceUserBoundary,
   createTaskSpaceHandle,
   initializeTaskSpaceHandle,
@@ -6244,6 +6245,27 @@ test("handles print as one line instead of their whole object", async () => {
     assert.doesNotMatch(inspect({ page, task }), /PageMouse|keyboard/);
     // JSON output is unchanged: tools that serialize a space still get its fields.
     assert.equal(JSON.parse(JSON.stringify(task)).name, task.name);
+  });
+});
+
+test("releaseProgramInterceptions disposes guards and probes and keeps the program open", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload-guard");
+    const count = (kind) => fixture.calls.filter(([k]) => k === kind).length;
+
+    assert.equal(releaseProgramInterceptions(), null, "nothing armed yet");
+    await page.click("#open-upload");
+    assert.equal(count("disposeFileChooser"), 0);
+
+    // What a switch to another task space does before it forgets sessions.
+    await releaseProgramInterceptions();
+    assert.equal(count("disposeFileChooser"), 1, "the guard is disabled");
+    assert.equal(count("fileInputProbeRestore"), 1);
+    assert.equal(releaseProgramInterceptions(), null);
+
+    await page.click("#open-upload");
+    assert.equal(count("prepareFileChooser"), 2, "the next action re-arms");
   });
 });
 

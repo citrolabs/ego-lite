@@ -745,6 +745,22 @@ export async function endProgram(): Promise<void> {
   await disposeProgramScope(scope);
 }
 
+/**
+ * Release the current program's interceptions and probes while their CDP
+ * sessions are still known, keeping the program open. Called before a switch
+ * to another task space forgets every session: disposing afterwards could no
+ * longer reach the Page, and its file inputs would stay intercepted. Returns
+ * null when there is nothing to release, so the switch can stay synchronous.
+ */
+export function releaseProgramInterceptions(): Promise<void> | null {
+  if (
+    programScope.fileChooserGuards.size === 0 &&
+    programScope.probeRestorers.size === 0
+  )
+    return null;
+  return disposeProgramScope(programScope);
+}
+
 async function disposeProgramScope(scope: ProgramScope): Promise<void> {
   const guards = [...scope.fileChooserGuards.values()];
   const restorers = [...scope.probeRestorers.entries()];

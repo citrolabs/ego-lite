@@ -22,7 +22,11 @@ import { runMain } from "./run.js";
 import { installStaleEgoBrowserGuard } from "./skill-migration.js";
 import { emitUpdateNotice } from "./update-notice.js";
 import { installPageContextGuard } from "./page-context-guard.js";
-import { beginProgram, endProgram } from "./page-model.js";
+import {
+  beginProgram,
+  endProgram,
+  releaseProgramInterceptions,
+} from "./page-model.js";
 import { disposeDownloadArtifacts } from "./driver/downloads.js";
 
 const HOST_PROGRAM_LISTENERS = Symbol.for("ego-browser.hostProgramListeners");
@@ -309,6 +313,15 @@ function wrapUseTaskSpace(ego: EgoRuntime, selection: { spaceId?: unknown }) {
     return value;
   };
   ego.useTaskSpace = function (...args: unknown[]) {
+    // The program's file chooser guards live on sessions the switch is about
+    // to forget; release them first, while they can still be disabled.
+    const releasing =
+      selection.spaceId !== args[0] ? releaseProgramInterceptions() : null;
+    if (releasing) {
+      return releasing
+        .then(() => original.apply(this, args))
+        .then((value) => after(args[0], value));
+    }
     const result = original.apply(this, args);
     if (result && typeof result.then === "function") {
       return result.then((value) => after(args[0], value));

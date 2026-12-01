@@ -93,9 +93,15 @@ export function rewriteProgram(source: string): RewrittenProgram {
           const names = patternNames(declarator.id);
           hoisted.push(...names);
           const target = source.slice(declarator.id.start, declarator.id.end);
-          const init = declarator.init
+          // acorn's offsets exclude enclosing parentheses, and a bare comma
+          // expression would end the assignment at its first operand.
+          const initSource = declarator.init
             ? source.slice(declarator.init.start, declarator.init.end)
             : "undefined";
+          const init =
+            declarator.init?.type === "SequenceExpression"
+              ? `(${initSource})`
+              : initSource;
           parts.push(`(${target} = ${init})`);
         }
         edits.push({

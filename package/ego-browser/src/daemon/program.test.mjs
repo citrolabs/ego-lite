@@ -315,6 +315,20 @@ test("a hashbang line is dropped so the wrapped cell stays valid", async () => {
   assert.equal(rewriteProgram("#!/usr/bin/env node").body, "");
 });
 
+test("a parenthesized comma expression keeps its value as an initializer", async () => {
+  const rewritten = rewriteProgram(
+    "const x = (1, 2);\nlet y = (x, x + 1);\n[x, y]",
+  );
+  assert.match(rewritten.body, /void \(\(x = \(1, 2\)\)\);/);
+  const cell = wrapProgram(rewritten, {
+    requestId: "comma",
+    timeoutMs: 1_000,
+    spillDir: "/s",
+    inlineLimit: 1_000,
+  });
+  assert.deepEqual((await runCell(cell, "comma")).value, [2, 3]);
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.
