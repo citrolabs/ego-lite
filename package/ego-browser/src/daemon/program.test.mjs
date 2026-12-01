@@ -519,6 +519,26 @@ test("a function sees a reassignment of its own name and keeps that name", async
   assert.deepEqual((await runCell(cell, "self")).value, [42, ["f", "g"]]);
 });
 
+test("a deadline stays a deadline when its oversized output cannot be spilled", async () => {
+  const cell = wrapProgram(
+    rewriteProgram(
+      'console.log("x".repeat(5000));\nawait new Promise((r) => setTimeout(r, 200));\n1',
+    ),
+    {
+      requestId: "late-spill",
+      timeoutMs: 20,
+      // A file, not a directory: the spill cannot be written.
+      spillDir: "/dev/null/spill",
+      inlineLimit: 1_000,
+    },
+  );
+  const envelope = await runCell(cell, "late-spill");
+  assert.equal(envelope.ok, false);
+  assert.equal(envelope.error.code, "EGO_RUN_DEADLINE");
+  assert.match(envelope.error.message, /could not be spilled/);
+  await new Promise((resolve) => setTimeout(resolve, 220));
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.

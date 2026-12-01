@@ -428,7 +428,7 @@ ${program.body}
           ${P}result.valueFile = file; ${P}result.valueBytes = json.length; delete ${P}result.value;
           json = JSON.stringify(${P}result, ${P}replacer());
         }
-      } catch (error) { ${P}result.value = undefined; ${P}result.ok = false; ${P}result.error = { name: "Error", message: "result too large and could not be spilled: " + (error?.message ?? error) }; json = JSON.stringify(${P}result, ${P}replacer()); }
+      } catch (error) { ${P}result.value = undefined; ${P}result.ok = false; ${P}result.error = { name: "Error", message: (${P}result.error?.code === "EGO_RUN_DEADLINE" ? ${P}result.error.message + "; " : "") + "result too large and could not be spilled: " + (error?.message ?? error), code: ${P}result.error?.code === "EGO_RUN_DEADLINE" ? "EGO_RUN_DEADLINE" : undefined }; json = JSON.stringify(${P}result, ${P}replacer()); }
     }
     process.stdout.write(${marker} + json + "\\n");
   }
