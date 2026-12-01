@@ -7,7 +7,7 @@ import {
 } from "./catalog.js";
 import { PluginError } from "./errors.js";
 import { notePageTouched } from "./hints.js";
-import { compareVersions } from "./manifest.js";
+import { apiIncompatibility, compareVersions } from "./manifest.js";
 import {
   bundleFromOrigin,
   downloadOfficialBundle,
@@ -23,6 +23,7 @@ import {
   removeInstalled,
   resolveInstalled,
   scanLocalPlugins,
+  withStoreLock,
   writeLock,
 } from "./store.js";
 import { runPluginCommand, setPluginHelperContext } from "./runtime.js";
@@ -147,6 +148,13 @@ export async function installPlugin(
         nextStep: `Use the official plugin: installPlugin(${JSON.stringify(id)}).`,
       },
     );
+  }
+  const incompatible = apiIncompatibility(bundle.manifest);
+  if (incompatible) {
+    throw new PluginError("PLUGIN_INSTALL_FAILED", incompatible, {
+      plugin: id,
+      nextStep: "Update Ego Lite, or install an older version of the plugin.",
+    });
   }
   if (scanLocalPlugins().plugins.some((plugin) => plugin.manifest.id === id)) {
     throw new PluginError(
@@ -292,14 +300,16 @@ export async function pinPlugin(
   if (version !== undefined) {
     return installPlugin(id, { version });
   }
-  const lock = readLock();
-  const entry = lock.plugins[id];
-  if (!entry)
-    throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
-      plugin: id,
-    });
-  entry.pinned = true;
-  writeLock(lock);
+  withStoreLock(() => {
+    const lock = readLock();
+    const entry = lock.plugins[id];
+    if (!entry)
+      throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
+        plugin: id,
+      });
+    entry.pinned = true;
+    writeLock(lock);
+  });
   return infoFor(id);
 }
 
@@ -309,14 +319,16 @@ export async function pinPlugin(
  * @returns {Promise<object>}
  */
 export async function unpinPlugin(id: string): Promise<PluginInfo> {
-  const lock = readLock();
-  const entry = lock.plugins[id];
-  if (!entry)
-    throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
-      plugin: id,
-    });
-  delete entry.pinned;
-  writeLock(lock);
+  withStoreLock(() => {
+    const lock = readLock();
+    const entry = lock.plugins[id];
+    if (!entry)
+      throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
+        plugin: id,
+      });
+    delete entry.pinned;
+    writeLock(lock);
+  });
   return infoFor(id);
 }
 
@@ -337,45 +349,52 @@ export async function removePlugin(id: string): Promise<boolean> {
  * @returns {Promise<object>}
  */
 export async function rollbackPlugin(id: string): Promise<PluginInfo> {
-  const lock = readLock();
-  const entry = lock.plugins[id];
-  if (!entry)
-    throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
-      plugin: id,
-    });
-  const previous = entry.previous;
-  if (
-    !previous ||
-    !existsSync(installedVersionDir(id, previous.version, previous.integrity))
-  ) {
-    throw new PluginError(
-      "PLUGIN_NOT_FOUND",
-      `${id} has no previous version to roll back to`,
-      {
+  withStoreLock(() => {
+    const lock = readLock();
+    const entry = lock.plugins[id];
+    if (!entry)
+      throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
         plugin: id,
-        nextStep:
-          entry.source === "official"
-            ? `Pin a specific version with pinPlugin(${JSON.stringify(id)}, version).`
-            : "Reinstall the version you need.",
-      },
-    );
-  }
-  lock.plugins[id] = {
-    ...entry,
-    version: previous.version,
-    integrity: previous.integrity,
-    previous: { version: entry.version, integrity: entry.integrity },
-    pinned: true,
-    installedAt: new Date().toISOString(),
-  };
-  writeLock(lock);
+      });
+    const previous = entry.previous;
+    if (
+      !previous ||
+      !existsSync(installedVersionDir(id, previous.version, previous.integrity))
+    ) {
+      throw new PluginError(
+        "PLUGIN_NOT_FOUND",
+        `${id} has no previous version to roll back to`,
+        {
+          plugin: id,
+          nextStep:
+            entry.source === "official"
+              ? `Pin a specific version with pinPlugin(${JSON.stringify(id)}, version).`
+              : "Reinstall the version you need.",
+        },
+      );
+    }
+    lock.plugins[id] = {
+      ...entry,
+      version: previous.version,
+      integrity: previous.integrity,
+      previous: { version: entry.version, integrity: entry.integrity },
+      pinned: true,
+      installedAt: new Date().toISOString(),
+    };
+    writeLock(lock);
+  });
   return infoFor(id);
 }
 
 function infoFor(id: string): PluginInfo {
   const known = knownPlugins().find((plugin) => plugin.id === id);
   if (known) return describePlugin(known);
-  const installed = resolveInstalled(id);
+  let installed;
+  try {
+    installed = resolveInstalled(id);
+  } catch {
+    // Damaged files: describe it as not installed.
+  }
   return describePlugin({
     id,
     source: installed?.source || "third-party",

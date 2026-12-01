@@ -12,6 +12,7 @@ import {
   validateJsonSchema,
 } from "./json-schema.js";
 import {
+  apiIncompatibility,
   bundleIntegrity,
   compareVersions,
   parseCommandRef,
@@ -27,6 +28,7 @@ import {
   officialIndexIsStale,
   pickOfficialVersion,
   readInstalledBundle,
+  readLock,
   refreshOfficialIndex,
   resolveInstalled,
   revocationFor,
@@ -98,6 +100,21 @@ function readTimeout(options: unknown): number {
 // Resolution
 
 export async function resolveForRun(id: string): Promise<ResolvedPlugin> {
+  const plugin = await resolveSource(id);
+  // Official versions are filtered by API when picked; local and third-party
+  // plugins are only checked here.
+  const incompatible = apiIncompatibility(plugin.manifest);
+  if (incompatible) {
+    throw new PluginError("PLUGIN_BROKEN", incompatible, {
+      plugin: id,
+      nextStep:
+        "Update Ego Lite, or use a version of the plugin written for this API.",
+    });
+  }
+  return plugin;
+}
+
+async function resolveSource(id: string): Promise<ResolvedPlugin> {
   const local = scanLocalPlugins().plugins.find(
     (plugin) => plugin.manifest.id === id,
   );
@@ -117,7 +134,12 @@ export async function resolveForRun(id: string): Promise<ResolvedPlugin> {
     return local;
   }
 
-  const installed = resolveInstalled(id);
+  let installed: ResolvedPlugin | undefined;
+  try {
+    installed = resolveInstalled(id);
+  } catch (error) {
+    installed = await repairDamagedInstall(catalog, id, error);
+  }
   if (installed?.source === "third-party") {
     if (catalog.plugins.has(id)) {
       throw new PluginError(
@@ -151,6 +173,50 @@ export async function resolveForRun(id: string): Promise<ResolvedPlugin> {
   }
   try {
     installBundle(await downloadOfficialBundle(latest, INSTALL_TIMEOUT_MS), {
+      source: "official",
+    });
+  } catch (error) {
+    throw installFailure(id, error);
+  }
+  return resolveInstalled(id)!;
+}
+
+/**
+ * The lockfile names an installation whose manifest is missing or invalid.
+ * An official plugin is reinstalled from the index (the same version when it
+ * is still published, otherwise the newest within its major version); a
+ * third-party one cannot be repaired without its origin's consent.
+ */
+async function repairDamagedInstall(
+  catalog: OfficialCatalog,
+  id: string,
+  cause: unknown,
+): Promise<ResolvedPlugin> {
+  const entry = readLock().plugins[id];
+  const detail = (cause as Error)?.message || String(cause);
+  if (entry?.source !== "official") {
+    throw new PluginError(
+      "PLUGIN_BROKEN",
+      `the installed files of ${id} are damaged: ${detail}`,
+      {
+        plugin: id,
+        nextStep: `Reinstall it: removePlugin(${JSON.stringify(id)}), then installPlugin(source, { allowThirdParty: true }) if the user still wants it.`,
+        cause,
+      },
+    );
+  }
+  const version =
+    pickOfficialVersion(catalog, id, { exact: entry.version }) ||
+    pickOfficialVersion(catalog, id, { sameMajorAs: entry.version });
+  if (!version) {
+    throw new PluginError(
+      "PLUGIN_BROKEN",
+      `the installed files of ${id} are damaged and no replacement is published: ${detail}`,
+      { plugin: id, cause },
+    );
+  }
+  try {
+    installBundle(await downloadOfficialBundle(version, INSTALL_TIMEOUT_MS), {
       source: "official",
     });
   } catch (error) {

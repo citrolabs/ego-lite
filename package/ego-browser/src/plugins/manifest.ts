@@ -121,6 +121,14 @@ export function isApiCompatible(manifest: PluginManifest): boolean {
   return (manifest.engines?.egoPluginApi ?? 1) <= PLUGIN_API_VERSION;
 }
 
+/** Why this runtime cannot run `manifest`, or undefined when it can. */
+export function apiIncompatibility(
+  manifest: PluginManifest,
+): string | undefined {
+  if (isApiCompatible(manifest)) return undefined;
+  return `${manifest.id}@${manifest.version} needs plugin API ${manifest.engines?.egoPluginApi}; this ego-browser supports API ${PLUGIN_API_VERSION}`;
+}
+
 /** Compare MAJOR.MINOR.PATCH versions numerically. */
 export function compareVersions(left: string, right: string): number {
   const a = left.split(".").map(Number);

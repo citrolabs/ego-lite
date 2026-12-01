@@ -88,7 +88,11 @@ export type OfficialCatalog = {
   revoked: Revocation[];
 };
 
-type ResolvedIndexVersion = IndexVersion & { bundleUrl: string };
+type ResolvedIndexVersion = IndexVersion & {
+  bundleUrl: string;
+  /** Other copies of the same bundle, such as the one shipped with the SDK. */
+  fallbackBundleUrls?: string[];
+};
 
 export type LockEntry = {
   version: string;
@@ -159,6 +163,60 @@ export function readLock(): Lockfile {
 export function writeLock(lock: Lockfile): void {
   ensureHome();
   writeJsonFile(pluginPaths().lock, lock);
+}
+
+const STORE_LOCK_WAIT_MS = 15_000;
+const STORE_LOCK_STALE_MS = 60_000;
+let storeLockDepth = 0;
+
+/**
+ * Run `fn` while holding the plugin store lock, so concurrent ego-browser
+ * processes cannot interleave lockfile read-modify-writes or install and
+ * prune the same plugin directory at once. `fn` must be synchronous: the
+ * lock is a directory and a crashed holder is only cleared after it is
+ * STORE_LOCK_STALE_MS old. Reentrant within one process.
+ */
+export function withStoreLock<T>(fn: () => T): T {
+  if (storeLockDepth > 0) {
+    storeLockDepth += 1;
+    try {
+      return fn();
+    } finally {
+      storeLockDepth -= 1;
+    }
+  }
+  ensureHome();
+  const path = `${pluginPaths().lock}.lock`;
+  const deadline = Date.now() + STORE_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      mkdirSync(path);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      try {
+        if (Date.now() - statSync(path).mtimeMs > STORE_LOCK_STALE_MS) {
+          rmSync(path, { recursive: true, force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(
+          `the plugin store is locked by another ego-browser process (${path})`,
+        );
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  storeLockDepth = 1;
+  try {
+    return fn();
+  } finally {
+    storeLockDepth = 0;
+    rmSync(path, { recursive: true, force: true });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -247,10 +305,12 @@ export function loadOfficialCatalog(): OfficialCatalog {
   for (const { index, base } of sources) {
     for (const plugin of index.plugins) {
       const existing = catalog.plugins.get(plugin.id);
-      const versions = plugin.versions.map((version) => ({
-        ...version,
-        bundleUrl: new URL(version.bundle, base).href,
-      }));
+      const versions: ResolvedIndexVersion[] = plugin.versions.map(
+        (version) => ({
+          ...version,
+          bundleUrl: new URL(version.bundle, base).href,
+        }),
+      );
       if (!existing) {
         catalog.plugins.set(plugin.id, { ...plugin, versions });
         continue;
@@ -260,7 +320,17 @@ export function loadOfficialCatalog(): OfficialCatalog {
       const byVersion = new Map(
         existing.versions.map((version) => [version.version, version]),
       );
-      for (const version of versions) byVersion.set(version.version, version);
+      for (const version of versions) {
+        const earlier = byVersion.get(version.version);
+        if (earlier && earlier.integrity === version.integrity) {
+          // Same bundle: keep the earlier (bundled) copy as an offline fallback.
+          version.fallbackBundleUrls = [
+            earlier.bundleUrl,
+            ...(earlier.fallbackBundleUrls || []),
+          ];
+        }
+        byVersion.set(version.version, version);
+      }
       catalog.plugins.set(plugin.id, {
         ...existing,
         ...plugin,
@@ -343,17 +413,24 @@ export async function downloadOfficialBundle(
   version: ResolvedIndexVersion,
   timeoutMs: number,
 ): Promise<PluginBundle> {
-  const bundle = parseBundle(
-    await readUrlText(version.bundleUrl, timeoutMs),
+  let lastError: unknown;
+  for (const url of [
     version.bundleUrl,
-  );
-  const integrity = bundleIntegrity(bundle);
-  if (integrity !== version.integrity) {
-    throw new Error(
-      `${version.bundleUrl} does not match the integrity recorded in the official index`,
-    );
+    ...(version.fallbackBundleUrls || []),
+  ]) {
+    try {
+      const bundle = parseBundle(await readUrlText(url, timeoutMs), url);
+      if (bundleIntegrity(bundle) !== version.integrity) {
+        throw new Error(
+          `${url} does not match the integrity recorded in the official index`,
+        );
+      }
+      return bundle;
+    } catch (error) {
+      lastError = error;
+    }
   }
-  return bundle;
+  throw lastError;
 }
 
 // ---------------------------------------------------------------------------
@@ -416,35 +493,40 @@ export function installBundle(
     join(staging, MANIFEST_FILE),
     `${JSON.stringify(bundle.manifest, null, 2)}\n`,
   );
-  rmSync(target, { recursive: true, force: true });
-  mkdirSync(dirname(target), { recursive: true });
-  renameSync(staging, target);
+  return withStoreLock(() => {
+    rmSync(target, { recursive: true, force: true });
+    mkdirSync(dirname(target), { recursive: true });
+    renameSync(staging, target);
 
-  const lock = readLock();
-  const current = lock.plugins[id];
-  const entry: LockEntry = {
-    version,
-    source,
-    integrity,
-    origin: origin ?? current?.origin,
-    pinned: pinned ?? current?.pinned,
-    previous:
-      current && current.version !== version
-        ? { version: current.version, integrity: current.integrity }
-        : current?.previous,
-    installedAt: new Date().toISOString(),
-  };
-  if (!entry.pinned) delete entry.pinned;
-  if (!entry.origin) delete entry.origin;
-  if (!entry.previous) delete entry.previous;
-  lock.plugins[id] = entry;
-  writeLock(lock);
-  pruneVersions(id, [
-    installedDirName(version, integrity),
-    entry.previous &&
-      installedDirName(entry.previous.version, entry.previous.integrity),
-  ]);
-  return entry;
+    const lock = readLock();
+    const current = lock.plugins[id];
+    const entry: LockEntry = {
+      version,
+      source,
+      integrity,
+      origin: origin ?? current?.origin,
+      pinned: pinned ?? current?.pinned,
+      // Any change of content is a new installation to roll back from, even
+      // when the version stays the same.
+      previous:
+        current &&
+        (current.version !== version || current.integrity !== integrity)
+          ? { version: current.version, integrity: current.integrity }
+          : current?.previous,
+      installedAt: new Date().toISOString(),
+    };
+    if (!entry.pinned) delete entry.pinned;
+    if (!entry.origin) delete entry.origin;
+    if (!entry.previous) delete entry.previous;
+    lock.plugins[id] = entry;
+    writeLock(lock);
+    pruneVersions(id, [
+      installedDirName(version, integrity),
+      entry.previous &&
+        installedDirName(entry.previous.version, entry.previous.integrity),
+    ]);
+    return entry;
+  });
 }
 
 /** Keep the active and the rollback version; drop older ones. */
@@ -469,12 +551,14 @@ export function removeInstalled(id: string): boolean {
   if (dirname(dir) !== root) {
     throw new TypeError(`removePlugin refuses to delete ${dir}`);
   }
-  const lock = readLock();
-  const existed = Boolean(lock.plugins[id]);
-  delete lock.plugins[id];
-  writeLock(lock);
-  rmSync(dir, { recursive: true, force: true });
-  return existed;
+  return withStoreLock(() => {
+    const lock = readLock();
+    const existed = Boolean(lock.plugins[id]);
+    delete lock.plugins[id];
+    writeLock(lock);
+    rmSync(dir, { recursive: true, force: true });
+    return existed;
+  });
 }
 
 /** Read an installed version back as a bundle to verify its integrity. */
@@ -491,7 +575,9 @@ export function resolveInstalled(id: string): ResolvedPlugin | undefined {
   if (!entry) return undefined;
   const dir = installedVersionDir(id, entry.version, entry.integrity);
   const manifest = readJsonFile<unknown>(join(dir, MANIFEST_FILE));
-  if (!manifest) return undefined;
+  if (!manifest) {
+    throw new Error(`${join(dir, MANIFEST_FILE)} is missing or unreadable`);
+  }
   return {
     manifest: validateManifest(manifest, join(dir, MANIFEST_FILE)),
     dir,

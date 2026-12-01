@@ -8,7 +8,9 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
+import { promisify } from "node:util";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -126,7 +128,7 @@ function sandbox(t) {
 
 function writePlugin(
   dir,
-  { id, version, body, domains = ["example.com"], returns },
+  { id, version, body, domains = ["example.com"], returns, api = 1 },
 ) {
   mkdirSync(dir, { recursive: true });
   writeFileSync(
@@ -135,7 +137,7 @@ function writePlugin(
       id,
       version,
       description: `${id} test plugin`,
-      engines: { egoPluginApi: 1 },
+      engines: { egoPluginApi: api },
       domains,
       commands: {
         read: {
@@ -541,6 +543,12 @@ test("an update with the same version loads its new entry and shared modules", a
     (await runPluginCommand(page, task, "acme.shared/read")).items,
     ["after"],
   );
+  // The replaced content stays available to roll back to.
+  await rollbackPlugin("acme.shared");
+  assert.deepEqual(
+    (await runPluginCommand(page, task, "acme.shared/read")).items,
+    ["before"],
+  );
 });
 
 test("third-party plugins need explicit consent, keep their own ids, and never auto-update", async (t) => {
@@ -631,6 +639,72 @@ test("local plugins load from the local directory first and reload after edits",
     code: "PLUGIN_REVOKED",
     message: /malicious copy/,
   });
+});
+
+test("plugins written for a newer plugin API do not run or install", async (t) => {
+  const box = sandbox(t);
+  writePlugin(join(box.home, "local", "future"), {
+    id: "future",
+    version: "1.0.0",
+    api: 999,
+  });
+  await assert.rejects(runPluginCommand(page, task, "future/read"), {
+    code: "PLUGIN_BROKEN",
+    message: /needs plugin API 999; this ego-browser supports API 1/,
+  });
+  const source = join(box.root, "third", "acme.future");
+  writePlugin(source, { id: "acme.future", version: "1.0.0", api: 999 });
+  await assert.rejects(installPlugin(source, { allowThirdParty: true }), {
+    code: "PLUGIN_INSTALL_FAILED",
+    message: /needs plugin API 999/,
+  });
+});
+
+test("official installs survive a damaged manifest and a missing network bundle", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  // The network copy of the same bundle is gone: the bundled copy is used.
+  rmSync(join(box.root, "remote", "bundles"), { recursive: true });
+  assert.equal(
+    (await runPluginCommand(page, task, "demo/read")).version,
+    "1.0.0",
+  );
+
+  writeFileSync(installedFile("demo", "ego-plugin.json"), "{}");
+  assert.equal(
+    (await runPluginCommand(page, task, "demo/read")).version,
+    "1.0.0",
+  );
+  assert.equal(
+    JSON.parse(readFileSync(installedFile("demo", "ego-plugin.json"), "utf8"))
+      .id,
+    "demo",
+  );
+});
+
+test("concurrent processes keep every lockfile registration", async (t) => {
+  const box = sandbox(t);
+  const api = new URL("../../dist/src/plugins/api.js", import.meta.url).href;
+  const install = (prefix) => {
+    const ids = [];
+    for (let index = 0; index < 4; index += 1) {
+      const id = `acme.${prefix}${index}`;
+      writePlugin(join(box.root, "third", id), { id, version: "1.0.0" });
+      ids.push(id);
+    }
+    const script = `const { installPlugin } = await import(${JSON.stringify(api)});
+      for (const id of ${JSON.stringify(ids)}) {
+        await installPlugin(${JSON.stringify(join(box.root, "third"))} + "/" + id, { allowThirdParty: true });
+      }`;
+    return promisify(execFile)(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { env: process.env },
+    );
+  };
+  await Promise.all([install("a"), install("b"), install("c")]);
+  assert.equal(Object.keys(readLock().plugins).length, 12);
 });
 
 test("removePlugin rejects ids that are not a single plugin directory", async (t) => {
