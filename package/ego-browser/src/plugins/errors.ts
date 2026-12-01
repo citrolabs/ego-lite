@@ -67,10 +67,21 @@ export class PluginError extends Error {
 }
 
 /** Re-label an error a plugin threw with the command that threw it. */
-export function attributePluginError(
-  error: unknown,
-  plugin: string,
-): PluginError {
+const HARD_STOP_CODES = new Set([
+  "EGO_TASK_SPACE_USER_IN_CONTROL",
+  "EGO_TASK_SPACE_INACTIVE",
+]);
+
+function isHardStopError(error: unknown): boolean {
+  const code = (error as { error_code?: unknown })?.error_code;
+  return typeof code === "string" && HARD_STOP_CODES.has(code);
+}
+
+export function attributePluginError(error: unknown, plugin: string): Error {
+  // The user took control of the space, or it is no longer the Agent's: that
+  // stops the whole task, not just the plugin. Keep the original error, whose
+  // message tells the Agent to wait for the user.
+  if (isHardStopError(error)) return error as Error;
   if (error instanceof PluginError) {
     if (error.plugin === plugin) return error;
     return new PluginError(error.code, stripDecorations(error.message), {

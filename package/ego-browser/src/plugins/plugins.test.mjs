@@ -295,6 +295,13 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
     "the example is valid JavaScript",
   );
 
+  assert.equal(
+    validateJsonSchema({ type: "object", required: ["constructor"] }, {}).issues
+      .length,
+    1,
+    "an inherited property does not satisfy required",
+  );
+
   const anyOfSchema = { type: "string", anyOf: [{ enum: [1, "a"] }] };
   assert.equal(validateJsonSchema(anyOfSchema, "a").issues.length, 0);
   assert.match(
@@ -1044,6 +1051,48 @@ test("an older index response that finishes last does not replace a newer one", 
     readFileSync(join(box.home, "index-cache.json"), "utf8"),
   );
   assert.deepEqual(cache.index.revoked, [{ id: "demo", versions: "*" }]);
+});
+
+test("a hard stop inside a plugin is passed through, not reported as a broken plugin", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", {
+    id: "handoff",
+    version: "1.0.0",
+    body: `export default async () => {
+      const error = new Error("The user is controlling this task space; wait for the user.");
+      error.error_code = "EGO_TASK_SPACE_USER_IN_CONTROL";
+      throw error;
+    };\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(page, task, "handoff/read"),
+    (error) => {
+      assert.equal(error.error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+      assert.equal(error.code, undefined);
+      assert.match(error.message, /wait for the user/);
+      return true;
+    },
+  );
+});
+
+test("the timeout covers resolving the plugin too", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  // The network index never answers; the stale cache makes resolution wait.
+  const server = createServer(() => {});
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.closeAllConnections?.() ?? server.close());
+  t.after(() => server.close());
+  box.setEnv(
+    "EGO_BROWSER_PLUGIN_INDEX",
+    `http://127.0.0.1:${server.address().port}/index.json`,
+  );
+  const started = Date.now();
+  await assert.rejects(
+    runPluginCommand(page, task, "demo/read", {}, { timeout: 200 }),
+    { code: "TIMEOUT", message: /including installing or updating/ },
+  );
+  assert.ok(Date.now() - started < 2_000);
 });
 
 test("a nested plugin call stops when the outer plugin times out", async (t) => {

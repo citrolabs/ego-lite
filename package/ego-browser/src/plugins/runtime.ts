@@ -76,10 +76,27 @@ export async function runPluginCommand(
 ): Promise<unknown> {
   const { id, command } = parseCommandRef(ref);
   const timeoutMs = readTimeout(options);
-  let plugin = await resolveForRun(id);
+  // One deadline for the whole call: resolving (index refresh, download),
+  // running, and a SITE_CHANGED update and retry.
+  const deadline = Date.now() + timeoutMs;
+  const remaining = () => deadline - Date.now();
+  const timedOut = () =>
+    new PluginError(
+      "TIMEOUT",
+      `did not finish within ${timeoutMs} ms (including installing or updating it)`,
+      { plugin: `${id}/${command}` },
+    );
+  let plugin = await withinDeadline(resolveForRun(id), remaining, timedOut);
   notePluginUsed(page.spaceId, task.name, id);
   try {
-    return await executeCommand(plugin, command, args, page, task, timeoutMs);
+    return await executeCommand(
+      plugin,
+      command,
+      args,
+      page,
+      task,
+      Math.max(1, remaining()),
+    );
   } catch (error) {
     if (
       !(error instanceof PluginError) ||
@@ -92,10 +109,42 @@ export async function runPluginCommand(
     ) {
       throw error;
     }
-    const updated = await updateOfficialAfterSiteChange(plugin);
-    if (!updated) throw error;
+    const updated = await withinDeadline(
+      updateOfficialAfterSiteChange(plugin),
+      remaining,
+      timedOut,
+    ).catch(() => undefined);
+    if (!updated || remaining() <= 0) throw error;
     plugin = updated;
-    return executeCommand(plugin, command, args, page, task, timeoutMs);
+    return executeCommand(
+      plugin,
+      command,
+      args,
+      page,
+      task,
+      Math.max(1, remaining()),
+    );
+  }
+}
+
+/** Reject with `timedOut()` once the call's deadline passes. */
+async function withinDeadline<T>(
+  work: Promise<T>,
+  remaining: () => number,
+  timedOut: () => Error,
+): Promise<T> {
+  work.catch(() => {});
+  if (remaining() <= 0) throw timedOut();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timedOut()), remaining());
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

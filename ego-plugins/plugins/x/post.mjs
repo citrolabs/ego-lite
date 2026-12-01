@@ -72,7 +72,11 @@ function postId({ url, id }) {
   ) {
     return undefined;
   }
-  return parsed.pathname.match(/^\/[^/]+\/status\/(\d{5,25})(?:\/|$)/)?.[1];
+  // /<user>/status/<id>, and the shared-link forms /i/status/<id> and
+  // /i/web/status/<id>.
+  return parsed.pathname.match(
+    /^\/(?:i\/web|[^/]+)\/status\/(\d{5,25})(?:\/|$)/,
+  )?.[1];
 }
 
 /**

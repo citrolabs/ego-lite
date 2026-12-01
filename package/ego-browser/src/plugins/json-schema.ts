@@ -162,9 +162,12 @@ function visit(
   if (isPlainObject(value)) {
     const out: Record<string, unknown> = applyDefaults ? { ...value } : value;
     const properties = schema.properties || {};
+    // Only own properties count: an inherited `constructor` is not a field.
+    const own = (name: string) =>
+      Object.hasOwn(value, name) ? value[name] : undefined;
     for (const name of schema.required || []) {
       if (
-        value[name] === undefined &&
+        own(name) === undefined &&
         !(applyDefaults && properties[name]?.default !== undefined)
       ) {
         issues.push({ path: `${path}.${name}`, message: "is required" });
@@ -172,7 +175,7 @@ function visit(
     }
     for (const [name, propertySchema] of Object.entries(properties)) {
       const propertyPath = `${path}.${name}`;
-      if (value[name] === undefined) {
+      if (own(name) === undefined) {
         if (applyDefaults && propertySchema.default !== undefined) {
           // A default is an argument too: it must satisfy its own schema.
           out[name] = visit(
