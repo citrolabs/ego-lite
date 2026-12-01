@@ -873,6 +873,7 @@ test("claimTaskSpace returns a TaskSpace after claiming and selecting", async ()
               taskId: "checkout-flow",
               id: 7,
               name: "checkout-flow",
+              createdBy: "user",
               ownership: "user",
             },
           ],
@@ -880,6 +881,7 @@ test("claimTaskSpace returns a TaskSpace after claiming and selecting", async ()
       },
       async claimTaskSpace(id, name) {
         calls.push(["claimTaskSpace", id, name]);
+        // The native claim response does not say who created the space.
         return { taskId: name, id, name };
       },
       useTaskSpace(taskId) {
@@ -897,6 +899,7 @@ test("claimTaskSpace returns a TaskSpace after claiming and selecting", async ()
         taskId: "checkout-flow",
         id: 7,
         name: "checkout-flow",
+        createdBy: "user",
         ownership: "agent",
       });
       assert.equal(task.spaceId, 7);

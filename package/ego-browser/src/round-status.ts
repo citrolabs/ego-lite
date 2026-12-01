@@ -11,7 +11,9 @@ import type { UnhandledPageNotice } from "./page-discovery.js";
  * with `; `. A `ready` or `finished` space lists its open Pages after a colon;
  * the other states list none (the user's tabs are not read). A `ready` space
  * where the agent has many Pages open for the task ends with a suggestion to
- * reuse one. Like the rest of the round output, this state is per process.
+ * reuse one, and a `finished` space of the agent's that keeps its Pages says to
+ * close them once the user is done. Like the rest of the round output, this
+ * state is per process.
  */
 
 export type RoundSpaceState =
@@ -34,6 +36,11 @@ export type RoundSpaceStatus = {
   state: RoundSpaceState;
   /** `null`: the Page list was not read. */
   pages: RoundStatusPage[] | null;
+  /**
+   * The user created the space. A Page the agent keeps there stays with the
+   * user, so the agent is not asked to claim the space back to close it.
+   */
+  createdByUser?: boolean;
 };
 
 type TouchedSpace = {
@@ -196,7 +203,7 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
       const tags = pageTags(page, notice);
       return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
     });
-    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}`;
+    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}${keptHint(status)}`;
   });
   return {
     line: `[${parts.join("; ")}]\n`,
@@ -225,7 +232,20 @@ function reuseHint(status: RoundSpaceStatus): string {
   const own = (status.pages ?? []).filter((page) => page.createdInTask);
   if (own.length < REUSE_HINT_PAGE_COUNT) return "";
   const labels = own.map((page) => page.label).join(", ");
-  return ` | you opened ${own.length} Pages (${labels}); to save memory, consider reusing one you no longer need with goto()`;
+  return ` | you opened ${own.length} Pages (${labels}); to save RAM, consider reusing one you have already used with goto()`;
+}
+
+/**
+ * After finish() kept Pages for the user, the user's "I'm done" often needs
+ * no other browser work, and the kept Pages then stay open for good. Say what
+ * to do at the moment they are kept.
+ */
+function keptHint(status: RoundSpaceStatus): string {
+  if (status.state !== "finished" || status.createdByUser) return "";
+  const kept = (status.pages ?? []).filter((page) => page.openedBy === "agent");
+  if (kept.length === 0) return "";
+  const labels = kept.map((page) => page.label).join(", ");
+  return ` | kept ${labels} for the user; when the user is done with ${kept.length === 1 ? "it" : "them"}, claim the space and call finish({ keep: [] })`;
 }
 
 function pageTags(

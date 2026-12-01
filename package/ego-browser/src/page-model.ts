@@ -1497,7 +1497,11 @@ class TaskSpace {
       const kept = readyRoundStatus(ledger, tabs).pages!.filter(
         (page) => !closedManagedLabelSet.has(page.label),
       );
-      recordRoundSpaceStatus(this.id, { state: "finished", pages: kept });
+      recordRoundSpaceStatus(this.id, {
+        state: "finished",
+        pages: kept,
+        createdByUser: this.createdBy === "user",
+      });
       await this.#discardTerminalState({ retain: true });
       return {
         spaceId: this.spaceId,
