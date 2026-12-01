@@ -1399,6 +1399,39 @@ test("x/post accepts short historical post ids", async () => {
   }
 });
 
+test("cleanup commands still pass after a plugin is cancelled", async (t) => {
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const { runWithAbortSignal } = await import("../../dist/src/plugin-hooks.js");
+  const sent = [];
+  const previous = state.cdpOverride;
+  state.cdpOverride = async (method, params) => {
+    sent.push(`${method}:${JSON.stringify(params)}`);
+    return {};
+  };
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  const controller = new AbortController();
+  controller.abort(new Error("cancelled"));
+  await runWithAbortSignal(controller.signal, async () => {
+    await browserCdp(
+      "Page.setInterceptFileChooserDialog",
+      { enabled: false },
+      "S1",
+    );
+    await browserCdp("Runtime.releaseObject", { objectId: "o1" }, "S1");
+    await assert.rejects(
+      browserCdp("Page.setInterceptFileChooserDialog", { enabled: true }, "S1"),
+      /cancelled/,
+    );
+  });
+  assert.deepEqual(sent, [
+    'Page.setInterceptFileChooserDialog:{"enabled":false}',
+    'Runtime.releaseObject:{"objectId":"o1"}',
+  ]);
+});
+
 test("a nested plugin releases its held input when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");

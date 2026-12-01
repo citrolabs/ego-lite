@@ -426,3 +426,47 @@ test("an operation whose ambient signal aborts during space selection never runs
   await assert.rejects(pending, /plugin timed out/);
   assert.equal(ran, false);
 });
+
+test("a cancelled holder does not fail the next waiter's space selection", async () => {
+  const { runWithAbortSignal, throwIfAmbientAborted } =
+    await import("../dist/src/plugin-hooks.js");
+  const gate = new NativeOperationGate({
+    // Like the real selection through invokeEgo(), which checks the ambient
+    // abort signal.
+    async selectSpace() {
+      throwIfAmbientAborted();
+    },
+    async ensureSession() {
+      throw new Error("not used");
+    },
+  });
+  const controller = new AbortController();
+  let release;
+  const holding = runWithAbortSignal(controller.signal, () =>
+    gate.withSpace(1, () => new Promise((resolve) => (release = resolve))),
+  );
+  while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+  const next = gate.withSpace(2, () => "ran");
+  controller.abort(new Error("plugin timed out"));
+  release();
+  await assert.rejects(holding, /plugin timed out/);
+  assert.equal(await next, "ran");
+});
+
+test("a cancelled plugin's stuck operation stops holding the lease", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  const gate = new NativeOperationGate({
+    async selectSpace() {},
+    async ensureSession() {
+      throw new Error("not used");
+    },
+  });
+  const controller = new AbortController();
+  const stuck = runWithAbortSignal(controller.signal, () =>
+    gate.withSpace(1, () => new Promise(() => {})),
+  );
+  const next = gate.withSpace(1, () => "ran");
+  controller.abort(new Error("plugin timed out"));
+  await assert.rejects(stuck, /plugin timed out/);
+  assert.equal(await next, "ran");
+});

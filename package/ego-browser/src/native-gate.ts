@@ -6,7 +6,11 @@ import {
   setGateSpaceProvider,
 } from "./browser-runtime.js";
 import { invokeEgo } from "./ego-errors.js";
-import { ambientAbortSignal, throwIfAmbientAborted } from "./plugin-hooks.js";
+import {
+  ambientAbortSignal,
+  runWithoutAbortSignal,
+  throwIfAmbientAborted,
+} from "./plugin-hooks.js";
 
 type SpaceScope = {
   spaceId: number;
@@ -199,7 +203,11 @@ export class NativeOperationGate {
       const acquired: GateOwnership = { spaceId, active: true };
       return await this.#ownership.run(acquired, async () => {
         try {
-          return await operation();
+          // A cancelled site plugin must not keep holding the lease with an
+          // operation that may never finish (a stuck evaluate): the Agent's
+          // next operation would wait behind it. Its browser request keeps
+          // running; its result is dropped.
+          return await untilAmbientAbort(operation());
         } finally {
           // AsyncLocalStorage also flows into detached child tasks. Mark this
           // lease inactive when its awaited operation ends so late work queues
@@ -263,8 +271,10 @@ export class NativeOperationGate {
 
   #join(spaceId: number, mode: GateMode, targetId: string | undefined): Lease {
     if (!this.#lease) {
+      // Selection serves the next holder, which may not be cancelled even if
+      // the holder releasing the lease (a timed-out plugin) is.
       const ready = Promise.resolve().then(() =>
-        this.#services.selectSpace(spaceId),
+        runWithoutAbortSignal(() => this.#services.selectSpace(spaceId)),
       ) as Promise<void>;
       // Each holder awaits `ready` itself; this only keeps a failed selection
       // from also surfacing as an unhandled rejection.
@@ -322,6 +332,33 @@ const defaultGate = new NativeOperationGate({
 });
 
 setGateSpaceProvider(() => defaultGate.currentSpaceId());
+
+function untilAmbientAbort<T>(work: T | Promise<T>): Promise<T> {
+  const signal = ambientAbortSignal();
+  const promise = Promise.resolve(work);
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 
 export function withSpace<T>(
   spaceId: number,

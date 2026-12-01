@@ -517,19 +517,24 @@ export function subscribePageEvents(
 }
 
 /**
- * Events that release input already pressed: key-up, mouse button release,
- * touch end/cancel. A cancelled site plugin may still send these (its
- * cleanup), so no key or button stays held for later actions; every other
- * command from it is rejected.
+ * Commands a cancelled site plugin may still send: releasing input already
+ * pressed (key-up, mouse release, touch end/cancel, drag cancel) and undoing
+ * browser state it set up (file chooser interception, remote objects). They
+ * only clean up, so letting them through avoids leaving keys held or
+ * interception enabled; every other command from it is rejected.
  */
-function isInputRelease(method: string, params: any): boolean {
+function isAllowedAfterCancel(method: string, params: any): boolean {
   const type = params?.type;
   return (
     (method === "Input.dispatchKeyEvent" && type === "keyUp") ||
     (method === "Input.dispatchMouseEvent" && type === "mouseReleased") ||
     (method === "Input.dispatchTouchEvent" &&
       (type === "touchEnd" || type === "touchCancel")) ||
-    (method === "Input.dispatchDragEvent" && type === "dragCancel")
+    (method === "Input.dispatchDragEvent" && type === "dragCancel") ||
+    (method === "Page.setInterceptFileChooserDialog" &&
+      params?.enabled === false) ||
+    method === "Runtime.releaseObject" ||
+    method === "Runtime.releaseObjectGroup"
   );
 }
 
@@ -640,7 +645,7 @@ function rawCdp(
   timeoutMs = responseTimeoutMs(),
 ) {
   try {
-    if (!isInputRelease(method, params)) throwIfAmbientAborted();
+    if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
   } catch (error) {
     return Promise.reject(error);
   }
@@ -698,7 +703,7 @@ export async function browserCdp(
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
 ) {
-  if (!isInputRelease(method, params)) throwIfAmbientAborted();
+  if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
   // A press is recorded before it is sent; a release clears the record only
   // once it was sent, so a failed release is still retried by the cleanup.
   const released = trackHeldInput(method, params, sessionId);

@@ -627,14 +627,19 @@ async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
   if (entries.length === 0) return;
   const release = async ([key, entry]: (typeof entries)[number]) => {
     const { method, params, sessionId, spaceId, targetId } = entry;
-    if (spaceId !== undefined && targetId) {
+    // Directly on the recorded session first: the plugin's own operation may
+    // still hold that Page's gate lease (e.g. a stuck evaluate), and a
+    // release queued behind it would wait past the round's end.
+    try {
+      await browserCdp(method, params, sessionId, 1_000);
+    } catch (error) {
+      // Another space may be selected now; reselect it through the gate.
+      if (spaceId === undefined || !targetId) throw error;
       await withPage(
         { spaceId, targetId },
         (scope) => browserCdp(method, params, scope.sessionId, 2_000),
         { sessionTimeoutMs: 2_000 },
       );
-    } else {
-      await browserCdp(method, params, sessionId, 2_000);
     }
     markInputReleased(signal, key);
   };
