@@ -1139,6 +1139,49 @@ test("SITE_CHANGED is not retried after the round recorded a hard stop", async (
   assert.equal(readLock().plugins.hidden.version, "1.0.0");
 });
 
+test("an action already in progress sends no input after the plugin times out", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const sent = [];
+  const previous = state.cdpOverride;
+  state.cdpOverride = async (method) => {
+    sent.push(method);
+    return {};
+  };
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    // Like a real click: it activates the tab first, then dispatches input.
+    async click() {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      await browserCdp(
+        "Input.dispatchMouseEvent",
+        { type: "mousePressed" },
+        "S1",
+      );
+    }
+  }
+  box.publish("bundled", {
+    id: "clicker",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      try { await page.click("#buy"); } catch (error) { globalThis.__clickError = error.code; }
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "clicker/read", {}, { timeout: 30 }),
+    { code: "TIMEOUT" },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(sent, [], "no input reached the browser");
+  assert.equal(globalThis.__clickError, "TIMEOUT");
+});
+
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const calls = [];

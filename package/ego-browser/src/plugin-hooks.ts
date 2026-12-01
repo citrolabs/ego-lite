@@ -62,3 +62,14 @@ export function runWithAbortSignal<T>(signal: AbortSignal, fn: () => T): T {
 export function ambientAbortSignal(): AbortSignal | undefined {
   return ambientAbort.getStore();
 }
+
+/**
+ * Throw when the code running now belongs to a cancelled site plugin. Called
+ * before every browser command and native call, so a timed-out plugin's
+ * in-flight work (activation, selector retries, input) stops at its next step
+ * instead of acting after TIMEOUT was reported.
+ */
+export function throwIfAmbientAborted(): void {
+  const signal = ambientAbort.getStore();
+  if (signal?.aborted) throw signal.reason;
+}

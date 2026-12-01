@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 import { browserEgo, ensureSession } from "./browser-runtime.js";
 import { invokeEgo } from "./ego-errors.js";
-import { ambientAbortSignal } from "./plugin-hooks.js";
+import { ambientAbortSignal, throwIfAmbientAborted } from "./plugin-hooks.js";
 
 type SpaceScope = {
   spaceId: number;
@@ -310,12 +310,6 @@ const defaultGate = new NativeOperationGate({
   },
   ensureSession,
 });
-
-/** Throw when the ambient abort signal (a cancelled site plugin) aborted. */
-function throwIfAmbientAborted(): void {
-  const ambient = ambientAbortSignal();
-  if (ambient?.aborted) throw ambient.reason;
-}
 
 export function withSpace<T>(
   spaceId: number,

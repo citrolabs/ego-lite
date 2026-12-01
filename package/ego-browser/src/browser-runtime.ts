@@ -1,3 +1,4 @@
+import { throwIfAmbientAborted } from "./plugin-hooks.js";
 import { state } from "./state.js";
 import {
   buildEgoError,
@@ -521,6 +522,11 @@ function rawCdp(
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
 ) {
+  try {
+    throwIfAmbientAborted();
+  } catch (error) {
+    return Promise.reject(error);
+  }
   const runtime = browserEgo();
   bindRuntimeCallbacks(runtime);
   const id = nextMessageId++;
@@ -575,6 +581,7 @@ export async function browserCdp(
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
 ) {
+  throwIfAmbientAborted();
   // Test mock: cdpOverride bypasses everything including session injection.
   // Include the effective timeout so tests can verify timing contracts without
   // waiting for a real CDP deadline.

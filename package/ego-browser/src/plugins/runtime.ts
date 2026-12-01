@@ -525,7 +525,7 @@ async function executeCommand(
   });
   parentAborted.catch(() => {});
   const onParentAbort = () => {
-    controller.abort();
+    controller.abort(cancelled());
     rejectOnParentAbort(cancelled());
   };
   parent?.signal.addEventListener("abort", onParentAbort, { once: true });
@@ -563,7 +563,7 @@ async function executeCommand(
   } catch (error) {
     // After a timeout the plugin's code may still be running; every further
     // Page or TaskSpace call it makes now fails instead of acting.
-    controller.abort();
+    controller.abort(cancelled());
     throw attributePluginError(error, ref);
   } finally {
     clearTimeout(timer);
