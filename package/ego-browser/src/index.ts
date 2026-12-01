@@ -49,12 +49,20 @@ const HOST_PROGRAM_LISTENERS = Symbol.for("ego-browser.hostProgramListeners");
  * program and is dropped, as the lifecycle listeners do.
  */
 function beginHostProgram(): void {
+  hostProgramGeneration += 1;
   resetSink();
   beginProgram();
 }
 
+// Advanced by every program a hook-driven host begins. The host stops
+// waiting for the end hook after two seconds, so the hook may still be
+// running when the next program starts and must then leave it alone.
+let hostProgramGeneration = 0;
+
 async function endHostProgram(): Promise<void> {
+  const ended = hostProgramGeneration;
   await endProgram();
+  if (ended !== hostProgramGeneration) return;
   await finalizeRoundStatus();
 }
 

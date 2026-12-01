@@ -297,7 +297,7 @@ test('a leading "use strict" still governs a program that declares functions', a
   // Without a prologue the copies come first; a trailing string is a value.
   assert.ok(
     rewriteProgram('function g() {}\n"done"').body.startsWith(
-      'g = function () {};\n\nreturn ("done");',
+      'g = function () {};\n;\nreturn ("done");',
     ),
   );
   assert.equal(
@@ -537,6 +537,23 @@ test("a deadline stays a deadline when its oversized output cannot be spilled", 
   assert.equal(envelope.error.code, "EGO_RUN_DEADLINE");
   assert.match(envelope.error.message, /could not be spilled/);
   await new Promise((resolve) => setTimeout(resolve, 220));
+});
+
+test("removing a function declaration does not join the statements around it", async () => {
+  const cell = wrapProgram(
+    rewriteProgram(
+      'const seen = []\nseen.push("a")\nfunction helper() {}\n(function () { seen.push("b") })()\nseen',
+    ),
+    {
+      requestId: "asi",
+      timeoutMs: 1_000,
+      spillDir: "/s",
+      inlineLimit: 1_000_000,
+    },
+  );
+  const envelope = await runCell(cell, "asi");
+  assert.equal(envelope.ok, true, envelope.error?.message);
+  assert.deepEqual(envelope.value, ["a", "b"]);
 });
 
 test("a program with top-level destructuring runs and keeps its bindings", async () => {

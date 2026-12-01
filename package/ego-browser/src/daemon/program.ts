@@ -183,8 +183,11 @@ export function rewriteProgram(source: string): RewrittenProgram {
           edits.push({
             start: node.start,
             end: node.end,
-            // Keep later statements on their original lines.
-            text: "\n".repeat(declaration.split("\n").length - 1),
+            // Keep later statements on their original lines. The semicolon
+            // stands in for the declaration, which ended the statement
+            // before it: without one, `a()` followed by `(function(){})()`
+            // on the next line would become a single call expression.
+            text: `;${"\n".repeat(declaration.split("\n").length - 1)}`,
           });
         }
         break;
