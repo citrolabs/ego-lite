@@ -6378,10 +6378,10 @@ test("task.newPage() makes the next action on the earlier Page activate it again
           params.targetId === "target-1",
       ).length;
 
-    await page.click("#open-upload");
-    await page.click("#open-upload");
+    await page.snapshot();
+    await page.snapshot();
     const before = activations();
-    assert.equal(before, 1, "one activation per program while nothing changed");
+    assert.equal(before, 1, "observations in a row share one activation");
 
     await task.newPage();
     await page.click("#open-upload");
@@ -8752,25 +8752,34 @@ test("a Page is activated again after a popup took the foreground", async () => 
       ).length;
 
     await page.click("#plain-button");
-    const before = activations();
+    const afterClick = activations();
     await page.click("#plain-button");
     assert.equal(
       activations(),
+      afterClick + 1,
+      "input may hand the foreground to another tab unseen, so the next action activates again",
+    );
+    await page.snapshot();
+    const before = activations();
+    await page.snapshot();
+    assert.equal(
+      activations(),
       before,
-      "actions within one program do not re-activate an active Page",
+      "observations in a row do not re-activate an active Page",
     );
 
     fixture.openPopupOnNextClick("https://example.test/popup");
     const receipt = await page.click("#open-popup");
     assert.equal(receipt.popups.length, 1);
-    await page.click("#plain-button");
+    const afterPopup = activations();
+    await page.snapshot();
     assert.equal(
       activations(),
-      before + 1,
-      "the popup took the foreground, so the next action brings the Page back",
+      afterPopup + 1,
+      "the popup took the foreground, so the next call brings the Page back",
     );
-    await page.click("#plain-button");
-    assert.equal(activations(), before + 1, "and only once");
+    await page.snapshot();
+    assert.equal(activations(), afterPopup + 1, "and only once");
   });
 });
 

@@ -3643,7 +3643,16 @@ class Page {
   ): Promise<T> {
     return this.#withPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
-      return operation(sessionId);
+      try {
+        return await operation(sessionId);
+      } finally {
+        // Input carries user activation, which lets the page focus another
+        // tab (`window.open(url, name).focus()` on a tab that already
+        // exists) without creating a target, so nothing reports it. The
+        // next action activates this Page again rather than trusting the
+        // cache; observations in a row still share one activation.
+        invalidateActivation();
+      }
     });
   }
 
@@ -3682,6 +3691,10 @@ class Page {
       page,
       async ({ sessionId }) => {
         await this.#activate(page.targetId);
+        // As in #runInputBoundary: an input action may hand the foreground
+        // to another existing tab unseen. Set now, so every way out of the
+        // action leaves the cache invalid.
+        if (inputAction) invalidateActivation();
         await armedDownload?.interception.ready(sessionId);
         // The safety interception and the file-input probe are armed once per
         // program (and per document) rather than around every action.

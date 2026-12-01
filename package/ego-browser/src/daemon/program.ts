@@ -8,8 +8,9 @@
 //
 //   const page = task.page("p1");   →   var page;          (outside the wrapper)
 //                                        void (page = task.page("p1"));
-//   function helper() {}            →   kept; `globalThis.helper = helper;` inserted
-//                                        after the directive prologue
+//   function helper() {}            →   var helper;        (outside the wrapper)
+//                                        helper = function helper() {};  moved
+//                                        up, after the directive prologue
 //   class Model {}                  →   var Model; Model = class Model {};
 //   last expression statement       →   return (expression);
 //
@@ -146,9 +147,19 @@ export function rewriteProgram(source: string): RewrittenProgram {
       }
       case "FunctionDeclaration": {
         if (node.id?.name) {
-          prelude.push(
-            `globalThis[${JSON.stringify(node.id.name)}] = ${node.id.name};`,
-          );
+          // Declared in the REPL scope and assigned first thing, which keeps
+          // hoisting. Left as a declaration it would be local to this
+          // program's wrapper, and a function from an earlier program would
+          // go on calling the version it closed over after a redefinition.
+          const declaration = source.slice(node.start, node.end);
+          hoisted.push(node.id.name);
+          prelude.push(`${node.id.name} = ${declaration};`);
+          edits.push({
+            start: node.start,
+            end: node.end,
+            // Keep later statements on their original lines.
+            text: "\n".repeat(declaration.split("\n").length - 1),
+          });
         }
         break;
       }
@@ -358,7 +369,7 @@ ${program.body}
     // teardown: the result goes out at once to shorten the time the orphaned
     // program can still act.
     try { if (typeof globalThis.__egoEndProgram === "function" && ${P}result.error?.code !== "EGO_RUN_DEADLINE") await Promise.race([globalThis.__egoEndProgram(), new Promise((resolve) => setTimeout(resolve, 2000))]); } catch {}
-    try { if (typeof ${P}flush === "function") ${P}flush(${P}sink, !${P}result.ok); } catch (error) { ${P}s.logs.push("[ego-run] flush failed: " + (error?.message ?? error) + "\\n"); }
+    try { if (typeof ${P}flush === "function" && ${P}flush(${P}sink, !${P}result.ok) === true) delete ${P}result.value; } catch (error) { ${P}s.logs.push("[ego-run] flush failed: " + (error?.message ?? error) + "\\n"); }
     ${P}result.logs = ${P}s.logs.join("");
     let json;
     try { json = JSON.stringify(${P}result, ${P}replacer()); } catch (error) { ${P}result.value = undefined; ${P}result.ok = false; ${P}result.error = ${P}result.error ?? { name: "TypeError", message: "result is not serializable: " + (error?.message ?? error) }; json = JSON.stringify(${P}result, ${P}replacer()); }

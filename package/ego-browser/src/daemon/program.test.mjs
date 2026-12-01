@@ -26,12 +26,16 @@ test("destructuring patterns hoist every bound name", () => {
   assert.match(body, /\(\{ a, b: \{ c \}, \.\.\.rest \} = obj\)/);
 });
 
-test("functions are copied to globalThis and classes become assignments", () => {
+test("functions and classes become assignments to hoisted names", () => {
   const { hoisted, body } = rewriteProgram(
     "function add(a, b) { return a + b; }\nclass Model { v = 1 }\nadd(1, 2)",
   );
-  assert.deepEqual(hoisted, ["Model"]);
-  assert.ok(body.startsWith('globalThis["add"] = add;\n'));
+  assert.deepEqual(hoisted, ["add", "Model"]);
+  assert.ok(
+    body.startsWith("add = function add(a, b) { return a + b; };\n"),
+    body.slice(0, 60),
+  );
+  assert.doesNotMatch(body, /^function add/m);
   assert.match(body, /Model = class Model \{ v = 1 \};/);
   assert.match(body, /return \(add\(1, 2\)\);$/);
 });
@@ -278,7 +282,7 @@ test('a leading "use strict" still governs a program that declares functions', a
     '"use strict";\nconst n = 1;\nfunction f() { return this === undefined; }\n[f(), n]',
   );
   assert.ok(
-    rewritten.body.startsWith('"use strict";\nglobalThis["f"] = f;\n'),
+    rewritten.body.startsWith('"use strict";\nf = function f() {'),
     rewritten.body.slice(0, 60),
   );
   const cell = wrapProgram(rewritten, {
@@ -293,7 +297,7 @@ test('a leading "use strict" still governs a program that declares functions', a
   // Without a prologue the copies come first; a trailing string is a value.
   assert.ok(
     rewriteProgram('function g() {}\n"done"').body.startsWith(
-      'globalThis["g"] = g;\nfunction g() {}\nreturn ("done");',
+      'g = function g() {};\n\nreturn ("done");',
     ),
   );
   assert.equal(
@@ -407,6 +411,44 @@ test("the deadline counts a program's leading synchronous work", async () => {
   );
   await new Promise((resolve) => setTimeout(resolve, 120));
   delete globalThis.__lateEffect;
+});
+
+test("a function from an earlier program calls the redefined version of another", async () => {
+  // Both cells share one scope here, as REPL cells share the context.
+  const cellFor = (program, id) => {
+    const rewritten = rewriteProgram(program);
+    const cell = wrapProgram(rewritten, {
+      requestId: id,
+      timeoutMs: 1_000,
+      spillDir: "/s",
+      inlineLimit: 1_000_000,
+    });
+    // Drop the per-cell `var` header: the names live in the shared scope.
+    return cell.replace(/^var [^\n]*;\n/, "");
+  };
+  const first = cellFor(
+    "function helper() { return 1; }\nfunction main() { return helper(); }\nmain()",
+    "fn-1",
+  );
+  const second = cellFor("function helper() { return 2; }\nmain()", "fn-2");
+  const write = process.stdout.write.bind(process.stdout);
+  let out = "";
+  process.stdout.write = (chunk) => {
+    const text = String(chunk);
+    if (!text.includes(RESULT_MARKER)) return write(chunk);
+    out += text;
+    return true;
+  };
+  try {
+    const AsyncFunction = Object.getPrototypeOf(
+      async function () {},
+    ).constructor;
+    await new AsyncFunction(`var helper, main;\n${first}\n${second}`)();
+  } finally {
+    process.stdout.write = write;
+  }
+  assert.equal(extractResult(out, "fn-1").envelope.value, 1);
+  assert.equal(extractResult(out, "fn-2").envelope.value, 2);
 });
 
 test("a program with top-level destructuring runs and keeps its bindings", async () => {

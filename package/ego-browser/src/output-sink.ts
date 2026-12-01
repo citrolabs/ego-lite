@@ -108,10 +108,14 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
  * way). `installLifecycleFlush` only ever fires once per process, so a
  * long-lived context has to flush explicitly after each program.
  */
-export function flushRound(stream: WritableLike, thrown: boolean): void {
+export function flushRound(stream: WritableLike, thrown: boolean): boolean {
+  // Reported to the host: after a hard stop the program's output was
+  // replaced by the stop guidance, so its value must not be shown either.
+  const hardStopped = hardStopMessage !== null;
   flushed = false;
   flushSink(stream, thrown);
   resetSink();
+  return hardStopped;
 }
 
 /**

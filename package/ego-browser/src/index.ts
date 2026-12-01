@@ -43,6 +43,16 @@ const HOST_PROGRAM_LISTENERS = Symbol.for("ego-browser.hostProgramListeners");
  * scope, then re-read the task spaces the program used so the status line the
  * flush prints is current (run.ts does the same for a one-shot script).
  */
+/**
+ * Begin a program for a host that keeps the context alive. Output written
+ * since the previous program ended (a timer it left running) belongs to no
+ * program and is dropped, as the lifecycle listeners do.
+ */
+function beginHostProgram(): void {
+  resetSink();
+  beginProgram();
+}
+
 async function endHostProgram(): Promise<void> {
   await endProgram();
   await finalizeRoundStatus();
@@ -183,7 +193,7 @@ export function installEgoSdk(
   // program starts here; a host that keeps the context alive (the ego-run
   // daemon) calls these around every program it runs.
   for (const [name, value] of [
-    ["__egoBeginProgram", beginProgram],
+    ["__egoBeginProgram", beginHostProgram],
     ["__egoEndProgram", endHostProgram],
   ] as const) {
     Object.defineProperty(target, name, {
