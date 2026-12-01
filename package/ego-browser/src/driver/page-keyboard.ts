@@ -100,12 +100,6 @@ export class PageKeyboardController {
     return modifierMask(this.#pressedModifiers);
   }
 
-  /** Forget every pressed key (their releases were sent elsewhere). */
-  resetPressed(): void {
-    this.#pressedCodes.clear();
-    this.#pressedModifiers.clear();
-  }
-
   async down(key: string): Promise<unknown> {
     return this.#run((sessionId) => this.#down(sessionId, key));
   }
@@ -198,10 +192,17 @@ export class PageKeyboardController {
     );
     const autoRepeat = this.#pressedCodes.has(definition.code);
     this.#pressedCodes.add(definition.code);
-    onAmbientInputPressed(() => this.resetPressed());
     if (isModifier(definition.key)) {
       this.#pressedModifiers.add(definition.key);
     }
+    // Forget only this key if its (plugin) owner is cancelled; keys the
+    // caller holds stay recorded.
+    onAmbientInputPressed(() => {
+      this.#pressedCodes.delete(definition.code);
+      if (isModifier(definition.key)) {
+        this.#pressedModifiers.delete(definition.key);
+      }
+    });
 
     const text = keyText(definition, this.#pressedModifiers);
     const commands = editingCommands(

@@ -471,14 +471,22 @@ test("a cancelled plugin's stuck operation stops holding the lease", async () =>
   assert.equal(await next, "ran");
 });
 
-test("a cancelled plugin stops waiting for a stalled space selection", async () => {
+test("a cancelled plugin stops waiting for a slow selection, which stays serialized", async () => {
   const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
-  let selections = 0;
+  const log = [];
+  let finishFirst;
   const gate = new NativeOperationGate({
-    selectSpace() {
-      selections += 1;
-      // The first selection never finishes.
-      return selections === 1 ? new Promise(() => {}) : undefined;
+    selectSpace(spaceId) {
+      log.push(`select:${spaceId}`);
+      if (log.length === 1) {
+        return new Promise((resolve) => {
+          finishFirst = () => {
+            log.push(`selected:${spaceId}`);
+            resolve();
+          };
+        });
+      }
+      return undefined;
     },
     async ensureSession() {
       throw new Error("not used");
@@ -488,9 +496,13 @@ test("a cancelled plugin stops waiting for a stalled space selection", async () 
   const stalled = runWithAbortSignal(controller.signal, () =>
     gate.withSpace(1, () => "never"),
   );
-  while (selections === 0)
-    await new Promise((resolve) => setTimeout(resolve, 5));
+  while (!finishFirst) await new Promise((resolve) => setTimeout(resolve, 5));
   controller.abort(new Error("plugin timed out"));
   await assert.rejects(stalled, /plugin timed out/);
-  assert.equal(await gate.withSpace(2, () => "ran"), "ran");
+  const next = gate.withSpace(2, () => log.push("run:2"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(log, ["select:1"], "space 2 waits for the selection");
+  finishFirst();
+  await next;
+  assert.deepEqual(log, ["select:1", "selected:1", "select:2", "run:2"]);
 });

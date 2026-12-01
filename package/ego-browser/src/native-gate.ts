@@ -195,9 +195,17 @@ export class NativeOperationGate {
       targetId,
       signal,
     );
+    let releaseWhenSelected = false;
     try {
-      // Selection may stall; a cancelled plugin stops waiting for it too.
-      await untilAmbientAbort(lease.ready);
+      // Selection may stall; a cancelled plugin stops waiting for it, but the
+      // lease stays held until the selection settles, so a late selection
+      // cannot switch the space under the next holder's operation.
+      try {
+        await untilAmbientAbort(lease.ready);
+      } catch (error) {
+        if (ambientAbortSignal()?.aborted) releaseWhenSelected = true;
+        throw error;
+      }
       // Selecting the space can take a while; a plugin cancelled meanwhile
       // must not start its operation now.
       throwIfAmbientAborted();
@@ -217,7 +225,12 @@ export class NativeOperationGate {
         }
       });
     } finally {
-      this.#release(lease, targetId);
+      if (releaseWhenSelected) {
+        const release = () => this.#release(lease, targetId);
+        lease.ready.then(release, release);
+      } else {
+        this.#release(lease, targetId);
+      }
     }
   }
 

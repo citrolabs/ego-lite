@@ -721,12 +721,7 @@ export async function browserCdp(
   ) {
     return {};
   }
-  // A press is recorded before it is sent; a release clears the record only
-  // once it was sent, so a failed release is still retried by the cleanup.
-  const released = trackHeldInput(method, params, sessionId);
-  const response = await sendBrowserCdp(method, params, sessionId, timeoutMs);
-  released?.();
-  return response;
+  return sendBrowserCdp(method, params, sessionId, timeoutMs);
 }
 
 async function sendBrowserCdp(
@@ -739,13 +734,26 @@ async function sendBrowserCdp(
   // Include the effective timeout so tests can verify timing contracts without
   // waiting for a real CDP deadline.
   if (state.cdpOverride) {
-    return state.cdpOverride(method, params, sessionId, timeoutMs);
+    const released = trackHeldInput(method, params, sessionId);
+    const response = await state.cdpOverride(
+      method,
+      params,
+      sessionId,
+      timeoutMs,
+    );
+    released?.();
+    return response;
   }
   const explicit = sessionId !== undefined;
   let effective = sessionId;
   if (!explicit && !BROWSER_LEVEL(method)) {
     effective = await ensureSession();
   }
+  // Held input is recorded with the session actually used, so cleanup
+  // releases it in that tab even if the default target changes meanwhile.
+  // A press is recorded before it is sent; a release clears the record only
+  // once it was sent, so a failed release is still retried by the cleanup.
+  const released = trackHeldInput(method, params, effective);
   const dialog =
     effective && !DIALOG_SAFE_METHOD(method) ? pendingDialog(effective) : null;
   if (dialog) {
@@ -756,6 +764,7 @@ async function sendBrowserCdp(
   try {
     const response = await rawCdp(method, params, effective, timeoutMs);
     recordCommandState(method, params, effective, response);
+    released?.();
     return response;
   } catch (error) {
     const lost = SESSION_LOST.test(error?.message || "");

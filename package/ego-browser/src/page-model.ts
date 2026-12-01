@@ -797,9 +797,10 @@ class PageMouse {
     );
     this.#buttons = nextButtons;
     this.#lastButton = button;
+    // Forget only this button if its (plugin) owner is cancelled.
     onAmbientInputPressed(() => {
-      this.#buttons = 0;
-      this.#lastButton = "none";
+      this.#buttons &= ~mouseButtonMask(button);
+      if (this.#lastButton === button) this.#lastButton = "none";
     });
   }
 

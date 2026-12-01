@@ -1382,6 +1382,50 @@ test("a cancelled plugin's late key-up does not undo the Agent's own press", asy
   await keyboard.up("Control");
 });
 
+test("cancelling a plugin forgets only the keys it pressed", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const { PageKeyboardController } =
+    await import("../../dist/src/driver/page-keyboard.js");
+  const previous = state.cdpOverride;
+  state.cdpOverride = async () => ({});
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  const keyboard = new PageKeyboardController(
+    {
+      cdp: browserCdp,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      withTemporaryClipboardText: (_content, action) => action(),
+      platform: "linux",
+    },
+    (operation) => operation("S1"),
+  );
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    keyboard = keyboard;
+  }
+  // The caller holds Control before calling the plugin.
+  await keyboard.down("Control");
+  const controlOnly = keyboard.modifierMask();
+  box.publish("bundled", {
+    id: "shifter",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      await page.keyboard.press("Shift", { delay: 200 }).catch(() => {});
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "shifter/read", {}, { timeout: 30 }),
+    { code: "TIMEOUT" },
+  );
+  assert.equal(keyboard.modifierMask(), controlOnly, "Control is still held");
+  await keyboard.up("Control");
+});
+
 test("a key-up that failed is sent again by the plugin's cleanup", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
