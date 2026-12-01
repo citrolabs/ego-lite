@@ -481,6 +481,34 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
   );
 });
 
+test("a timed-out plugin's timers do not keep the round's process alive", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", {
+    id: "linger",
+    version: "1.0.0",
+    body: `export default async () => {
+      setInterval(() => {}, 1000);
+      await new Promise((resolve) => setTimeout(resolve, 60_000));
+      // Created after the timeout: must not hold the process either.
+      setInterval(() => {}, 1000);
+    };\n`,
+  });
+  const runtime = new URL("../../dist/src/plugins/runtime.js", import.meta.url)
+    .href;
+  const script = `const { runPluginCommand } = await import(${JSON.stringify(runtime)});
+    try {
+      await runPluginCommand({ label: "p1", spaceId: 1 }, { name: "t" }, "linger/read", {}, { timeout: 100 });
+    } catch (error) { console.log(error.code); }`;
+  const started = Date.now();
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    { env: process.env, timeout: 20_000 },
+  );
+  assert.equal(stdout.trim(), "TIMEOUT");
+  assert.ok(Date.now() - started < 15_000, "the process exited by itself");
+});
+
 test("SITE_CHANGED fetches a fixed official version and retries once", async (t) => {
   const box = sandbox(t);
   box.publish("bundled", { id: "demo", version: "1.0.0" });
@@ -696,6 +724,15 @@ test("third-party plugins need explicit consent, keep their own ids, and never a
   assert.deepEqual(await updatePlugin("acme.feed"), [
     { id: "acme.feed", from: "0.1.0", to: "0.2.0", status: "updated" },
   ]);
+  assert.equal(
+    (await runPluginCommand(page, task, "acme.feed/read")).version,
+    "0.2.0",
+  );
+
+  // An update that needs a newer plugin API keeps the working version.
+  writePlugin(source, { id: "acme.feed", version: "0.3.0", api: 999 });
+  const [incompatible] = await updatePlugin("acme.feed");
+  assert.match(incompatible.status, /failed: .*needs plugin API 999/);
   assert.equal(
     (await runPluginCommand(page, task, "acme.feed/read")).version,
     "0.2.0",

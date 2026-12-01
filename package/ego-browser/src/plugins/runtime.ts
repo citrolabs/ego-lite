@@ -1,3 +1,8 @@
+import {
+  AsyncLocalStorage,
+  createHook,
+  type AsyncHook,
+} from "node:async_hooks";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -411,15 +416,20 @@ async function executeCommand(
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let result: unknown;
+  const liveness: PluginRun = { cancelled: false, handles: new Map() };
   try {
     result = await Promise.race([
       // Loading counts toward the timeout: a stalled top-level await in the
       // entry or its imports must not hang the round.
-      loadEntry(plugin, commandName).then((run) => {
-        // Loading may finish after the timeout was reported; never start then.
-        if (controller.signal.aborted) throw cancelled();
-        return run(args, context);
-      }),
+      // Track the timers and handles the plugin creates, so a timed-out
+      // plugin cannot keep the round's process alive.
+      trackPluginRun(liveness, () =>
+        loadEntry(plugin, commandName).then((run) => {
+          // Loading may finish after the timeout was reported; never start then.
+          if (controller.signal.aborted) throw cancelled();
+          return run(args, context);
+        }),
+      ),
       new Promise((_, reject) => {
         timer = setTimeout(
           () =>
@@ -438,9 +448,13 @@ async function executeCommand(
     // After a timeout the plugin's code may still be running; every further
     // Page or TaskSpace call it makes now fails instead of acting.
     controller.abort();
+    if (error instanceof PluginError && error.code === "TIMEOUT") {
+      releasePluginRun(liveness);
+    }
     throw attributePluginError(error, ref);
   } finally {
     clearTimeout(timer);
+    endPluginRun(liveness);
   }
 
   if (command.returns) {
@@ -457,6 +471,83 @@ async function executeCommand(
 }
 
 type EntryFunction = (args: unknown, context: unknown) => unknown;
+
+// ---------------------------------------------------------------------------
+// Process liveness of timed-out plugins
+//
+// Plugins run in the caller's process because they need its Page objects, so
+// a timed-out plugin cannot be terminated. Its timers, intervals and handles
+// could still keep the short-lived round process alive forever (the SDK path
+// flushes output when the event loop drains). Every handle a plugin creates
+// is tracked through its async context; on timeout those, and any it creates
+// later, are unref'd. They keep working (an SDK timer may be shared with the
+// Agent's own calls) but no longer hold the process open.
+
+type PluginRun = {
+  cancelled: boolean;
+  handles: Map<number, { unref?: () => unknown }>;
+};
+
+const pluginRuns = new AsyncLocalStorage<PluginRun>();
+const handleOwners = new Map<number, PluginRun>();
+let livenessHook: AsyncHook | undefined;
+let activeRuns = 0;
+let releasedRuns = 0;
+
+function trackPluginRun<T>(run: PluginRun, fn: () => Promise<T>): Promise<T> {
+  activeRuns += 1;
+  if (!livenessHook) {
+    livenessHook = createHook({
+      init(asyncId, type, _trigger, resource) {
+        if (type === "PROMISE") return;
+        const current = pluginRuns.getStore();
+        if (!current) return;
+        const handle = resource as { unref?: () => unknown };
+        if (current.cancelled) {
+          unrefHandle(handle);
+          return;
+        }
+        current.handles.set(asyncId, handle);
+        handleOwners.set(asyncId, current);
+      },
+      destroy(asyncId) {
+        handleOwners.get(asyncId)?.handles.delete(asyncId);
+        handleOwners.delete(asyncId);
+      },
+    });
+  }
+  livenessHook.enable();
+  return pluginRuns.run(run, fn);
+}
+
+function releasePluginRun(run: PluginRun): void {
+  if (run.cancelled) return;
+  run.cancelled = true;
+  releasedRuns += 1;
+  for (const [asyncId, handle] of run.handles) {
+    unrefHandle(handle);
+    handleOwners.delete(asyncId);
+  }
+  run.handles.clear();
+}
+
+function endPluginRun(run: PluginRun): void {
+  activeRuns -= 1;
+  if (!run.cancelled) {
+    for (const asyncId of run.handles.keys()) handleOwners.delete(asyncId);
+    run.handles.clear();
+  }
+  // A released run may still create handles; keep watching for it.
+  if (activeRuns === 0 && releasedRuns === 0) livenessHook?.disable();
+}
+
+function unrefHandle(handle: { unref?: () => unknown }): void {
+  try {
+    if (typeof handle?.unref === "function") handle.unref();
+  } catch {
+    // A handle that cannot be unref'd is left as it is.
+  }
+}
 
 /** SDK objects whose methods act on the browser; their results are guarded too. */
 const GUARDED_CLASSES = new Set([

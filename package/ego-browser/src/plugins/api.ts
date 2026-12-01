@@ -264,6 +264,9 @@ export async function updatePlugin(id?: string) {
             `${entry.origin} now declares id ${bundle.manifest.id}`,
           );
         }
+        // Keep the working installation when the new one cannot run here.
+        const incompatible = apiIncompatibility(bundle.manifest);
+        if (incompatible) throw new Error(incompatible);
         const next = installBundle(bundle, {
           source: "third-party",
           origin: entry.origin,
