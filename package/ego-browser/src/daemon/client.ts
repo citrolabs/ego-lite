@@ -48,9 +48,11 @@ export function request(
   const token = readToken(paths);
   if (!token) {
     return Promise.reject(
-      new ProtocolError(
-        ErrorCodes.DAEMON_UNAVAILABLE,
-        `no daemon token at ${paths.tokenFile}; start it with "ego-run daemon start"`,
+      notSubmitted(
+        new ProtocolError(
+          ErrorCodes.DAEMON_UNAVAILABLE,
+          `no daemon token at ${paths.tokenFile}; start it with "ego-run daemon start"`,
+        ),
       ),
     );
   }
@@ -58,6 +60,13 @@ export function request(
     const socket = connect(paths.endpoint);
     let buffer = "";
     let settled = false;
+    const unknownOutcome =
+      body.cmd === "exec"
+        ? "; the program may have run, so check the page before running it again"
+        : "";
+    // Whether the request left this process. Once it has, a failure says
+    // nothing about whether the daemon ran the program.
+    let sent = false;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
@@ -71,7 +80,7 @@ export function request(
           reject(
             new ProtocolError(
               ErrorCodes.DAEMON_UNAVAILABLE,
-              `the daemon did not answer within ${timeoutMs} ms`,
+              `the daemon did not answer within ${timeoutMs} ms${unknownOutcome}`,
             ),
           ),
         ),
@@ -79,6 +88,7 @@ export function request(
     );
     socket.setEncoding("utf8");
     socket.on("connect", () => {
+      sent = true;
       socket.write(
         `${JSON.stringify({ v: PROTOCOL_VERSION, token, id: nextRequestId(), ...body })}\n`,
       );
@@ -103,23 +113,20 @@ export function request(
     socket.on("error", (error: NodeJS.ErrnoException) => {
       const unavailable =
         error.code === "ENOENT" || error.code === "ECONNREFUSED";
-      finish(() =>
-        reject(
-          new ProtocolError(
-            ErrorCodes.DAEMON_UNAVAILABLE,
-            unavailable
-              ? `the ego-run daemon is not running (${paths.endpoint}); start it with "ego-run daemon start"`
-              : `cannot reach the daemon: ${error.message}`,
-          ),
-        ),
+      const failure = new ProtocolError(
+        ErrorCodes.DAEMON_UNAVAILABLE,
+        unavailable
+          ? `the ego-run daemon is not running (${paths.endpoint}); start it with "ego-run daemon start"`
+          : `cannot reach the daemon: ${error.message}`,
       );
+      finish(() => reject(sent ? failure : notSubmitted(failure)));
     });
     socket.on("end", () => {
       finish(() =>
         reject(
           new ProtocolError(
             ErrorCodes.DAEMON_UNAVAILABLE,
-            "the daemon closed the connection without a reply",
+            `the daemon closed the connection without a reply${unknownOutcome}`,
           ),
         ),
       );
@@ -165,5 +172,24 @@ export async function spawnDetachedDaemon(
   throw new ProtocolError(
     ErrorCodes.DAEMON_UNAVAILABLE,
     `the daemon did not come up; check ${paths.logFile} or run "ego-run daemon start" in the foreground`,
+  );
+}
+
+const NOT_SUBMITTED = Symbol("ego-run.notSubmitted");
+
+function notSubmitted(error: ProtocolError): ProtocolError {
+  (error as unknown as Record<symbol, boolean>)[NOT_SUBMITTED] = true;
+  return error;
+}
+
+/**
+ * True when the request failed before it reached the daemon, so the program
+ * certainly did not run. A timeout or a connection lost after submission
+ * leaves that unknown, and running the program again could repeat its
+ * browser actions.
+ */
+export function failedBeforeSubmission(error: unknown): boolean {
+  return Boolean(
+    error && (error as Record<symbol, boolean | undefined>)[NOT_SUBMITTED],
   );
 }

@@ -8,12 +8,16 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { connect } from "node:net";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { daemonStatus, request } from "../../dist/src/daemon/client.js";
+import {
+  daemonStatus,
+  failedBeforeSubmission,
+  request,
+} from "../../dist/src/daemon/client.js";
 import { daemonPaths } from "../../dist/src/daemon/paths.js";
 import { RESULT_MARKER } from "../../dist/src/daemon/program.js";
 import { PROTOCOL_VERSION } from "../../dist/src/daemon/protocol.js";
@@ -263,6 +267,32 @@ test(
     );
     await closed;
     assert.equal(existsSync(paths.endpoint), false);
+    rmSync(stateDir, { recursive: true, force: true });
+  },
+);
+
+test(
+  "only a failure before submission is marked safe to run elsewhere",
+  { skip: process.platform === "win32" },
+  async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "ego-run-test-"));
+    const paths = daemonPaths({ EGO_RUN_STATE_DIR: stateDir });
+    // No token, no socket: nothing was sent.
+    const missing = await request(paths, { cmd: "status" }).catch((e) => e);
+    assert.equal(missing.code, "EGO_RUN_DAEMON_UNAVAILABLE");
+    assert.equal(failedBeforeSubmission(missing), true);
+    writeFileSync(paths.tokenFile, `${"t".repeat(48)}\n`, { mode: 0o600 });
+    const noSocket = await request(paths, { cmd: "status" }).catch((e) => e);
+    assert.equal(failedBeforeSubmission(noSocket), true);
+    // A server that accepts the request and hangs up: the outcome is unknown.
+    const server = createServer((socket) => {
+      socket.once("data", () => socket.end());
+    });
+    await new Promise((resolve) => server.listen(paths.endpoint, resolve));
+    const dropped = await request(paths, { cmd: "exec" }).catch((e) => e);
+    assert.equal(dropped.code, "EGO_RUN_DAEMON_UNAVAILABLE");
+    assert.equal(failedBeforeSubmission(dropped), false);
+    await new Promise((resolve) => server.close(resolve));
     rmSync(stateDir, { recursive: true, force: true });
   },
 );

@@ -9,7 +9,12 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-import { daemonStatus, request, spawnDetachedDaemon } from "./client.js";
+import {
+  daemonStatus,
+  failedBeforeSubmission,
+  request,
+  spawnDetachedDaemon,
+} from "./client.js";
 import { daemonPaths } from "./paths.js";
 import {
   ErrorCodes,
@@ -249,7 +254,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   } catch (error) {
     if (
       (error as ProtocolError).code === ErrorCodes.DAEMON_UNAVAILABLE &&
-      process.env.EGO_RUN_FALLBACK === "1"
+      process.env.EGO_RUN_FALLBACK === "1" &&
+      // Only when the program certainly did not run: after a timeout or a
+      // dropped connection it may have, and a fallback would run it twice.
+      failedBeforeSubmission(error)
     ) {
       return runOnceWithoutDaemon(program, sdkPath, clampTimeout(timeoutMs));
     }

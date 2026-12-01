@@ -329,6 +329,17 @@ test("a parenthesized comma expression keeps its value as an initializer", async
   assert.deepEqual((await runCell(cell, "comma")).value, [2, 3]);
 });
 
+test("a value that cannot be serialized fails the program instead of vanishing", async () => {
+  const cell = wrapProgram(
+    rewriteProgram('({ toJSON() { throw new Error("no json"); } })'),
+    { requestId: "ser", timeoutMs: 1_000, spillDir: "/s", inlineLimit: 1_000 },
+  );
+  const envelope = await runCell(cell, "ser");
+  assert.equal(envelope.ok, false);
+  assert.match(envelope.error.message, /result is not serializable: no json/);
+  assert.equal(envelope.value, undefined);
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.

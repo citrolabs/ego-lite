@@ -293,7 +293,7 @@ ${program.body}
     try { if (typeof ${P}flush === "function") ${P}flush(${P}sink, !${P}result.ok); } catch (error) { ${P}s.logs.push("[ego-run] flush failed: " + (error?.message ?? error) + "\\n"); }
     ${P}result.logs = ${P}s.logs.join("");
     let json;
-    try { json = JSON.stringify(${P}result, ${P}replacer()); } catch (error) { ${P}result.value = undefined; ${P}result.error = ${P}result.error ?? { name: "TypeError", message: "result is not serializable: " + (error?.message ?? error) }; json = JSON.stringify(${P}result, ${P}replacer()); }
+    try { json = JSON.stringify(${P}result, ${P}replacer()); } catch (error) { ${P}result.value = undefined; ${P}result.ok = false; ${P}result.error = ${P}result.error ?? { name: "TypeError", message: "result is not serializable: " + (error?.message ?? error) }; json = JSON.stringify(${P}result, ${P}replacer()); }
     if (json.length > ${P}s.inlineLimit) {
       try {
         const fs = await import("node:fs/promises"), path = await import("node:path");
@@ -313,7 +313,7 @@ ${program.body}
           ${P}result.valueFile = file; ${P}result.valueBytes = json.length; delete ${P}result.value;
           json = JSON.stringify(${P}result, ${P}replacer());
         }
-      } catch (error) { ${P}result.value = undefined; ${P}result.error = { name: "Error", message: "result too large and could not be spilled: " + (error?.message ?? error) }; json = JSON.stringify(${P}result, ${P}replacer()); }
+      } catch (error) { ${P}result.value = undefined; ${P}result.ok = false; ${P}result.error = { name: "Error", message: "result too large and could not be spilled: " + (error?.message ?? error) }; json = JSON.stringify(${P}result, ${P}replacer()); }
     }
     process.stdout.write(${marker} + json + "\\n");
   }

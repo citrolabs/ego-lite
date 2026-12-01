@@ -63,15 +63,24 @@ function installHostProgramListeners(): void {
   // and program scope. They delegate to the copy installed last, which is the
   // one whose helpers and console the scripts use (a `--sdk-path` copy loads
   // after the bundled one).
+  // The host stops waiting for an end hook after two seconds and may start
+  // the next program while the hook is still running. A hook that resumes
+  // then must not print into, or reset, the newer program's output.
+  let generation = 0;
   host[HOST_PROGRAM_LISTENERS] = {
     start() {
+      generation += 1;
       // Output written between programs (a timer the last one left) belongs
       // to no program; the host drops its own capture of it the same way.
       resetSink();
       beginProgram();
     },
     async end(thrown) {
-      await endHostProgram();
+      const ended = generation;
+      await endProgram();
+      if (ended !== generation) return;
+      await finalizeRoundStatus();
+      if (ended !== generation) return;
       flushRound(process.stdout, thrown);
     },
   };
