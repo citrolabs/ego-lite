@@ -605,6 +605,15 @@ async function executeCommand(
         );
       }),
     ]);
+    // A command that blocked the event loop past its deadline (synchronous
+    // work) settles before the timer could fire: still report TIMEOUT.
+    if (Date.now() >= startedBy) {
+      throw new PluginError(
+        "TIMEOUT",
+        `did not finish within ${timeoutMs} ms; the page may still be changing`,
+        { plugin: ref },
+      );
+    }
     // Validated inside the protected block: a malformed result gets the same
     // cancellation and held-input cleanup as a thrown error.
     if (command.returns) {
@@ -616,6 +625,13 @@ async function executeCommand(
           { plugin: ref, details: { issues: checked.issues } },
         );
       }
+    }
+    // A plugin that returns while still holding input (a release scheduled
+    // for later) is cancelled and its input released now: its timers are
+    // unref'd in the finally below and the process may exit before they fire.
+    if (heldInputEntries(controller.signal).length > 0) {
+      controller.abort(cancelled());
+      await releaseHeldInput(controller.signal);
     }
   } catch (error) {
     // After a timeout the plugin's code may still be running; every further

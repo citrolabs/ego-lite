@@ -1817,6 +1817,62 @@ test("a command whose loading outlasts the timeout never starts", async (t) => {
   assert.equal(globalThis.__bigloadRan, undefined);
 });
 
+test("a blocking command that overran its deadline reports TIMEOUT", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", {
+    id: "blocker",
+    version: "1.0.0",
+    body: `export default () => {
+      const until = Date.now() + 80; while (Date.now() < until) {}
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await installPlugin("blocker");
+  await assert.rejects(
+    runPluginCommand(page, task, "blocker/read", {}, { timeout: 20 }),
+    { code: "TIMEOUT" },
+  );
+});
+
+test("a command that returns while holding input has it released first", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const sent = [];
+  const previous = state.cdpOverride;
+  state.cdpOverride = async (method, params) => {
+    sent.push(params.type);
+    return {};
+  };
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  globalThis.__pressShift = () =>
+    browserCdp(
+      "Input.dispatchKeyEvent",
+      { type: "keyDown", key: "Shift", code: "ShiftLeft" },
+      "S1",
+    );
+  globalThis.__releaseShift = () =>
+    browserCdp(
+      "Input.dispatchKeyEvent",
+      { type: "keyUp", key: "Shift", code: "ShiftLeft" },
+      "S1",
+    );
+  box.publish("bundled", {
+    id: "leaver",
+    version: "1.0.0",
+    body: `export default async () => {
+      await globalThis.__pressShift();
+      setTimeout(() => globalThis.__releaseShift().catch(() => {}), 5_000);
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  const result = await runPluginCommand(page, task, "leaver/read");
+  assert.deepEqual(result, { items: [], version: "1.0.0" });
+  assert.deepEqual(sent, ["keyDown", "keyUp"], "released before returning");
+});
+
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const calls = [];
