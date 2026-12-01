@@ -69,3 +69,18 @@ export function stripHtml(html) {
     .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&");
 }
+
+/** True for http(s) URLs on wikipedia.org or one of its subdomains. */
+export function isWikipediaUrl(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return (
+    (url.protocol === "https:" || url.protocol === "http:") &&
+    (url.hostname === "wikipedia.org" ||
+      url.hostname.endsWith(".wikipedia.org"))
+  );
+}

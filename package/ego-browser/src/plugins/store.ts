@@ -123,6 +123,7 @@ export function pluginPaths(home = pluginHomeDir()) {
     lock: join(home, "lock.json"),
     indexCache: join(home, "index-cache.json"),
     hints: join(home, "hints-seen.json"),
+    localSnapshots: join(home, "cache", "local"),
   };
 }
 
@@ -548,6 +549,40 @@ function writeStaging(staging: string, bundle: PluginBundle): void {
     join(staging, MANIFEST_FILE),
     `${JSON.stringify(bundle.manifest, null, 2)}\n`,
   );
+}
+
+const LOCAL_SNAPSHOTS_KEPT = 3;
+
+/**
+ * Copy a local plugin to a directory named by its content and return it.
+ * Node caches ES modules by URL for the life of the process, so loading the
+ * copy is what makes an edit to any file of the plugin, including modules its
+ * entries import, take effect in the same process. Only the files a bundle
+ * would contain are copied.
+ */
+export function snapshotLocalPlugin(dir: string): string {
+  const bundle = bundleFromDirectory(dir);
+  const integrity = bundleIntegrity(bundle);
+  const root = join(pluginPaths().localSnapshots, bundle.manifest.id);
+  const target = join(root, integrity.replace(/^sha256-/, "").slice(0, 16));
+  if (existsSync(join(target, MANIFEST_FILE))) return target;
+  const staging = `${target}.staging-${process.pid}-${Date.now()}`;
+  try {
+    writeStaging(staging, bundle);
+    rmSync(target, { recursive: true, force: true });
+    renameSync(staging, target);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  // Keep a few recent copies; a running process may still import older ones.
+  const entries = readdirSync(root)
+    .filter((name) => !name.includes(".staging-"))
+    .map((name) => ({ name, time: statSync(join(root, name)).mtimeMs }))
+    .sort((a, b) => b.time - a.time);
+  for (const { name } of entries.slice(LOCAL_SNAPSHOTS_KEPT)) {
+    rmSync(join(root, name), { recursive: true, force: true });
+  }
+  return target;
 }
 
 /** Keep the active and the rollback version; drop older ones. */

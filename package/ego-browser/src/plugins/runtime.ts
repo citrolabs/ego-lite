@@ -1,4 +1,3 @@
-import { statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -31,6 +30,7 @@ import {
   readLock,
   refreshOfficialIndex,
   resolveInstalled,
+  snapshotLocalPlugin,
   revocationFor,
   scanLocalPlugins,
   type OfficialCatalog,
@@ -79,7 +79,10 @@ export async function runPluginCommand(
       !(error instanceof PluginError) ||
       error.code !== "SITE_CHANGED" ||
       plugin.source !== "official" ||
-      plugin.lock?.pinned
+      plugin.lock?.pinned ||
+      // A command that changes site data may have done so before its result
+      // failed validation; running it again could repeat the change.
+      plugin.manifest.commands[command]?.readOnly !== true
     ) {
       throw error;
     }
@@ -378,10 +381,19 @@ async function executeCommand(
   }
 
   const roundConsole = createRoundConsole();
+  const controller = new AbortController();
+  const cancelled = () =>
+    new PluginError(
+      "TIMEOUT",
+      `stopped after ${timeoutMs} ms; the plugin may not use the Page any more`,
+      { plugin: ref },
+    );
   const context = {
     ...helperContextFactory(),
-    page,
-    task,
+    page: guardAfterAbort(page, controller.signal, cancelled),
+    task: guardAfterAbort(task, controller.signal, cancelled),
+    /** Aborted when the command times out; long loops can stop early. */
+    signal: controller.signal,
     console: roundConsole,
     plugin: {
       id: manifest.id,
@@ -418,6 +430,9 @@ async function executeCommand(
       }),
     ]);
   } catch (error) {
+    // After a timeout the plugin's code may still be running; every further
+    // Page or TaskSpace call it makes now fails instead of acting.
+    controller.abort();
     throw attributePluginError(error, ref);
   } finally {
     clearTimeout(timer);
@@ -438,20 +453,72 @@ async function executeCommand(
 
 type EntryFunction = (args: unknown, context: unknown) => unknown;
 
+/** SDK objects whose methods act on the browser; their results are guarded too. */
+const GUARDED_CLASSES = new Set([
+  "Page",
+  "TaskSpace",
+  "UnmanagedPage",
+  "PageMouse",
+  "PageKeyboard",
+  "FileChooser",
+  "Download",
+]);
+
+/**
+ * Wrap a Page or TaskSpace so that once `signal` aborts, every method call,
+ * including on objects it returns (task.page(), page.mouse), throws instead
+ * of reaching the browser. Methods run on the real object, so private fields
+ * keep working.
+ */
+function guardAfterAbort<T>(
+  target: T,
+  signal: AbortSignal,
+  error: () => Error,
+): T {
+  const wrap = (value: unknown): unknown => {
+    if (
+      value &&
+      typeof value === "object" &&
+      GUARDED_CLASSES.has(value.constructor?.name)
+    ) {
+      return guardAfterAbort(value, signal, error);
+    }
+    return value;
+  };
+  if (!target || typeof target !== "object") return target;
+  return new Proxy(target as object, {
+    get(object, property) {
+      const value = Reflect.get(object, property, object);
+      if (typeof value !== "function") return wrap(value);
+      return (...args: unknown[]) => {
+        if (signal.aborted) throw error();
+        const result = value.apply(object, args);
+        return result instanceof Promise ? result.then(wrap) : wrap(result);
+      };
+    },
+  }) as T;
+}
+
 async function loadEntry(
   plugin: ResolvedPlugin,
   commandName: string,
 ): Promise<EntryFunction> {
   const { manifest } = plugin;
   const ref = `${manifest.id}/${commandName}`;
-  const path = join(plugin.dir, manifest.commands[commandName].entry);
+  const entry = manifest.commands[commandName].entry;
+  const path = join(plugin.dir, entry);
   let href = pathToFileURL(path).href;
   if (plugin.source === "local") {
-    // Local plugins are edited in place; a changed file must load fresh.
+    // Local plugins are edited in place; load a copy keyed by content so an
+    // edit to any of their files takes effect.
     try {
-      href += `?v=${statSync(path).mtimeMs}`;
-    } catch {
-      // The import below reports the missing file.
+      href = pathToFileURL(join(snapshotLocalPlugin(plugin.dir), entry)).href;
+    } catch (error) {
+      throw new PluginError(
+        "PLUGIN_BROKEN",
+        `could not read ${plugin.dir}: ${(error as Error)?.message || String(error)}`,
+        { plugin: ref, cause: error },
+      );
     }
   }
   let module: Record<string, unknown>;

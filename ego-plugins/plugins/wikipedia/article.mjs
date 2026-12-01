@@ -1,4 +1,4 @@
-import { articleUrl, normalizeLang } from "./lib.mjs";
+import { articleUrl, isWikipediaUrl, normalizeLang } from "./lib.mjs";
 
 /**
  * The readable content of an article: lead, sections, infobox and
@@ -14,14 +14,14 @@ export default async function article(args, context) {
     url = articleUrl(normalizeLang(args.lang, context), args.title);
   } else {
     url = await page.url();
-    if (!/^https?:\/\/[^/]*wikipedia\.org\/wiki\//.test(url)) {
+    if (!isWikipediaUrl(url) || !new URL(url).pathname.startsWith("/wiki/")) {
       context.fail(
         "INVALID_ARGS",
         "pass { title } or { url }, or call it on a Page that already shows a Wikipedia article",
       );
     }
   }
-  if (!/^https?:\/\/[^/]*wikipedia\.org\//.test(url)) {
+  if (!isWikipediaUrl(url)) {
     context.fail("INVALID_ARGS", `${url} is not a wikipedia.org URL`);
   }
   if ((await page.url().catch(() => "")) !== url) {

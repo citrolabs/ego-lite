@@ -129,7 +129,15 @@ function sandbox(t) {
 
 function writePlugin(
   dir,
-  { id, version, body, domains = ["example.com"], returns, api = 1 },
+  {
+    id,
+    version,
+    body,
+    domains = ["example.com"],
+    returns,
+    api = 1,
+    readOnly = true,
+  },
 ) {
   mkdirSync(dir, { recursive: true });
   writeFileSync(
@@ -144,6 +152,7 @@ function writePlugin(
         read: {
           entry: "read.mjs",
           description: "Read things.",
+          readOnly,
           args: {
             type: "object",
             additionalProperties: false,
@@ -386,6 +395,34 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
     { code: "TIMEOUT" },
     "loading the entry counts toward the timeout",
   );
+  // After a timeout the plugin keeps running, but its Page calls fail.
+  const calls = [];
+  const watched = {
+    label: "p1",
+    spaceId: 7,
+    async evaluate() {
+      calls.push("evaluate");
+      return 1;
+    },
+  };
+  box.publish("bundled", {
+    id: "busy",
+    version: "1.0.0",
+    body: `export default async (args, { page, signal }) => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      globalThis.__busyAborted = signal.aborted;
+      try { await page.evaluate("1"); } catch (error) { globalThis.__busyError = error.code; }
+    };\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(watched, task, "busy/read", {}, { timeout: 30 }),
+    { code: "TIMEOUT" },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.deepEqual(calls, []);
+  assert.equal(globalThis.__busyAborted, true);
+  assert.equal(globalThis.__busyError, "TIMEOUT");
+
   await assert.rejects(
     runPluginCommand(page, task, "slow/read", {}, { wait: 1 }),
     /unknown option: wait/,
@@ -420,6 +457,24 @@ test("SITE_CHANGED fetches a fixed official version and retries once", async (t)
     out.join(""),
     /reported a site change; updated 1\.0\.0 → 1\.0\.1 and retried/,
   );
+});
+
+test("SITE_CHANGED never retries a command that changes site data", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", { id: "writer", version: "1.0.0", readOnly: false });
+  box.publish("remote", { id: "writer", version: "1.0.0", readOnly: false });
+  await runPluginCommand(page, task, "writer/read");
+  box.publish("remote", {
+    id: "writer",
+    version: "1.0.1",
+    readOnly: false,
+    body: `export default async () => ({ items: ["fixed"], version: "1.0.1" });\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(page, task, "writer/read", { mode: "drift" }),
+    { code: "SITE_CHANGED" },
+  );
+  assert.equal(readLock().plugins.writer.version, "1.0.0");
 });
 
 test("daily sync updates within the major version and respects pins", async (t) => {
@@ -630,6 +685,20 @@ test("local plugins load from the local directory first and reload after edits",
   );
   assert.deepEqual((await runPluginCommand(page, task, "demo/read")).items, [
     "edited",
+  ]);
+  // Edits to a module an entry imports take effect too.
+  mkdirSync(join(local, "lib"), { recursive: true });
+  writeFileSync(join(local, "lib", "word.mjs"), `export const word = "one";\n`);
+  writeFileSync(
+    join(local, "read.mjs"),
+    `import { word } from "./lib/word.mjs";\nexport default async () => ({ items: [word], version: "1.5.0" });\n`,
+  );
+  assert.deepEqual((await runPluginCommand(page, task, "demo/read")).items, [
+    "one",
+  ]);
+  writeFileSync(join(local, "lib", "word.mjs"), `export const word = "two";\n`);
+  assert.deepEqual((await runPluginCommand(page, task, "demo/read")).items, [
+    "two",
   ]);
 
   const listed = await plugins("https://www.example.com/path");
