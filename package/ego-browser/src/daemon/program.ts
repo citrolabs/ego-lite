@@ -9,7 +9,7 @@
 //   const page = task.page("p1");   →   var page;          (outside the wrapper)
 //                                        void (page = task.page("p1"));
 //   function helper() {}            →   var helper;        (outside the wrapper)
-//                                        helper = function helper() {};  moved
+//                                        helper = function () {};  moved
 //                                        up, after the directive prologue
 //   class Model {}                  →   var Model; Model = class Model {};
 //   last expression statement       →   return (expression);
@@ -171,8 +171,15 @@ export function rewriteProgram(source: string): RewrittenProgram {
           // program's wrapper, and a function from an earlier program would
           // go on calling the version it closed over after a redefinition.
           const declaration = source.slice(node.start, node.end);
+          // Without its name: a named function expression has a private,
+          // read-only binding of that name, so the function would keep
+          // seeing itself after the program reassigned the variable. The
+          // assignment still gives it the name.
+          const anonymous =
+            source.slice(node.start, node.id.start) +
+            source.slice(node.id.end, node.end);
           hoisted.push(node.id.name);
-          prelude.push(`${node.id.name} = ${declaration};`);
+          prelude.push(`${node.id.name} = ${anonymous};`);
           edits.push({
             start: node.start,
             end: node.end,

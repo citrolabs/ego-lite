@@ -32,7 +32,7 @@ test("functions and classes become assignments to hoisted names", () => {
   );
   assert.deepEqual(hoisted, ["add", "Model"]);
   assert.ok(
-    body.startsWith("add = function add(a, b) { return a + b; };\n"),
+    body.startsWith("add = function (a, b) { return a + b; };\n"),
     body.slice(0, 60),
   );
   assert.doesNotMatch(body, /^function add/m);
@@ -282,7 +282,7 @@ test('a leading "use strict" still governs a program that declares functions', a
     '"use strict";\nconst n = 1;\nfunction f() { return this === undefined; }\n[f(), n]',
   );
   assert.ok(
-    rewritten.body.startsWith('"use strict";\nf = function f() {'),
+    rewritten.body.startsWith('"use strict";\nf = function () {'),
     rewritten.body.slice(0, 60),
   );
   const cell = wrapProgram(rewritten, {
@@ -297,7 +297,7 @@ test('a leading "use strict" still governs a program that declares functions', a
   // Without a prologue the copies come first; a trailing string is a value.
   assert.ok(
     rewriteProgram('function g() {}\n"done"').body.startsWith(
-      'g = function g() {};\n\nreturn ("done");',
+      'g = function () {};\n\nreturn ("done");',
     ),
   );
   assert.equal(
@@ -502,6 +502,21 @@ test("a top-level declaration that would replace a built-in the wrapper needs is
   }
   // Nested scopes are the program's own business.
   assert.doesNotThrow(() => rewriteProgram("{ const JSON = 1; }\n1"));
+});
+
+test("a function sees a reassignment of its own name and keeps that name", async () => {
+  const cell = wrapProgram(
+    rewriteProgram(
+      "function f() { return f; }\nasync function* g() {}\nconst saved = f; const names = [f.name, g.name];\nf = 42;\n[saved(), names]",
+    ),
+    {
+      requestId: "self",
+      timeoutMs: 1_000,
+      spillDir: "/s",
+      inlineLimit: 1_000_000,
+    },
+  );
+  assert.deepEqual((await runCell(cell, "self")).value, [42, ["f", "g"]]);
 });
 
 test("a program with top-level destructuring runs and keeps its bindings", async () => {

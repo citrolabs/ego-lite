@@ -149,6 +149,18 @@ export { runMain } from "./run.js";
 
 /** Release native callbacks before the host discards an embedded Node context. */
 export async function disposeEgoSdk(target: InstallTarget = globalThis) {
+  // While the CDP sessions still work: release what the current program
+  // armed in live pages (file chooser interception, the file-input probe).
+  // Bounded, because a Page that no longer answers must not hold disposal.
+  let budget: NodeJS.Timeout | undefined;
+  await Promise.race([
+    endProgram().catch(() => {}),
+    new Promise<void>((resolve) => {
+      budget = setTimeout(resolve, HOST_END_BUDGET_MS);
+      budget.unref?.();
+    }),
+  ]);
+  clearTimeout(budget);
   disposeDownloadArtifacts();
   disposeBrowserRuntime(target.ego);
 }
