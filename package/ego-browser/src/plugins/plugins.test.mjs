@@ -412,15 +412,25 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
       return [new Page()];
     },
   };
+  class TaskSpace {
+    page() {
+      return new Page();
+    }
+  }
+  setPluginHelperContext(() => ({ taskSpace: async () => new TaskSpace() }));
+  t.after(() => setPluginHelperContext(() => ({})));
   box.publish("bundled", {
     id: "busy",
     version: "1.0.0",
-    body: `export default async (args, { page, task, signal }) => {
+    body: `export default async (args, { page, task, signal, taskSpace }) => {
       const [listed] = await task.pages();
+      const other = (await taskSpace("other")).page("p9");
       await new Promise((resolve) => setTimeout(resolve, 80));
       globalThis.__busyAborted = signal.aborted;
       try { await page.evaluate("1"); } catch (error) { globalThis.__busyError = error.code; }
       try { await listed.evaluate("1"); } catch (error) { globalThis.__busyListedError = error.code; }
+      try { await other.evaluate("1"); } catch (error) { globalThis.__busyHelperError = error.code; }
+      try { await taskSpace("again"); } catch (error) { globalThis.__busyHelperCall = error.code; }
     };\n`,
   });
   await assert.rejects(
@@ -432,6 +442,12 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
   assert.equal(globalThis.__busyAborted, true);
   assert.equal(globalThis.__busyError, "TIMEOUT");
   assert.equal(globalThis.__busyListedError, "TIMEOUT", "Pages in arrays too");
+  assert.equal(
+    globalThis.__busyHelperError,
+    "TIMEOUT",
+    "Pages from taskSpace() too",
+  );
+  assert.equal(globalThis.__busyHelperCall, "TIMEOUT", "helpers too");
 
   await assert.rejects(
     runPluginCommand(page, task, "slow/read", {}, { wait: 1 }),
@@ -762,6 +778,22 @@ test("official installs survive a damaged manifest and a missing network bundle"
     (await runPluginCommand(page, task, "demo/read")).version,
     "1.0.0",
   );
+
+  // A manifest edited to claim another version is repaired from the version
+  // the lockfile records, not treated as that version.
+  const manifestPath = installedFile("demo", "ego-plugin.json");
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({
+      ...JSON.parse(readFileSync(manifestPath, "utf8")),
+      version: "2.0.0",
+    }),
+  );
+  assert.equal(
+    (await runPluginCommand(page, task, "demo/read")).version,
+    "1.0.0",
+  );
+  assert.equal(readLock().plugins.demo.version, "1.0.0");
 
   writeFileSync(installedFile("demo", "ego-plugin.json"), "{}");
   assert.equal(

@@ -634,8 +634,16 @@ export function resolveInstalled(id: string): ResolvedPlugin | undefined {
   if (!manifest) {
     throw new Error(`${join(dir, MANIFEST_FILE)} is missing or unreadable`);
   }
+  const validated = validateManifest(manifest, join(dir, MANIFEST_FILE));
+  // The lockfile, not the installed files, says what is installed: a manifest
+  // edited to another id or version is damage to repair, not an upgrade.
+  if (validated.id !== id || validated.version !== entry.version) {
+    throw new Error(
+      `${join(dir, MANIFEST_FILE)} declares ${validated.id}@${validated.version}, but ${id}@${entry.version} is installed`,
+    );
+  }
   return {
-    manifest: validateManifest(manifest, join(dir, MANIFEST_FILE)),
+    manifest: validated,
     dir,
     source: entry.source,
     integrity: entry.integrity,

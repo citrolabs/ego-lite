@@ -388,10 +388,11 @@ async function executeCommand(
       `stopped after ${timeoutMs} ms; the plugin may not use the Page any more`,
       { plugin: ref },
     );
+  const guard = abortGuard(controller.signal, cancelled);
   const context = {
-    ...helperContextFactory(),
-    page: guardAfterAbort(page, controller.signal, cancelled),
-    task: guardAfterAbort(task, controller.signal, cancelled),
+    ...guard.guardHelpers(helperContextFactory()),
+    page: guard.guardObject(page),
+    task: guard.guardObject(task),
     /** Aborted when the command times out; long loops can stop early. */
     signal: controller.signal,
     console: roundConsole,
@@ -465,22 +466,19 @@ const GUARDED_CLASSES = new Set([
 ]);
 
 /**
- * Wrap a Page or TaskSpace so that once `signal` aborts, every method call,
- * including on objects it returns (task.page(), page.mouse), throws instead
- * of reaching the browser. Methods run on the real object, so private fields
- * keep working.
+ * Guards for a timed-out plugin. Once `signal` aborts, calling a guarded
+ * function, or a method of a guarded Page/TaskSpace or of SDK objects they
+ * return (task.page(), task.pages(), page.mouse, another taskSpace()),
+ * throws instead of reaching the browser. Methods run on the real object, so
+ * private fields keep working.
  */
-function guardAfterAbort<T>(
-  target: T,
-  signal: AbortSignal,
-  error: () => Error,
-): T {
+function abortGuard(signal: AbortSignal, error: () => Error) {
   // Results can hold SDK objects in arrays or records (task.pages(),
   // task.tabs()); guard those too.
   const wrap = (value: unknown, depth = 0): unknown => {
     if (!value || typeof value !== "object" || depth > 4) return value;
     if (GUARDED_CLASSES.has(value.constructor?.name)) {
-      return guardAfterAbort(value, signal, error);
+      return guardObject(value);
     }
     if (Array.isArray(value)) {
       return value.map((item) => wrap(item, depth + 1));
@@ -495,18 +493,34 @@ function guardAfterAbort<T>(
     }
     return value;
   };
-  if (!target || typeof target !== "object") return target;
-  return new Proxy(target as object, {
-    get(object, property) {
-      const value = Reflect.get(object, property, object);
-      if (typeof value !== "function") return wrap(value);
-      return (...args: unknown[]) => {
-        if (signal.aborted) throw error();
-        const result = value.apply(object, args);
-        return result instanceof Promise ? result.then(wrap) : wrap(result);
-      };
-    },
-  }) as T;
+  const guardFunction = (fn: (...args: unknown[]) => unknown, self?: object) =>
+    function guarded(this: unknown, ...args: unknown[]) {
+      if (signal.aborted) throw error();
+      const result = fn.apply(self ?? this, args);
+      return result instanceof Promise ? result.then(wrap) : wrap(result);
+    };
+  const guardObject = <T>(target: T): T => {
+    if (!target || typeof target !== "object") return target;
+    return new Proxy(target as object, {
+      get(object, property) {
+        const value = Reflect.get(object, property, object);
+        return typeof value === "function"
+          ? guardFunction(value, object)
+          : wrap(value);
+      },
+    }) as T;
+  };
+  /** Guard every function of a helper set (taskSpace(), v1 helpers, ...). */
+  const guardHelpers = (helpers: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(helpers).map(([name, value]) => [
+        name,
+        typeof value === "function"
+          ? guardFunction(value as (...args: unknown[]) => unknown)
+          : value,
+      ]),
+    );
+  return { guardObject, guardHelpers };
 }
 
 async function loadEntry(
