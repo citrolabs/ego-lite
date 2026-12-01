@@ -59,6 +59,8 @@ class Session {
    * on behalf of an earlier request whose deadline passed meanwhile.
    */
   freshContext: { reason: string | null } | null = null;
+  /** Advanced by every discard; a REPL start from an older one is dropped. */
+  generation = 0;
   busy = false;
   queued = 0;
   /** Set by close(): queued programs must fail instead of reopening a REPL. */
@@ -373,6 +375,7 @@ export class SessionManager {
       (async (options: SpawnReplOptions) =>
         new ReplConnection(await spawnReplTransport(options)));
     const started = this.#now();
+    const generation = session.generation;
     let connection: ReplConnection | undefined;
     try {
       connection = await connect(spawnOptions);
@@ -394,6 +397,18 @@ export class SessionManager {
       this.#log(`open ${session.id} pid=${connection.pid} discarded: closed`);
       this.#assertOpen(session);
     }
+    if (session.generation !== generation) {
+      // reset() (or another discard) ran while this REPL was starting: the
+      // context it asked to drop must not be installed after all.
+      connection.kill();
+      this.#log(
+        `open ${session.id} pid=${connection.pid} discarded: ${session.pendingReason}`,
+      );
+      throw new ProtocolError(
+        ErrorCodes.SESSION_LOST,
+        `session ${session.id} was reset while its REPL was starting; run the program again`,
+      );
+    }
     connection.onExit(() => {
       if (session.connection === connection) {
         this.#discard(session, "REPL exited");
@@ -413,6 +428,8 @@ export class SessionManager {
     const connection = session.connection;
     session.connection = null;
     session.pendingReason = reason;
+    // A REPL still starting belongs to the context being discarded.
+    session.generation += 1;
     if (connection) {
       this.#log(`discard ${session.id} pid=${connection.pid}: ${reason}`);
       connection.kill();

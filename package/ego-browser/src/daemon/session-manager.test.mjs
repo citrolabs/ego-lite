@@ -373,6 +373,31 @@ test("a REPL that finished starting between requests still reports a fresh conte
   assert.equal(later.session.fresh, false);
 });
 
+test("resetting a session while its REPL starts drops that REPL", async () => {
+  const { sessions, transports } = manager({
+    behavior: { startupDelayMs: 100 },
+  });
+  const first = sessions.exec(
+    { cmd: "exec", session: "s", program: "1" },
+    "req-1",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(sessions.reset("s"), true);
+  await assert.rejects(
+    first,
+    (error) =>
+      error.code === "EGO_RUN_SESSION_LOST" && /was reset/.test(error.message),
+  );
+  assert.equal(transports[0].killed, true, "the starting REPL was dropped");
+  assert.equal(transports[0].cells.length, 0);
+  const next = await sessions.exec(
+    { cmd: "exec", session: "s", program: "2" },
+    "req-2",
+  );
+  assert.equal(transports.length, 2, "a new context for the next program");
+  assert.equal(next.session.fresh, true);
+});
+
 test("closing a session while its REPL starts kills the REPL once it is up", async () => {
   const { sessions, transports } = manager({
     behavior: { startupDelayMs: 100 },

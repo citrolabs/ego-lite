@@ -241,7 +241,10 @@ test("a live socket is not unlinked when the lock file is missing", async (t) =>
     false,
     "the refused daemon left the lock file as it found it",
   );
-  // The live daemon still answers on its socket.
+  // The live daemon still answers on its socket, also after the refused
+  // instance is stopped: it never owned the endpoint.
+  await second.stop();
+  assert.equal(existsSync(paths.endpoint), true);
   assert.equal((await request(paths, { cmd: "status" })).pid, process.pid);
   await live.stop();
   rmSync(stateDir, { recursive: true, force: true });

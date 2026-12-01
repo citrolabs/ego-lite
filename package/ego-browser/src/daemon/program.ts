@@ -136,12 +136,16 @@ export function rewriteProgram(source: string): RewrittenProgram {
             declarator.init?.type === "SequenceExpression"
               ? `(${initSource})`
               : initSource;
+          // `var x;` declares without assigning: it must not reset a value
+          // an earlier `var x = 1` (in this program or a previous one) set.
+          // `let x;` does initialize to undefined.
+          if (node.kind === "var" && !declarator.init) continue;
           parts.push(`(${target} = ${init})`);
         }
         edits.push({
           start: node.start,
           end: node.end,
-          text: `void (${parts.join(", ")});`,
+          text: parts.length ? `void (${parts.join(", ")});` : ";",
         });
         break;
       }

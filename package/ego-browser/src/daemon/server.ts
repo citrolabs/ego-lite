@@ -65,6 +65,7 @@ export class Daemon {
   /** Open client connections, dropped by stop() so the server can close. */
   readonly #sockets = new Set<Socket>();
   #lockOwned = false;
+  #endpointOwned = false;
   readonly #idleMs: number;
   readonly #watchVersion: boolean;
   #logFd: number | null = null;
@@ -138,6 +139,7 @@ export class Daemon {
         this.#server!.once("error", reject);
         this.#server!.listen(this.paths.endpoint, () => {
           this.#server!.off("error", reject);
+          this.#endpointOwned = true;
           resolve();
         });
       });
@@ -180,13 +182,16 @@ export class Daemon {
       await new Promise<void>((resolve) =>
         this.#server ? this.#server.close(() => resolve()) : resolve(),
       );
-      if (process.platform !== "win32") {
+      // Only the socket this instance opened: after a start that was
+      // refused, the endpoint belongs to the daemon that is running.
+      if (this.#endpointOwned && process.platform !== "win32") {
         try {
           unlinkSync(this.paths.endpoint);
         } catch {
           // already gone
         }
       }
+      this.#endpointOwned = false;
       this.#releaseLock();
       if (this.#logFd !== null) {
         closeSync(this.#logFd);

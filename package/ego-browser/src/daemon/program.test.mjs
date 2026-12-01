@@ -451,6 +451,21 @@ test("a function from an earlier program calls the redefined version of another"
   assert.equal(extractResult(out, "fn-2").envelope.value, 2);
 });
 
+test("an uninitialized var redeclaration keeps the value; let initializes", async () => {
+  const rewritten = rewriteProgram("var x = 1; var x; let y;\n[x, y]");
+  assert.equal(
+    rewritten.body,
+    "void ((x = 1)); ; void ((y = undefined));\nreturn ([x, y]);",
+  );
+  const cell = wrapProgram(rewritten, {
+    requestId: "redeclare",
+    timeoutMs: 1_000,
+    spillDir: "/s",
+    inlineLimit: 1_000_000,
+  });
+  assert.deepEqual((await runCell(cell, "redeclare")).value, [1, null]);
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.
