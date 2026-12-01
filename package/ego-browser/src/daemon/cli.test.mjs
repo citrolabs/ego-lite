@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -57,6 +65,30 @@ test(
         if (key in env) process.env[key] = env[key];
         else delete process.env[key];
       }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "the CLI runs when started through an npm-style bin symlink",
+  { skip: process.platform === "win32" },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "ego-run-bin-"));
+    const link = join(dir, "ego-run");
+    symlinkSync(
+      fileURLToPath(new URL("../../dist/src/daemon/cli.js", import.meta.url)),
+      link,
+    );
+    try {
+      const result = spawnSync(process.execPath, [link, "--help"], {
+        encoding: "utf8",
+      });
+      assert.match(
+        result.stdout + result.stderr,
+        /ego-run: run browser programs/,
+      );
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   },

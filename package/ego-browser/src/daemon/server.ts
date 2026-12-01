@@ -17,10 +17,9 @@ import {
   writeSync,
 } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
-import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { daemonPaths, type DaemonPaths } from "./paths.js";
+import { daemonPaths, isMainModule, type DaemonPaths } from "./paths.js";
 import {
   DAEMON_IDLE_MS,
   ErrorCodes,
@@ -558,10 +557,7 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<Daemon> {
   return daemon;
 }
 
-if (
-  process.argv[1] &&
-  pathToFileURL(process.argv[1]).href === import.meta.url
-) {
+if (isMainModule(import.meta.url)) {
   runDaemon().catch((error) => {
     console.error(error?.message || error);
     process.exit(1);

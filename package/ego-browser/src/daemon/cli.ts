@@ -7,7 +7,6 @@
 //   ego-run daemon start [--detach] | stop | status | logs [--lines N]
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
 
 import {
   daemonStatus,
@@ -15,7 +14,7 @@ import {
   request,
   spawnDetachedDaemon,
 } from "./client.js";
-import { daemonPaths } from "./paths.js";
+import { daemonPaths, isMainModule } from "./paths.js";
 import {
   ErrorCodes,
   PROTOCOL_VERSION,
@@ -371,10 +370,7 @@ function runOnceWithoutDaemon(
   });
 }
 
-if (
-  process.argv[1] &&
-  pathToFileURL(process.argv[1]).href === import.meta.url
-) {
+if (isMainModule(import.meta.url)) {
   main().then(
     (code) => {
       process.exitCode = code;

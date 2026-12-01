@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 // Where ego-run keeps its state, and how the thin CLI finds the daemon.
 //
 // macOS   ~/.local/share/ego/daemon/      Unix domain socket
@@ -64,4 +66,19 @@ function safeUser(env: NodeJS.ProcessEnv) {
     }
   }
   return name.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+/**
+ * Whether the module at `metaUrl` is the script Node was started with. npm
+ * installs bin commands as symlinks: `process.argv[1]` keeps the link's path
+ * while `import.meta.url` names the real file, so the link is resolved first.
+ */
+export function isMainModule(metaUrl: string): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return pathToFileURL(realpathSync(entry)).href === metaUrl;
+  } catch {
+    return false;
+  }
 }
