@@ -6,6 +6,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  rmdirSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -479,24 +480,29 @@ export function installBundle(
   const { id, version } = bundle.manifest;
   const integrity = bundleIntegrity(bundle);
   const target = installedVersionDir(id, version, integrity);
-  const staging = `${target}.staging-${process.pid}-${Date.now()}`;
-  rmSync(staging, { recursive: true, force: true });
-  for (const [path, content] of Object.entries(bundle.files)) {
-    const destination = resolve(staging, path);
-    if (!destination.startsWith(staging + sep)) {
-      throw new Error(`bundle file ${path} escapes the plugin directory`);
-    }
-    mkdirSync(dirname(destination), { recursive: true });
-    writeFileSync(destination, content);
-  }
-  writeFileSync(
-    join(staging, MANIFEST_FILE),
-    `${JSON.stringify(bundle.manifest, null, 2)}\n`,
+  // Stage outside installed/<id>/: another process pruning that directory
+  // under the store lock must not delete a bundle still being written.
+  const staging = join(
+    pluginPaths().installed,
+    ".staging",
+    `${id}-${process.pid}-${Date.now()}`,
   );
+  rmSync(staging, { recursive: true, force: true });
+  try {
+    writeStaging(staging, bundle);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
   return withStoreLock(() => {
     rmSync(target, { recursive: true, force: true });
     mkdirSync(dirname(target), { recursive: true });
     renameSync(staging, target);
+    try {
+      rmdirSync(dirname(staging)); // only succeeds when no other install is staging
+    } catch {
+      // Another process is still staging; it removes the directory later.
+    }
 
     const lock = readLock();
     const current = lock.plugins[id];
@@ -527,6 +533,21 @@ export function installBundle(
     ]);
     return entry;
   });
+}
+
+function writeStaging(staging: string, bundle: PluginBundle): void {
+  for (const [path, content] of Object.entries(bundle.files)) {
+    const destination = resolve(staging, path);
+    if (!destination.startsWith(staging + sep)) {
+      throw new Error(`bundle file ${path} escapes the plugin directory`);
+    }
+    mkdirSync(dirname(destination), { recursive: true });
+    writeFileSync(destination, content);
+  }
+  writeFileSync(
+    join(staging, MANIFEST_FILE),
+    `${JSON.stringify(bundle.manifest, null, 2)}\n`,
+  );
 }
 
 /** Keep the active and the rollback version; drop older ones. */

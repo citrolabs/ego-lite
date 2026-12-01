@@ -244,8 +244,26 @@ function describe(value: unknown): string {
   return typeof value;
 }
 
+/** JSON equality: object key order does not matter, array order does. */
 function sameJson(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => sameJson(item, right[index]))
+    );
+  }
+  if (isPlainObject(left) && isPlainObject(right)) {
+    const keys = Object.keys(left);
+    return (
+      keys.length === Object.keys(right).length &&
+      keys.every(
+        (key) => Object.hasOwn(right, key) && sameJson(left[key], right[key]),
+      )
+    );
+  }
+  return Object.is(left, right) || left === right;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

@@ -110,7 +110,7 @@ async function execute(code: string, stdout: WritableLike) {
     // The thrown Error surfaces the hard-stop message on its own, so flush as a thrown
     // completion (drop the buffer, stay silent) and let it propagate. A script that
     // failed for another reason still reports where its task spaces were left.
-    await finalizeRoundStatus();
+    await finalizeRoundStatus({ thrown: true });
     flushSink(stdout, true);
     throw addPageContextHint(error);
   }

@@ -164,12 +164,16 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
  * the meantime must not turn its output into a hard stop: errors from this
  * read only mark that space `unknown`. Never rejects.
  */
-export async function finalizeRoundStatus(): Promise<void> {
+export async function finalizeRoundStatus({
+  thrown = false,
+}: { thrown?: boolean } = {}): Promise<void> {
   if (hardStopMessage !== null) return;
   hardStopsSuppressed += 1;
   try {
     await refreshRoundStatus();
-    await runRoundFinalizers();
+    // A thrown round drops its trailer, so its finalizers (plugin hints,
+    // which record what they showed) must not run.
+    if (!thrown) await runRoundFinalizers();
   } finally {
     hardStopsSuppressed -= 1;
   }

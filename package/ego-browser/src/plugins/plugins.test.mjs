@@ -50,6 +50,7 @@ import {
 } from "../../dist/src/plugins/hints.js";
 import {
   bufferOutput,
+  finalizeRoundStatus,
   flushSink,
   markHardStop,
   registerRoundFinalizer,
@@ -223,6 +224,18 @@ test("JSON Schema subset validates, fills defaults and describes shapes", () => 
 });
 
 test("anyOf keeps sibling keywords and required defaults only count when applied", () => {
+  assert.deepEqual(
+    validateJsonSchema({ enum: [{ a: 1, b: [1, 2] }] }, { b: [1, 2], a: 1 })
+      .issues,
+    [],
+    "object key order does not matter",
+  );
+  assert.equal(
+    validateJsonSchema({ const: { a: [1, 2] } }, { a: [2, 1] }).issues.length,
+    1,
+    "array order does",
+  );
+
   const anyOfSchema = { type: "string", anyOf: [{ enum: [1, "a"] }] };
   assert.equal(validateJsonSchema(anyOfSchema, "a").issues.length, 0);
   assert.match(
@@ -782,6 +795,17 @@ test("round finalizers append after the output and are dropped on a hard stop", 
   const stopped = [];
   flushSink({ write: (chunk) => stopped.push(chunk) }, false);
   assert.equal(stopped.join(""), "stop here\n");
+
+  // A thrown round drops the trailer, so its finalizers do not run at all
+  // (a hint would be recorded as shown although the agent never saw it).
+  resetSink();
+  let ran = false;
+  registerRoundFinalizer(async () => {
+    ran = true;
+    return "hint";
+  });
+  await finalizeRoundStatus({ thrown: true });
+  assert.equal(ran, false);
 
   // An ego call inside a finalizer can hit a space the round just finished
   // or handed off; that must not discard the round's output.
