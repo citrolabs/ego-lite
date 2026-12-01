@@ -98,7 +98,10 @@ export function request(
       const newline = buffer.indexOf("\n");
       if (newline === -1) return;
       try {
-        finish(() => resolve(JSON.parse(buffer.slice(0, newline))));
+        // Parsed before finish(): a reply that does not parse must reach the
+        // rejection below, and finish() settles only once.
+        const reply = JSON.parse(buffer.slice(0, newline));
+        finish(() => resolve(reply));
       } catch (error) {
         finish(() =>
           reject(

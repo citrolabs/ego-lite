@@ -297,6 +297,29 @@ test(
   },
 );
 
+test(
+  "a reply that is not JSON rejects the request instead of leaving it pending",
+  { skip: process.platform === "win32" },
+  async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "ego-run-test-"));
+    const paths = daemonPaths({ EGO_RUN_STATE_DIR: stateDir });
+    writeFileSync(paths.tokenFile, `${"t".repeat(48)}\n`, { mode: 0o600 });
+    const server = createServer((socket) => {
+      socket.once("data", () => socket.write("not json\n"));
+    });
+    await new Promise((resolve) => server.listen(paths.endpoint, resolve));
+    const outcome = await Promise.race([
+      request(paths, { cmd: "status" }).catch((error) => error),
+      new Promise((resolve) => setTimeout(() => resolve("pending"), 2_000)),
+    ]);
+    assert.notEqual(outcome, "pending");
+    assert.match(outcome.message, /unreadable daemon reply/);
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(stateDir, { recursive: true, force: true });
+  },
+);
+
 test("the client reports a missing daemon as DAEMON_UNAVAILABLE", async () => {
   const stateDir = mkdtempSync(join(tmpdir(), "ego-run-test-"));
   const paths = daemonPaths({ EGO_RUN_STATE_DIR: stateDir });

@@ -340,6 +340,21 @@ test("a value that cannot be serialized fails the program instead of vanishing",
   assert.equal(envelope.value, undefined);
 });
 
+test("a program that blocks past its deadline is reported late, not successful", async () => {
+  const cell = wrapProgram(
+    rewriteProgram("const t = Date.now(); while (Date.now() - t < 120) {}\n1"),
+    {
+      requestId: "busy",
+      timeoutMs: 30,
+      spillDir: "/s",
+      inlineLimit: 1_000_000,
+    },
+  );
+  const envelope = await runCell(cell, "busy");
+  assert.equal(envelope.ok, false);
+  assert.equal(envelope.error.code, "EGO_RUN_DEADLINE");
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.

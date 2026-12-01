@@ -278,6 +278,9 @@ ${program.body}
       })(),
       new Promise((_, reject) => { ${P}timer = setTimeout(() => reject(Object.assign(new Error("EGO_RUN_DEADLINE: the program ran longer than " + ${P}s.timeoutMs + " ms; the session will be rebuilt"), { code: "EGO_RUN_DEADLINE" })), ${P}s.timeoutMs); }),
     ]);
+    // Synchronous work keeps the deadline timer from firing, so a program
+    // that blocked past its deadline can win the race; it is late all the same.
+    if (performance.now() - ${P}s.t0 > ${P}s.timeoutMs) throw Object.assign(new Error("EGO_RUN_DEADLINE: the program ran longer than " + ${P}s.timeoutMs + " ms; the session will be rebuilt"), { code: "EGO_RUN_DEADLINE" });
     ${P}result = { ok: true, value: ${P}value, ms: performance.now() - ${P}s.t0 };
   } catch (error) {
     ${P}result = { ok: false, error: { name: String(error?.name ?? "Error"), message: String(error?.message ?? error), stack: typeof error?.stack === "string" ? error.stack : undefined, code: typeof error?.code === "string" ? error.code : undefined }, ms: performance.now() - ${P}s.t0 };
