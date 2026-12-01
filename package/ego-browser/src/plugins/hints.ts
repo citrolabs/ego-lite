@@ -83,6 +83,9 @@ export async function buildRoundHints(
   ) => Promise<string | undefined> = targetUrl,
 ): Promise<RoundFinalizerResult | undefined> {
   if (!hintsEnabled() || touched.size === 0) return undefined;
+  // Refresh a stale index first (at most once a day): a newly published
+  // plugin must be considered even where every cached one was already shown.
+  if (officialIndexIsStale()) await refreshOfficialIndex(INDEX_REFRESH_MS);
   const seenPath = pluginPaths().hints;
   const seenBefore = pruneSeen(readJsonFile<SeenFile>(seenPath) || {});
   const hintable = knownPlugins().filter(
@@ -103,7 +106,6 @@ export async function buildRoundHints(
     if (host) located.push({ page, task, host });
   }
   if (located.length === 0) return undefined;
-  if (officialIndexIsStale()) await refreshOfficialIndex(INDEX_REFRESH_MS);
 
   const plugins = knownPlugins();
   const seen = seenBefore;

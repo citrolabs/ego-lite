@@ -1873,6 +1873,25 @@ test("hints reuse the round status URL and skip spaces that saw every hint", asy
   assert.equal(lookups, 0, "a space that saw every hint needs no URL lookup");
 });
 
+test("a stale index is refreshed before deciding a space saw every hint", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  const hintTask = { name: "fresh-space", cdp: async () => ({}) };
+  const hintPage = { label: "p5", spaceId: 31, targetId: "T31" };
+  const url = async () => "https://news.example.com/x";
+  notePageTouched(hintPage, hintTask);
+  (await buildRoundHints(url)).commit();
+
+  // A new plugin for the same site appears in the network index.
+  box.publish("remote", { id: "newsy", version: "1.0.0" });
+  box.expireIndexCache();
+  resetHints();
+  notePageTouched(hintPage, hintTask);
+  const offer = await buildRoundHints(url);
+  assert.ok(offer, "the new plugin is hinted");
+  assert.match(offer.text, /newsy\/read/);
+});
+
 test("round finalizers append after the output and are dropped on a hard stop", async () => {
   resetSink();
   bufferOutput("result\n");
