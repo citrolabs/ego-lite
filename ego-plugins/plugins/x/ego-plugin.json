@@ -1,7 +1,7 @@
 {
   "id": "x",
   "name": "X",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Read posts, searches, threads and profiles on x.com using the signed-in browser session.",
   "homepage": "https://github.com/citrolabs/ego-plugins/tree/main/plugins/x",
   "engines": {

@@ -177,6 +177,9 @@ export async function collectPosts(
   { limit, budgetMs = 60_000, skip, cut } = {},
 ) {
   const collected = new Map();
+  // Every post seen, accepted or filtered: the feed is growing while new
+  // ones appear, even if all of them are filtered out (e.g. reposts).
+  const seen = new Set();
   const deadline = Date.now() + budgetMs;
   let idleRounds = 0;
   while (collected.size < limit && idleRounds < 4 && Date.now() < deadline) {
@@ -184,8 +187,12 @@ export async function collectPosts(
     // `cut` names rendered posts past the end of the wanted list and whether
     // that end is on screen, so collection stops there.
     const end = cut ? await cut() : { exclude: new Set(), reached: false };
-    let added = 0;
+    let advanced = false;
     for (const post of batch) {
+      if (!seen.has(post.id)) {
+        seen.add(post.id);
+        advanced = true;
+      }
       if (
         collected.has(post.id) ||
         end.exclude.has(post.id) ||
@@ -194,11 +201,10 @@ export async function collectPosts(
         continue;
       }
       collected.set(post.id, post);
-      added += 1;
       if (collected.size >= limit) break;
     }
     if (collected.size >= limit || end.reached) break;
-    idleRounds = added > 0 ? 0 : idleRounds + 1;
+    idleRounds = advanced ? 0 : idleRounds + 1;
     await page.evaluate(() =>
       window.scrollBy(0, Math.round(window.innerHeight * 1.5)),
     );

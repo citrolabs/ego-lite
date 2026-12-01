@@ -38,6 +38,12 @@ export default async function article(args, context) {
   if (result.missing) {
     context.fail("NOT_FOUND", `${url} has no article`);
   }
+  if (result.noContentRoot) {
+    context.fail(
+      "SITE_CHANGED",
+      `${url} has no #mw-content-text .mw-parser-output to read the article from`,
+    );
+  }
   return result;
 }
 
@@ -56,6 +62,7 @@ function extractArticleInPage({ maxSections }) {
     return { missing: true };
   }
   const root = document.querySelector("#mw-content-text .mw-parser-output");
+  if (!root) return { noContentRoot: true };
   const heading = (element) => {
     if (/^H[2-6]$/.test(element.tagName)) return element;
     if (element.classList.contains("mw-heading")) {
