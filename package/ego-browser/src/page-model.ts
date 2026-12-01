@@ -776,6 +776,9 @@ async function disposeProgramScope(scope: ProgramScope): Promise<void> {
 
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 
+/** The handle currently subscribed to browser events for each space. */
+const backgroundDiscoveryBySpace = new Map<number, () => void>();
+
 /** How long a program's safety interception stays armed without an action. */
 const PROGRAM_FILE_CHOOSER_GUARD_MS = 30 * 60_000;
 // A missing action target stops being retried once the page has shown no DOM
@@ -1255,6 +1258,7 @@ class TaskSpace {
   /** Labels requested through the legacy adopt(page, { as }) in this process. */
   readonly #legacyLabels = new Map<string, string>();
   #stopBrowserEvents?: () => void;
+  #discoveryStop?: () => void;
   #backgroundDiscoveryInitialized = false;
   #finished = false;
 
@@ -1418,9 +1422,16 @@ class TaskSpace {
       return;
     }
     this.#backgroundDiscoveryInitialized = true;
+    // One subscription per space: in a context that outlives the script,
+    // every `taskSpace()` call makes a new handle, and each would otherwise
+    // keep its own listener and handle the same target event again.
+    backgroundDiscoveryBySpace.get(this.id)?.();
     this.#stopBrowserEvents = this.#services.subscribeBrowserEvents((event) => {
       this.#handleBrowserEvent(event);
     });
+    const stop = () => this.#stopBackgroundPageDiscovery();
+    this.#discoveryStop = stop;
+    backgroundDiscoveryBySpace.set(this.id, stop);
 
     // Subscribe before enabling discovery so a target created during setup
     // cannot fall into the gap between the initial inventory and the callback.
@@ -2073,6 +2084,10 @@ class TaskSpace {
   #stopBackgroundPageDiscovery(): void {
     this.#stopBrowserEvents?.();
     this.#stopBrowserEvents = undefined;
+    if (backgroundDiscoveryBySpace.get(this.id) === this.#discoveryStop) {
+      backgroundDiscoveryBySpace.delete(this.id);
+    }
+    this.#discoveryStop = undefined;
   }
 }
 
@@ -2912,9 +2927,12 @@ class Page {
           // Raw CDP can navigate or mutate the document, so existing refs are no
           // longer safe even when the command looked observational.
           await this.#invalidateRefs(page);
+          // Raw input carries user activation like the input helpers do,
+          // so the page may have focused another tab.
           if (
             method === "Target.activateTarget" ||
-            method === "Page.bringToFront"
+            method === "Page.bringToFront" ||
+            method.startsWith("Input.")
           )
             invalidateActivation();
         }

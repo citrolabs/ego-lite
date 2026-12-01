@@ -24,7 +24,11 @@ export async function cdp(method, params: any = {}, sessionId = undefined) {
     : (await browserCdp(method, params, sessionId)).result || {};
   // A raw activation (also what switchTab sends) moves the foreground tab
   // without the Page model seeing it.
-  if (method === "Target.activateTarget" || method === "Page.bringToFront")
+  if (
+    method === "Target.activateTarget" ||
+    method === "Page.bringToFront" ||
+    method.startsWith("Input.")
+  )
     noteForegroundChange();
   if (
     !sessionId &&

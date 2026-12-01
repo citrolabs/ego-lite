@@ -6291,6 +6291,51 @@ test("handOff and finish release the program's interceptions before giving the s
   }
 });
 
+test("repeated handles of one space share a single browser-event subscription", async () => {
+  await withFixture(async (fixture) => {
+    let active = 0;
+    let subscribed = 0;
+    const overrides = {
+      subscribeBrowserEvents() {
+        active += 1;
+        subscribed += 1;
+        return () => {
+          active -= 1;
+        };
+      },
+    };
+    for (const round of ["round-a", "round-b", "round-c"]) {
+      const task = taskForRound(fixture, round, overrides);
+      await initializeTaskSpaceHandle(task);
+    }
+    assert.equal(subscribed, 3, "each handle subscribed");
+    assert.equal(active, 1, "an earlier handle's listener is replaced");
+  });
+});
+
+test("raw CDP input drops the cached activation like the input helpers", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/first");
+    const activations = () =>
+      fixture.calls.filter(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Target.activateTarget" &&
+          params.targetId === "target-1",
+      ).length;
+    await page.snapshot();
+    await page.cdp("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: 1,
+      y: 1,
+    });
+    const before = activations();
+    await page.snapshot();
+    assert.equal(activations(), before + 1);
+  });
+});
+
 test("releaseProgramInterceptions disposes guards and probes and keeps the program open", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
