@@ -475,13 +475,23 @@ function guardAfterAbort<T>(
   signal: AbortSignal,
   error: () => Error,
 ): T {
-  const wrap = (value: unknown): unknown => {
-    if (
-      value &&
-      typeof value === "object" &&
-      GUARDED_CLASSES.has(value.constructor?.name)
-    ) {
+  // Results can hold SDK objects in arrays or records (task.pages(),
+  // task.tabs()); guard those too.
+  const wrap = (value: unknown, depth = 0): unknown => {
+    if (!value || typeof value !== "object" || depth > 4) return value;
+    if (GUARDED_CLASSES.has(value.constructor?.name)) {
       return guardAfterAbort(value, signal, error);
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => wrap(item, depth + 1));
+    }
+    if (Object.getPrototypeOf(value) === Object.prototype) {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [
+          key,
+          wrap(item, depth + 1),
+        ]),
+      );
     }
     return value;
   };

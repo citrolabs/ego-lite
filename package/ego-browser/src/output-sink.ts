@@ -42,7 +42,14 @@ let trailer: string[] = [];
  * flushed, such as site plugin hints. It may return text to append after the
  * round's own output. A hard stop or a thrown script skips it.
  */
-export type RoundFinalizer = () => Promise<string | undefined>;
+export type RoundFinalizer = () => Promise<RoundFinalizerResult | undefined>;
+
+/**
+ * Text to append, and an optional `commit` that runs only once the sink has
+ * accepted the text (a finalizer past its deadline is dropped and never
+ * committed), for example to record a hint as shown.
+ */
+export type RoundFinalizerResult = { text: string; commit?: () => void };
 const FINALIZER_TIMEOUT_MS = 5_000;
 
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
@@ -108,13 +115,18 @@ export function runRoundFinalizers(): Promise<void> {
 async function runFinalizer(finalizer: RoundFinalizer): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const text = await Promise.race([
+    const result = await Promise.race([
       finalizer(),
       new Promise<undefined>((resolve) => {
         timer = setTimeout(resolve, FINALIZER_TIMEOUT_MS, undefined);
       }),
     ]);
-    if (text) trailer.push(text.endsWith("\n") ? text : `${text}\n`);
+    if (result?.text) {
+      trailer.push(
+        result.text.endsWith("\n") ? result.text : `${result.text}\n`,
+      );
+      result.commit?.();
+    }
   } catch {
     // Finalizers add hints; their failures must not change the round.
   } finally {

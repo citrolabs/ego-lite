@@ -1,4 +1,7 @@
-import { registerRoundFinalizer } from "../output-sink.js";
+import {
+  registerRoundFinalizer,
+  type RoundFinalizerResult,
+} from "../output-sink.js";
 import { schemaCallShape, schemaResultShape } from "./json-schema.js";
 import { hostMatches, urlHostname, type PluginManifest } from "./manifest.js";
 import {
@@ -72,7 +75,7 @@ export async function buildRoundHints(
     page: PageLike,
     task: TaskLike,
   ) => Promise<string | undefined> = targetUrl,
-): Promise<string | undefined> {
+): Promise<RoundFinalizerResult | undefined> {
   if (!hintsEnabled() || touched.size === 0) return undefined;
   const pages = [...touched.values()];
   const located: Array<{ page: PageLike; task: TaskLike; host: string }> = [];
@@ -113,12 +116,18 @@ export async function buildRoundHints(
     );
   }
   if (blocks.length === 0) return undefined;
-  try {
-    writeJsonFile(seenPath, seen);
-  } catch {
-    // Without a writable home the hint may repeat; it still helps.
-  }
-  return blocks.join("");
+  return {
+    text: blocks.join(""),
+    // Recorded only once the output accepted the hint: a hint computed after
+    // the round's deadline is dropped and must be offered again next time.
+    commit() {
+      try {
+        writeJsonFile(seenPath, seen);
+      } catch {
+        // Without a writable home the hint may repeat; it still helps.
+      }
+    },
+  };
 }
 
 export function formatHint(

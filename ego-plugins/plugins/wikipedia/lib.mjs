@@ -3,7 +3,8 @@ const USER_AGENT =
 
 export function normalizeLang(lang, context) {
   const value = String(lang || "en").toLowerCase();
-  if (!/^[a-z]{2,3}(-[a-z0-9]+)*$/.test(value)) {
+  // Edition codes such as "en", "simple", "be-tarask" or "zh-min-nan".
+  if (!/^[a-z]{2,12}(-[a-z0-9]+)*$/.test(value)) {
     context.fail(
       "INVALID_ARGS",
       `${JSON.stringify(lang)} is not a Wikipedia language code`,

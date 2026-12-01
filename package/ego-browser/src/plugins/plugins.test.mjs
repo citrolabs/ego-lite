@@ -397,31 +397,41 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
   );
   // After a timeout the plugin keeps running, but its Page calls fail.
   const calls = [];
-  const watched = {
-    label: "p1",
-    spaceId: 7,
+  class Page {
+    label = "p1";
+    spaceId = 7;
     async evaluate() {
       calls.push("evaluate");
       return 1;
+    }
+  }
+  const watched = new Page();
+  const watchedTask = {
+    name: "plugin-test",
+    async pages() {
+      return [new Page()];
     },
   };
   box.publish("bundled", {
     id: "busy",
     version: "1.0.0",
-    body: `export default async (args, { page, signal }) => {
+    body: `export default async (args, { page, task, signal }) => {
+      const [listed] = await task.pages();
       await new Promise((resolve) => setTimeout(resolve, 80));
       globalThis.__busyAborted = signal.aborted;
       try { await page.evaluate("1"); } catch (error) { globalThis.__busyError = error.code; }
+      try { await listed.evaluate("1"); } catch (error) { globalThis.__busyListedError = error.code; }
     };\n`,
   });
   await assert.rejects(
-    runPluginCommand(watched, task, "busy/read", {}, { timeout: 30 }),
+    runPluginCommand(watched, watchedTask, "busy/read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
   await new Promise((resolve) => setTimeout(resolve, 120));
   assert.deepEqual(calls, []);
   assert.equal(globalThis.__busyAborted, true);
   assert.equal(globalThis.__busyError, "TIMEOUT");
+  assert.equal(globalThis.__busyListedError, "TIMEOUT", "Pages in arrays too");
 
   await assert.rejects(
     runPluginCommand(page, task, "slow/read", {}, { wait: 1 }),
@@ -813,7 +823,14 @@ test("hints name the call once per task space and skip plugins already used", as
   const url = async () => "https://news.example.com/item/1";
 
   notePageTouched(hintPage, fakeTask);
-  const first = await buildRoundHints(url);
+  const uncommitted = await buildRoundHints(url);
+  assert.ok(uncommitted, "a hint is offered");
+  resetHints();
+  notePageTouched(hintPage, fakeTask);
+  const offer = await buildRoundHints(url);
+  assert.ok(offer, "a hint that was never shown is offered again");
+  offer.commit();
+  const first = offer.text;
   assert.match(
     first,
     /^\[ego-browser:plugins\] Page p2 is on news\.example\.com\./,
@@ -850,7 +867,7 @@ test("hints name the call once per task space and skip plugins already used", as
 test("round finalizers append after the output and are dropped on a hard stop", async () => {
   resetSink();
   bufferOutput("result\n");
-  registerRoundFinalizer(async () => "hint");
+  registerRoundFinalizer(async () => ({ text: "hint" }));
   await runRoundFinalizers();
   const out = [];
   flushSink({ write: (chunk) => out.push(chunk) }, false);
@@ -858,7 +875,7 @@ test("round finalizers append after the output and are dropped on a hard stop", 
 
   resetSink();
   bufferOutput("result\n");
-  registerRoundFinalizer(async () => "hint");
+  registerRoundFinalizer(async () => ({ text: "hint" }));
   markHardStop("stop here");
   await runRoundFinalizers();
   const stopped = [];
@@ -871,7 +888,7 @@ test("round finalizers append after the output and are dropped on a hard stop", 
   let ran = false;
   registerRoundFinalizer(async () => {
     ran = true;
-    return "hint";
+    return { text: "hint" };
   });
   await finalizeRoundStatus({ thrown: true });
   assert.equal(ran, false);
