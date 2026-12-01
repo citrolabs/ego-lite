@@ -156,10 +156,13 @@ export function writeJsonFile(path: string, value: unknown): void {
 
 export function readLock(): Lockfile {
   const lock = readJsonFile<Lockfile>(pluginPaths().lock);
+  // Records without a prototype: a plugin id such as "constructor" must
+  // never resolve to an inherited property.
+  const plugins: Record<string, LockEntry> = Object.create(null);
   if (!lock || lock.format !== 1 || typeof lock.plugins !== "object") {
-    return { format: 1, plugins: {} };
+    return { format: 1, plugins };
   }
-  return lock;
+  return { ...lock, plugins: Object.assign(plugins, lock.plugins) };
 }
 
 export function writeLock(lock: Lockfile): void {
@@ -496,9 +499,19 @@ export function installBundle(
     throw error;
   }
   return withStoreLock(() => {
-    rmSync(target, { recursive: true, force: true });
-    mkdirSync(dirname(target), { recursive: true });
-    renameSync(staging, target);
+    if (installedDirIntact(target, integrity)) {
+      // Another round already installed this exact bundle and may be loading
+      // it now; keep that directory instead of replacing it underneath.
+      rmSync(staging, { recursive: true, force: true });
+    } else {
+      // Damaged or absent: swap the new copy in with renames, so a reader sees
+      // either the old directory or the complete new one, not a partial one.
+      const old = `${target}.old-${process.pid}-${Date.now()}`;
+      mkdirSync(dirname(target), { recursive: true });
+      if (existsSync(target)) renameSync(target, old);
+      renameSync(staging, target);
+      rmSync(old, { recursive: true, force: true });
+    }
     try {
       rmdirSync(dirname(staging)); // only succeeds when no other install is staging
     } catch {
@@ -534,6 +547,14 @@ export function installBundle(
     ]);
     return entry;
   });
+}
+
+function installedDirIntact(dir: string, integrity: string): boolean {
+  try {
+    return bundleIntegrity(bundleFromDirectory(dir)) === integrity;
+  } catch {
+    return false;
+  }
 }
 
 function writeStaging(staging: string, bundle: PluginBundle): void {

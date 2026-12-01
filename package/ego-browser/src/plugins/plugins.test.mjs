@@ -857,6 +857,30 @@ test("concurrent processes keep every lockfile registration", async (t) => {
   assert.equal(Object.keys(readLock().plugins).length, 12);
 });
 
+test("plugin ids that name Object properties are ordinary ids", async (t) => {
+  const box = sandbox(t);
+  const source = join(box.root, "third", "constructor");
+  writePlugin(source, { id: "constructor", version: "1.0.0" });
+  await installPlugin(source, { allowThirdParty: true });
+  assert.equal(readLock().plugins.constructor.version, "1.0.0");
+  assert.equal(readLock().plugins.constructor.previous, undefined);
+  assert.equal(
+    (await runPluginCommand(page, task, "constructor/read")).version,
+    "1.0.0",
+  );
+});
+
+test("reinstalling identical content keeps the directory other rounds may be loading", async (t) => {
+  const box = sandbox(t);
+  const source = join(box.root, "third", "acme.same");
+  writePlugin(source, { id: "acme.same", version: "1.0.0" });
+  await installPlugin(source, { allowThirdParty: true });
+  const marker = installedFile("acme.same", "marker.bin");
+  writeFileSync(marker, "kept");
+  assert.equal((await updatePlugin("acme.same"))[0].status, "up to date");
+  assert.equal(readFileSync(marker, "utf8"), "kept");
+});
+
 test("removePlugin rejects ids that are not a single plugin directory", async (t) => {
   const box = sandbox(t);
   box.publish("bundled", { id: "demo", version: "1.0.0" });
