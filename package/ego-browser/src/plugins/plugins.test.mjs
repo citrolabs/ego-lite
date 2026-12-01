@@ -319,6 +319,20 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
     "an inherited property does not satisfy required",
   );
 
+  assert.deepEqual(
+    validateJsonSchema(
+      {
+        type: "object",
+        properties: { mode: { type: "string", default: "ok" } },
+        anyOf: [{ required: ["mode"] }],
+      },
+      {},
+      { applyDefaults: true },
+    ),
+    { value: { mode: "ok" }, issues: [] },
+    "sibling defaults count for anyOf",
+  );
+
   const anyOfSchema = { type: "string", anyOf: [{ enum: [1, "a"] }] };
   assert.equal(validateJsonSchema(anyOfSchema, "a").issues.length, 0);
   assert.match(
@@ -1734,7 +1748,10 @@ test("a nested plugin releases its held input when the outer plugin times out", 
     if (params.type === "keyUp" || params.type === "mouseReleased") {
       // Cleanup must not run under a cancelled ambient signal (the native
       // gate would reject it before anything is sent).
-      releases.push([params.type, ambientAbortSignal()?.aborted ?? false]);
+      const aborted = ambientAbortSignal()?.aborted ?? false;
+      // A slow release: the outer call must still wait for it.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      releases.push([params.type, aborted]);
     }
     return {};
   };
@@ -1775,7 +1792,7 @@ test("a nested plugin releases its held input when the outer plugin times out", 
     runPluginCommand(new Page(), task, "outer/read", {}, { timeout: 60 }),
     { code: "TIMEOUT" },
   );
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  // Already released when the outer call reported TIMEOUT.
   assert.deepEqual(releases.sort(), [
     ["keyUp", false],
     ["mouseReleased", false],

@@ -75,10 +75,15 @@ function visit(
 ): unknown {
   if (schema.anyOf) {
     const { anyOf, ...siblings } = schema;
+    // Defaults from sibling properties apply before the alternatives are
+    // checked: { mode = "ok" } satisfies anyOf [{ required: ["mode"] }].
+    const candidate = applyDefaults
+      ? visit(siblings, value, path, [], true)
+      : value;
     let matched: { result: unknown } | undefined;
     for (const option of anyOf) {
       const nested: SchemaIssue[] = [];
-      const result = visit(option, value, path, nested, applyDefaults);
+      const result = visit(option, candidate, path, nested, applyDefaults);
       if (nested.length === 0) {
         matched = { result };
         break;

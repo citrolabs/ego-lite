@@ -544,6 +544,7 @@ async function executeCommand(
     signal: controller.signal,
     cancelled: false,
     handles: new Map(),
+    childCleanups: new Set(),
   };
   // A plugin may call another through page.runPlugin(); when the outer one
   // is cancelled, the inner one must stop too.
@@ -554,7 +555,15 @@ async function executeCommand(
     rejectOnParentAbort = reject;
   });
   parentAborted.catch(() => {});
+  // Registered synchronously when the parent aborts, so the parent awaits
+  // this run's input cleanup before it reports TIMEOUT.
+  let finishChildCleanup: () => void = () => {};
   const onParentAbort = () => {
+    parent!.childCleanups.add(
+      new Promise<void>((resolve) => {
+        finishChildCleanup = resolve;
+      }),
+    );
     controller.abort(cancelled());
     rejectOnParentAbort(cancelled());
   };
@@ -609,8 +618,12 @@ async function executeCommand(
     // Release keys and buttons the plugin still holds before its timers stop
     // holding the process open; otherwise the process may exit mid-press.
     await releaseHeldInput(controller.signal);
+    // Nested runs cancelled with this one release their input too; settle
+    // only once they have (each cleanup is bounded).
+    await Promise.allSettled([...liveness.childCleanups]);
     throw attributePluginError(error, ref);
   } finally {
+    finishChildCleanup();
     clearTimeout(timer);
     parent?.signal.removeEventListener("abort", onParentAbort);
     // Whatever the outcome, timers the plugin left behind must not hold the
@@ -695,6 +708,8 @@ type PluginRun = {
   signal: AbortSignal;
   cancelled: boolean;
   handles: Map<number, { unref?: () => unknown }>;
+  /** Cleanup of nested runs cancelled with this one, awaited before it settles. */
+  childCleanups: Set<Promise<void>>;
 };
 
 const pluginRuns = pluginRunContext as AsyncLocalStorage<PluginRun>;
