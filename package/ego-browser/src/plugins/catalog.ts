@@ -1,4 +1,8 @@
-import { schemaCallShape, schemaResultShape } from "./json-schema.js";
+import {
+  schemaCallExample,
+  schemaOptionalArgs,
+  schemaResultShape,
+} from "./json-schema.js";
 import { hostMatches, urlHostname, type PluginManifest } from "./manifest.js";
 import {
   loadOfficialCatalog,
@@ -107,7 +111,10 @@ export function knownPlugins(): KnownPlugin[] {
 
 export type PluginCommandInfo = {
   ref: string;
+  /** Executable call with the required arguments. */
   call: string;
+  /** Optional arguments, with defaults: "limit = 20, lang". */
+  optional: string;
   returns: string;
   description: string;
   readOnly: boolean;
@@ -148,7 +155,8 @@ export function describePlugin(plugin: KnownPlugin): PluginInfo {
     commands: Object.entries(manifest?.commands || {}).map(
       ([name, command]) => ({
         ref: `${plugin.id}/${name}`,
-        call: `await page.runPlugin(${JSON.stringify(`${plugin.id}/${name}`)}, ${schemaCallShape(command.args)})`,
+        call: schemaCallExample(`${plugin.id}/${name}`, command.args),
+        optional: schemaOptionalArgs(command.args),
         returns: schemaResultShape(command.returns),
         description: command.description,
         readOnly: command.readOnly !== false,

@@ -11,6 +11,7 @@ import { validatePublicApiOptions } from "../public-api-schema.js";
 import { PluginError, attributePluginError } from "./errors.js";
 import {
   formatSchemaIssues,
+  schemaCallExample,
   schemaCallShape,
   schemaResultShape,
   validateJsonSchema,
@@ -380,7 +381,7 @@ async function executeCommand(
   if (issues.length > 0) {
     throw new PluginError(
       "INVALID_ARGS",
-      `${formatSchemaIssues(issues)}. Expected: page.runPlugin(${JSON.stringify(ref)}, ${schemaCallShape(command.args)}); arguments: ${describeArgs(command.args)}`,
+      `${formatSchemaIssues(issues)}. Expected: ${schemaCallExample(ref, command.args)}; arguments: ${describeArgs(command.args)}`,
       { plugin: ref },
     );
   }
@@ -448,12 +449,12 @@ async function executeCommand(
     // After a timeout the plugin's code may still be running; every further
     // Page or TaskSpace call it makes now fails instead of acting.
     controller.abort();
-    if (error instanceof PluginError && error.code === "TIMEOUT") {
-      releasePluginRun(liveness);
-    }
     throw attributePluginError(error, ref);
   } finally {
     clearTimeout(timer);
+    // Whatever the outcome, timers the plugin left behind must not hold the
+    // round's process open.
+    releasePluginRun(liveness);
     endPluginRun(liveness);
   }
 

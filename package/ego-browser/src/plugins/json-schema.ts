@@ -174,7 +174,14 @@ function visit(
       const propertyPath = `${path}.${name}`;
       if (value[name] === undefined) {
         if (applyDefaults && propertySchema.default !== undefined) {
-          out[name] = structuredClone(propertySchema.default);
+          // A default is an argument too: it must satisfy its own schema.
+          out[name] = visit(
+            propertySchema,
+            structuredClone(propertySchema.default),
+            `${propertyPath} (default)`,
+            issues,
+            applyDefaults,
+          );
         }
         continue;
       }
@@ -287,6 +294,60 @@ export function schemaCallShape(schema: JsonSchema | undefined): string {
   return `{ ${properties
     .map((name) => (required.has(name) ? name : `${name}?`))
     .join(", ")} }`;
+}
+
+/**
+ * An executable call: required arguments with placeholder values, e.g.
+ * `await page.runPlugin("wikipedia/search", { query: "<query>" })`.
+ * Optional arguments are listed separately by schemaOptionalArgs().
+ */
+export function schemaCallExample(
+  ref: string,
+  schema: JsonSchema | undefined,
+): string {
+  const properties = schema?.properties || {};
+  const required = (schema?.required || []).filter((name) =>
+    Object.hasOwn(properties, name),
+  );
+  const head = `await page.runPlugin(${JSON.stringify(ref)}`;
+  if (required.length === 0) return `${head})`;
+  const fields = required.map(
+    (name) =>
+      `${/^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name)}: ${placeholder(name, properties[name])}`,
+  );
+  return `${head}, { ${fields.join(", ")} })`;
+}
+
+/** "limit = 20, lang" style list of optional arguments, or "". */
+export function schemaOptionalArgs(schema: JsonSchema | undefined): string {
+  const required = new Set(schema?.required || []);
+  return Object.entries(schema?.properties || {})
+    .filter(([name]) => !required.has(name))
+    .map(([name, property]) =>
+      property.default === undefined
+        ? name
+        : `${name} = ${JSON.stringify(property.default)}`,
+    )
+    .join(", ");
+}
+
+function placeholder(name: string, schema: JsonSchema): string {
+  if (schema.default !== undefined) return JSON.stringify(schema.default);
+  if (schema.enum?.length) return JSON.stringify(schema.enum[0]);
+  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+  switch (type) {
+    case "integer":
+    case "number":
+      return String(schema.minimum ?? 1);
+    case "boolean":
+      return "true";
+    case "array":
+      return "[]";
+    case "object":
+      return "{}";
+    default:
+      return JSON.stringify(`<${name}>`);
+  }
 }
 
 /** Compact result shape for hints: `{ user, posts[] }`. */

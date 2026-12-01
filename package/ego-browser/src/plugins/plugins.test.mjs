@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { buildPluginIndex } from "../../../../ego-plugins/scripts/build-index.mjs";
 import {
   formatSchemaIssues,
+  schemaCallExample,
   schemaCallShape,
   schemaResultShape,
   validateJsonSchema,
@@ -258,6 +259,39 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
     );
   }
 
+  assert.match(
+    formatSchemaIssues(
+      validateJsonSchema(
+        {
+          type: "object",
+          properties: { n: { type: "integer", minimum: 1, default: 0 } },
+        },
+        {},
+        { applyDefaults: true },
+      ).issues,
+    ),
+    /\$\.n \(default\): must be >= 1/,
+    "defaults are validated",
+  );
+  const example = schemaCallExample("x/search", {
+    type: "object",
+    required: ["query", "tab", "limit"],
+    properties: {
+      query: { type: "string" },
+      tab: { enum: ["top", "latest"] },
+      limit: { type: "integer", minimum: 1 },
+      lang: { type: "string", default: "en" },
+    },
+  });
+  assert.equal(
+    example,
+    'await page.runPlugin("x/search", { query: "<query>", tab: "top", limit: 1 })',
+  );
+  assert.doesNotThrow(
+    () => new Function(`return async (page) => { ${example}; }`),
+    "the example is valid JavaScript",
+  );
+
   const anyOfSchema = { type: "string", anyOf: [{ enum: [1, "a"] }] };
   assert.equal(validateJsonSchema(anyOfSchema, "a").issues.length, 0);
   assert.match(
@@ -335,7 +369,7 @@ test("bad arguments and drifted results surface as structured errors", async (t)
       assert.match(error.message, /\$\.limit: must be >= 1/);
       assert.match(
         error.message,
-        /page\.runPlugin\("demo\/read", \{ limit\?, mode\? \}\)/,
+        /Expected: await page\.runPlugin\("demo\/read"\);/,
       );
       assert.match(error.message, /limit\?: integer \(default 2, 1\.\.\)/);
       return true;
@@ -507,6 +541,33 @@ test("a timed-out plugin's timers do not keep the round's process alive", async 
   );
   assert.equal(stdout.trim(), "TIMEOUT");
   assert.ok(Date.now() - started < 15_000, "the process exited by itself");
+
+  // The same holds for a plugin that fails or finishes but leaves a timer.
+  box.publish("bundled", {
+    id: "leaky",
+    version: "1.0.0",
+    body: `export default async (args) => {
+      setInterval(() => {}, 1000);
+      if (args.mode === "drift") throw new Error("boom");
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  for (const [mode, expected] of [
+    ["drift", "PLUGIN_BROKEN"],
+    ["ok", "done"],
+  ]) {
+    const leaky = `const { runPluginCommand } = await import(${JSON.stringify(runtime)});
+      try {
+        await runPluginCommand({ label: "p1", spaceId: 1 }, { name: "t" }, "leaky/read", { mode: ${JSON.stringify(mode)} });
+        console.log("done");
+      } catch (error) { console.log(error.code); }`;
+    const { stdout: out } = await promisify(execFile)(
+      process.execPath,
+      ["--input-type=module", "-e", leaky],
+      { env: process.env, timeout: 20_000 },
+    );
+    assert.equal(out.trim(), expected);
+  }
 });
 
 test("SITE_CHANGED fetches a fixed official version and retries once", async (t) => {
@@ -793,10 +854,8 @@ test("local plugins load from the local directory first and reload after edits",
   const listed = await plugins("https://www.example.com/path");
   assert.equal(listed.length, 1);
   assert.equal(listed[0].source, "local");
-  assert.equal(
-    listed[0].commands[0].call,
-    'await page.runPlugin("demo/read", { limit?, mode? })',
-  );
+  assert.equal(listed[0].commands[0].call, 'await page.runPlugin("demo/read")');
+  assert.equal(listed[0].commands[0].optional, 'limit = 2, mode = "ok"');
   assert.deepEqual(await plugins("other.org"), []);
   assert.equal((await plugins({ query: "read things" })).length, 1);
 
@@ -956,7 +1015,7 @@ test("hints name the call once per task space and skip plugins already used", as
   );
   assert.match(
     first,
-    /await page\.runPlugin\("demo\/read", \{ limit\?, mode\? \}\) → \{ items\[\], version \}  Read things\./,
+    /await page\.runPlugin\("demo\/read"\) → \{ items\[\], version \}  Read things\. Optional: limit = 2, mode = "ok"\./,
   );
   assert.match(first, /plugins\("news\.example\.com"\)/);
 

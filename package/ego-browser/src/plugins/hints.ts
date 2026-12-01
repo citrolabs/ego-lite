@@ -2,7 +2,11 @@ import {
   registerRoundFinalizer,
   type RoundFinalizerResult,
 } from "../output-sink.js";
-import { schemaCallShape, schemaResultShape } from "./json-schema.js";
+import {
+  schemaCallExample,
+  schemaOptionalArgs,
+  schemaResultShape,
+} from "./json-schema.js";
 import { hostMatches, urlHostname, type PluginManifest } from "./manifest.js";
 import {
   officialIndexIsStale,
@@ -143,8 +147,9 @@ export function formatHint(
       total += 1;
       if (shown >= MAX_COMMANDS) continue;
       shown += 1;
+      const optional = schemaOptionalArgs(command.args);
       lines.push(
-        `  await page.runPlugin(${JSON.stringify(`${manifest.id}/${name}`)}, ${schemaCallShape(command.args)}) → ${schemaResultShape(command.returns)}  ${command.description}`,
+        `  ${schemaCallExample(`${manifest.id}/${name}`, command.args)} → ${schemaResultShape(command.returns)}  ${command.description}${optional ? ` Optional: ${optional}.` : ""}`,
       );
     }
   }
