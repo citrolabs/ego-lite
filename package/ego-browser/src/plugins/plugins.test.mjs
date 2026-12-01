@@ -421,6 +421,16 @@ test("bad arguments and drifted results surface as structured errors", async (t)
   await assert.rejects(runPluginCommand(page, task, "no-slash"), TypeError);
 });
 
+test("inherited object properties are not plugin commands", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  for (const name of ["constructor"]) {
+    await assert.rejects(runPluginCommand(page, task, `demo/${name}`), {
+      code: "PLUGIN_NOT_FOUND",
+    });
+  }
+});
+
 test("plugin code errors keep known codes and wrap unknown failures", async (t) => {
   const box = sandbox(t);
   box.publish("bundled", {

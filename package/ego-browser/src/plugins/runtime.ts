@@ -133,7 +133,8 @@ export async function runPluginCommand(
       plugin.lock?.pinned ||
       // A command that changes site data may have done so before its result
       // failed validation; running it again could repeat the change.
-      plugin.manifest.commands[command]?.readOnly !== true
+      !Object.hasOwn(plugin.manifest.commands, command) ||
+      plugin.manifest.commands[command].readOnly !== true
     ) {
       throw error;
     }
@@ -482,7 +483,10 @@ async function executeCommand(
 ): Promise<unknown> {
   const { manifest } = plugin;
   const ref = `${manifest.id}/${commandName}`;
-  const command = manifest.commands[commandName];
+  // Own properties only: "constructor" is not a command.
+  const command = Object.hasOwn(manifest.commands, commandName)
+    ? manifest.commands[commandName]
+    : undefined;
   if (!command) {
     throw new PluginError(
       "PLUGIN_NOT_FOUND",
@@ -640,6 +644,9 @@ async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
   resetAmbientInput(signal);
   const entries = heldInputEntries(signal);
   if (entries.length === 0) return;
+  // When cleanup gives up, a release still queued in the gate must not run
+  // later, after the caller has moved on.
+  const deadline = new AbortController();
   const release = async ([key, entry]: (typeof entries)[number]) => {
     const { method, params, sessionId, spaceId, targetId } = entry;
     // Directly on the recorded session first: the plugin's own operation may
@@ -652,8 +659,11 @@ async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
       if (spaceId === undefined || !targetId) throw error;
       await withPage(
         { spaceId, targetId },
-        (scope) => browserCdp(method, params, scope.sessionId, 2_000),
-        { sessionTimeoutMs: 2_000 },
+        (scope) => {
+          if (deadline.signal.aborted) throw deadline.signal.reason;
+          return browserCdp(method, params, scope.sessionId, 2_000);
+        },
+        { sessionTimeoutMs: 2_000, signal: deadline.signal },
       );
     }
     markInputReleased(signal, key);
@@ -666,6 +676,7 @@ async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
     }),
   ]);
   clearTimeout(timer);
+  deadline.abort(new Error("input cleanup deadline passed"));
 }
 
 // ---------------------------------------------------------------------------
