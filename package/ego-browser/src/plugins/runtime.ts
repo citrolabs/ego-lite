@@ -12,8 +12,13 @@ import {
   hardStopRecorded,
 } from "../output-sink.js";
 import { validatePublicApiOptions } from "../public-api-schema.js";
-import { releaseHeldInput } from "../browser-runtime.js";
-import { runWithAbortSignal } from "../plugin-hooks.js";
+import {
+  browserCdp,
+  heldInputEntries,
+  markInputReleased,
+} from "../browser-runtime.js";
+import { withPage } from "../native-gate.js";
+import { resetAmbientInput, runWithAbortSignal } from "../plugin-hooks.js";
 import { PluginError, attributePluginError } from "./errors.js";
 import {
   formatSchemaIssues,
@@ -596,6 +601,43 @@ async function executeCommand(
 }
 
 type EntryFunction = (args: unknown, context: unknown) => unknown;
+
+const INPUT_RELEASE_TIMEOUT_MS = 3_000;
+
+/**
+ * Release every key, button and touch still held by a cancelled plugin.
+ * Each release goes through the native gate for the task space and tab it
+ * was pressed in, so it reaches the right session even if another space is
+ * selected now. An entry is forgotten only once its release was sent. The
+ * SDK's keyboard and mouse controllers also forget their pressed state, so
+ * the next action carries no released modifier. Never rejects.
+ */
+async function releaseHeldInput(signal: AbortSignal): Promise<void> {
+  resetAmbientInput(signal);
+  const entries = heldInputEntries(signal);
+  if (entries.length === 0) return;
+  const release = async ([key, entry]: (typeof entries)[number]) => {
+    const { method, params, sessionId, spaceId, targetId } = entry;
+    if (spaceId !== undefined && targetId) {
+      await withPage(
+        { spaceId, targetId },
+        (scope) => browserCdp(method, params, scope.sessionId, 2_000),
+        { sessionTimeoutMs: 2_000 },
+      );
+    } else {
+      await browserCdp(method, params, sessionId, 2_000);
+    }
+    markInputReleased(signal, key);
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.allSettled(entries.map(release)),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, INPUT_RELEASE_TIMEOUT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+}
 
 // ---------------------------------------------------------------------------
 // Process liveness of timed-out plugins

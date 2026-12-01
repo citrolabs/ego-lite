@@ -57,7 +57,7 @@ export default async function post(args, context) {
 function postId({ url, id }) {
   if (id !== undefined) {
     const value = String(id).trim();
-    return /^\d{5,25}$/.test(value) ? value : undefined;
+    return /^\d{1,25}$/.test(value) ? value : undefined;
   }
   if (url === undefined) return undefined;
   let parsed;
@@ -75,7 +75,7 @@ function postId({ url, id }) {
   // /<user>/status/<id>, and the shared-link forms /i/status/<id> and
   // /i/web/status/<id>.
   return parsed.pathname.match(
-    /^\/(?:i\/web|[^/]+)\/status\/(\d{5,25})(?:\/|$)/,
+    /^\/(?:i\/web|[^/]+)\/status\/(\d{1,25})(?:\/|$)/,
   )?.[1];
 }
 

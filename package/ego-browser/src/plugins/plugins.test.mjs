@@ -890,6 +890,18 @@ test("local plugins load from the local directory first and reload after edits",
   assert.equal(listed[0].source, "local");
   assert.equal(listed[0].commands[0].call, 'await page.runPlugin("demo/read")');
   assert.equal(listed[0].commands[0].optional, 'limit = 2, mode = "ok"');
+  assert.equal(listed[0].commands[0].readOnly, true);
+  writePlugin(join(box.home, "local", "undeclared"), {
+    id: "undeclared",
+    version: "1.0.0",
+    readOnly: null,
+  });
+  assert.equal(
+    (await plugins({ query: "undeclared" }))[0].commands[0].readOnly,
+    false,
+    "a command without readOnly: true is not advertised as read-only",
+  );
+  rmSync(join(box.home, "local", "undeclared"), { recursive: true });
   assert.deepEqual(await plugins("other.org"), []);
   assert.equal((await plugins({ query: "read things" })).length, 1);
 
@@ -1366,6 +1378,27 @@ test("a key-up that failed is sent again by the plugin's cleanup", async (t) => 
   assert.deepEqual(delivered, ["keyDown", "keyUp"], "cleanup sent the key-up");
 });
 
+test("x/post accepts short historical post ids", async () => {
+  const { default: post } =
+    await import("../../../../ego-plugins/plugins/x/post.mjs");
+  for (const args of [{ id: "20" }, { url: "https://x.com/jack/status/20" }]) {
+    const visited = [];
+    const context = {
+      page: {
+        async goto(url) {
+          visited.push(url);
+          throw new Error("stop here");
+        },
+      },
+      fail(code, message) {
+        throw Object.assign(new Error(message), { code });
+      },
+    };
+    await assert.rejects(post({ replies: 0, ...args }, context), /stop here/);
+    assert.deepEqual(visited, ["https://x.com/i/status/20"]);
+  }
+});
+
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const calls = [];
@@ -1481,6 +1514,13 @@ test("hints name the call once per task space and skip plugins already used", as
   assert.ok(offer, "a hint that was never shown is offered again");
   offer.commit();
   const first = offer.text;
+  const seenKeys = Object.keys(
+    JSON.parse(readFileSync(join(box.home, "hints-seen.json"), "utf8")),
+  );
+  assert.ok(
+    seenKeys.every((key) => key.startsWith("browser-host:")),
+    "seen hints are keyed by browser instance",
+  );
   assert.match(
     first,
     /^\[ego-browser:plugins\] Page p2 is on news\.example\.com\./,

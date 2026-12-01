@@ -1,6 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import { browserEgo, ensureSession } from "./browser-runtime.js";
+import {
+  browserEgo,
+  ensureSession,
+  setGateSpaceProvider,
+} from "./browser-runtime.js";
 import { invokeEgo } from "./ego-errors.js";
 import { ambientAbortSignal, throwIfAmbientAborted } from "./plugin-hooks.js";
 
@@ -149,6 +153,12 @@ export class NativeOperationGate {
    * the lease. Nested callers must await same-space work in order; Promise.all
    * here would issue concurrent native requests on purpose.
    */
+  /** Space of the operation running now, if any. */
+  currentSpaceId(): number | undefined {
+    const ownership = this.#ownership.getStore();
+    return ownership?.active ? ownership.spaceId : undefined;
+  }
+
   #nested(spaceId: number): Promise<void> | undefined {
     const ownership = this.#ownership.getStore();
     if (!ownership?.active) return undefined;
@@ -310,6 +320,8 @@ const defaultGate = new NativeOperationGate({
   },
   ensureSession,
 });
+
+setGateSpaceProvider(() => defaultGate.currentSpaceId());
 
 export function withSpace<T>(
   spaceId: number,

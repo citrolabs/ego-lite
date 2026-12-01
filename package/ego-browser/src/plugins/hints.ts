@@ -16,6 +16,7 @@ import {
   writeJsonFile,
 } from "./store.js";
 import { knownPlugins } from "./catalog.js";
+import { runtimeInstanceId } from "../page-ledger.js";
 import { roundStatusPageUrl } from "../round-status.js";
 
 /**
@@ -196,7 +197,9 @@ function seenKey(
   taskName: string | undefined,
   pluginId: string,
 ): string {
-  return `${spaceId}:${taskName ?? ""}:${pluginId}`;
+  // Space ids restart with the browser: key by browser instance as well, so
+  // a reused id or task name in another run still gets its hint.
+  return `${runtimeInstanceId()}:${spaceId}:${taskName ?? ""}:${pluginId}`;
 }
 
 function pruneSeen(seen: SeenFile): SeenFile {

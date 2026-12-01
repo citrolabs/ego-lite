@@ -1,8 +1,4 @@
-import {
-  ambientAbortSignal,
-  resetAmbientInput,
-  throwIfAmbientAborted,
-} from "./plugin-hooks.js";
+import { ambientAbortSignal, throwIfAmbientAborted } from "./plugin-hooks.js";
 import { state } from "./state.js";
 import {
   buildEgoError,
@@ -550,7 +546,17 @@ type HeldInput = {
   method: string;
   params: Record<string, unknown>;
   sessionId?: string;
+  /** Owner of the session, so cleanup can reselect it through the gate. */
+  targetId?: string;
+  spaceId?: number;
 };
+
+let gateSpaceProvider: () => number | undefined = () => undefined;
+
+/** The native gate reports the task space the current operation runs in. */
+export function setGateSpaceProvider(provider: () => number | undefined) {
+  gateSpaceProvider = provider;
+}
 const heldInput = new WeakMap<AbortSignal, Map<string, HeldInput>>();
 
 function trackHeldInput(
@@ -562,6 +568,10 @@ function trackHeldInput(
   if (!signal || !method.startsWith("Input.")) return undefined;
   let held = heldInput.get(signal);
   if (!held) heldInput.set(signal, (held = new Map()));
+  const owner = () => ({
+    targetId: sessionId ? sessionTargets.get(sessionId) : undefined,
+    spaceId: gateSpaceProvider(),
+  });
   const type = params?.type;
   if (method === "Input.dispatchKeyEvent") {
     const key = `key:${sessionId}:${params.code || params.key}`;
@@ -569,6 +579,7 @@ function trackHeldInput(
       held.set(key, {
         method,
         sessionId,
+        ...owner(),
         params: {
           type: "keyUp",
           key: params.key,
@@ -584,6 +595,7 @@ function trackHeldInput(
       held.set(key, {
         method,
         sessionId,
+        ...owner(),
         params: {
           type: "mouseReleased",
           x: params.x,
@@ -599,6 +611,7 @@ function trackHeldInput(
       held.set(key, {
         method,
         sessionId,
+        ...owner(),
         params: { type: "touchCancel", touchPoints: [] },
       });
     } else if (type === "touchEnd" || type === "touchCancel") {
@@ -608,25 +621,16 @@ function trackHeldInput(
   return undefined;
 }
 
-/**
- * Release every key, button and touch still held by code that ran under
- * `signal`. Sends only release events (allowed after cancellation) and
- * never rejects.
- */
-export async function releaseHeldInput(signal: AbortSignal): Promise<void> {
-  // The SDK's keyboard and mouse controllers forget what they recorded as
-  // pressed, so their next action does not carry a released modifier.
-  resetAmbientInput(signal);
-  const held = heldInput.get(signal);
-  if (!held || held.size === 0) return;
-  // An entry stays recorded until its release was sent, so a failed one can
-  // be retried by a later cleanup.
-  await Promise.allSettled(
-    [...held].map(async ([key, { method, params, sessionId }]) => {
-      await browserCdp(method, params, sessionId, 2_000);
-      held.delete(key);
-    }),
-  );
+/** Input still held by code that ran under `signal`, keyed for release. */
+export function heldInputEntries(
+  signal: AbortSignal,
+): Array<[string, HeldInput]> {
+  return [...(heldInput.get(signal) ?? [])];
+}
+
+/** Forget a held input once its release was sent. */
+export function markInputReleased(signal: AbortSignal, key: string): void {
+  heldInput.get(signal)?.delete(key);
 }
 
 function rawCdp(

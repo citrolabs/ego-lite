@@ -159,7 +159,8 @@ export function describePlugin(plugin: KnownPlugin): PluginInfo {
         optional: schemaOptionalArgs(command.args),
         returns: schemaResultShape(command.returns),
         description: command.description,
-        readOnly: command.readOnly !== false,
+        // Only an explicit declaration counts, as for SITE_CHANGED retries.
+        readOnly: command.readOnly === true,
         args: command.args?.properties,
       }),
     ),
