@@ -18,7 +18,11 @@ import {
   markInputReleased,
 } from "../browser-runtime.js";
 import { withPage } from "../native-gate.js";
-import { resetAmbientInput, runWithAbortSignal } from "../plugin-hooks.js";
+import {
+  resetAmbientInput,
+  runWithAbortSignal,
+  runWithoutAbortSignal,
+} from "../plugin-hooks.js";
 import { PluginError, attributePluginError } from "./errors.js";
 import {
   formatSchemaIssues,
@@ -612,7 +616,12 @@ const INPUT_RELEASE_TIMEOUT_MS = 3_000;
  * SDK's keyboard and mouse controllers also forget their pressed state, so
  * the next action carries no released modifier. Never rejects.
  */
-async function releaseHeldInput(signal: AbortSignal): Promise<void> {
+function releaseHeldInput(signal: AbortSignal): Promise<void> {
+  // A nested plugin's cleanup runs while its caller may be cancelled too.
+  return runWithoutAbortSignal(() => releaseHeldInputNow(signal));
+}
+
+async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
   resetAmbientInput(signal);
   const entries = heldInputEntries(signal);
   if (entries.length === 0) return;

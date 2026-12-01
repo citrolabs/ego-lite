@@ -1399,6 +1399,65 @@ test("x/post accepts short historical post ids", async () => {
   }
 });
 
+test("a nested plugin releases its held input when the outer plugin times out", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const { ambientAbortSignal } = await import("../../dist/src/plugin-hooks.js");
+  const releases = [];
+  const previous = state.cdpOverride;
+  state.cdpOverride = async (method, params) => {
+    if (params.type === "keyUp" || params.type === "mouseReleased") {
+      // Cleanup must not run under a cancelled ambient signal (the native
+      // gate would reject it before anything is sent).
+      releases.push([params.type, ambientAbortSignal()?.aborted ?? false]);
+    }
+    return {};
+  };
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    async hold() {
+      await browserCdp(
+        "Input.dispatchKeyEvent",
+        { type: "keyDown", key: "Control", code: "ControlLeft" },
+        "S1",
+      );
+      await browserCdp(
+        "Input.dispatchMouseEvent",
+        { type: "mousePressed", x: 1, y: 1, button: "left" },
+        "S1",
+      );
+      await new Promise(() => {});
+    }
+    runPlugin(ref, args, options) {
+      return runPluginCommand(this, task, ref, args, options);
+    }
+  }
+  box.publish("bundled", {
+    id: "inner",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => page.hold();\n`,
+  });
+  box.publish("bundled", {
+    id: "outer",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => page.runPlugin("inner/read", {}, { timeout: 10_000 });\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "outer/read", {}, { timeout: 60 }),
+    { code: "TIMEOUT" },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(releases.sort(), [
+    ["keyUp", false],
+    ["mouseReleased", false],
+  ]);
+});
+
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const calls = [];

@@ -108,3 +108,12 @@ export function resetAmbientInput(signal: AbortSignal): void {
     }
   }
 }
+
+/**
+ * Run `fn` outside any ambient abort signal: cleanup of a cancelled plugin
+ * (releasing held input) must not be rejected by its own cancellation, nor
+ * by that of an outer plugin that called it.
+ */
+export function runWithoutAbortSignal<T>(fn: () => T): T {
+  return ambientAbort.exit(fn);
+}
