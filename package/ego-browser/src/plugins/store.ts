@@ -620,6 +620,19 @@ function writeStaging(staging: string, bundle: PluginBundle): void {
 
 const LOCAL_SNAPSHOTS_KEPT = 3;
 
+function pruneLocalSnapshots(root: string): void {
+  // Keep a few recent copies, and any copy used within the grace period: a
+  // command in this or another process may still import from it.
+  const entries = readdirSync(root)
+    .filter((name) => !name.includes(".staging-"))
+    .map((name) => ({ name, time: statSync(join(root, name)).mtimeMs }))
+    .sort((a, b) => b.time - a.time);
+  for (const { name, time } of entries.slice(LOCAL_SNAPSHOTS_KEPT)) {
+    if (Date.now() - time < PRUNE_GRACE_MS) continue;
+    rmSync(join(root, name), { recursive: true, force: true });
+  }
+}
+
 /**
  * Copy a local plugin to a directory named by its content and return it.
  * Node caches ES modules by URL for the life of the process, so loading the
@@ -639,20 +652,19 @@ export function snapshotLocalPlugin(dir: string): string {
   const staging = `${target}.staging-${process.pid}-${Date.now()}`;
   try {
     writeStaging(staging, bundle);
-    rmSync(target, { recursive: true, force: true });
-    renameSync(staging, target);
+    // Publish under the store lock and recheck: another process may have
+    // published the same content meanwhile, and may be importing from it.
+    withStoreLock(() => {
+      if (existsSync(join(target, MANIFEST_FILE))) {
+        markInstalledDirUsed(target);
+        return;
+      }
+      rmSync(target, { recursive: true, force: true });
+      renameSync(staging, target);
+      pruneLocalSnapshots(root);
+    });
   } finally {
     rmSync(staging, { recursive: true, force: true });
-  }
-  // Keep a few recent copies, and any copy used within the grace period: a
-  // command in this or another process may still import from it.
-  const entries = readdirSync(root)
-    .filter((name) => !name.includes(".staging-"))
-    .map((name) => ({ name, time: statSync(join(root, name)).mtimeMs }))
-    .sort((a, b) => b.time - a.time);
-  for (const { name, time } of entries.slice(LOCAL_SNAPSHOTS_KEPT)) {
-    if (Date.now() - time < PRUNE_GRACE_MS) continue;
-    rmSync(join(root, name), { recursive: true, force: true });
   }
   return target;
 }

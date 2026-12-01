@@ -1799,6 +1799,24 @@ test("a nested plugin releases its held input when the outer plugin times out", 
   ]);
 });
 
+test("a command whose loading outlasts the timeout never starts", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", {
+    id: "bigload",
+    version: "1.0.0",
+    // Module evaluation blocks the event loop past the timeout.
+    body: `const until = Date.now() + 60; while (Date.now() < until) {}
+      export default async () => { globalThis.__bigloadRan = true; return { items: [], version: "1.0.0" }; };\n`,
+  });
+  await installPlugin("bigload");
+  await assert.rejects(
+    runPluginCommand(page, task, "bigload/read", {}, { timeout: 20 }),
+    { code: "TIMEOUT" },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(globalThis.__bigloadRan, undefined);
+});
+
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const calls = [];

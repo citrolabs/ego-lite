@@ -540,6 +540,8 @@ async function executeCommand(
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let result: unknown;
+  // Absolute deadline, fixed before loading starts.
+  const startedBy = Date.now() + timeoutMs;
   const liveness: PluginRun = {
     signal: controller.signal,
     cancelled: false,
@@ -580,7 +582,11 @@ async function executeCommand(
         runWithAbortSignal(controller.signal, () =>
           loadEntry(plugin, commandName).then((run) => {
             // Loading may finish after the timeout was reported; never start then.
-            if (controller.signal.aborted) throw cancelled();
+            // Synchronous loading (copying, hashing a local plugin) runs
+            // before the timer can fire; never start the command late.
+            if (controller.signal.aborted || Date.now() >= startedBy) {
+              throw cancelled();
+            }
             return run(args, context);
           }),
         ),
