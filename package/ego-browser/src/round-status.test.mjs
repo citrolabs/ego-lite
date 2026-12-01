@@ -110,6 +110,35 @@ test("unhandled Pages of listed spaces fold into the status line", () => {
   assert.deepEqual(status.remainingNotices, [elsewhere]);
 });
 
+test("a ready space with five Pages of the current task suggests reusing one", () => {
+  resetRoundStatus();
+  const own = (label) => ({ ...page(label, label), createdInTask: true });
+  const pages = [
+    own("p1"),
+    page("p2", "Sign in", "unknown"),
+    page("p3", "kept by an earlier finish()"),
+    own("p4"),
+    own("p5"),
+    own("p6"),
+  ];
+  touchRoundSpace(7, "research");
+  recordRoundSpaceStatus(7, { state: "ready", pages });
+  assert.doesNotMatch(line(), /you opened/, "four Pages give no suggestion");
+
+  recordRoundSpaceStatus(7, { state: "ready", pages: [...pages, own("p7")] });
+  assert.equal(
+    line(),
+    '[7 "research" ready: p1 "p1", p2 "Sign in" (user), p3 "kept by an earlier finish()", p4 "p4", p5 "p5", p6 "p6", p7 "p7"' +
+      " | you opened 5 Pages (p1, p4, p5, p6, p7); to save memory, consider reusing one you no longer need with goto()]\n",
+  );
+
+  recordRoundSpaceStatus(7, {
+    state: "finished",
+    pages: [...pages, own("p7")],
+  });
+  assert.doesNotMatch(line(), /you opened/, "only a ready space suggests it");
+});
+
 test("refresh reads only spaces the agent may still operate", async () => {
   resetRoundStatus();
   const reads = [];

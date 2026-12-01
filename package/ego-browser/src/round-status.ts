@@ -9,8 +9,9 @@ import type { UnhandledPageNotice } from "./page-discovery.js";
  *
  * Spaces are listed in the order the script first operated them and joined
  * with `; `. A `ready` or `finished` space lists its open Pages after a colon;
- * the other states list none (the user's tabs are not read). Like the rest of
- * the round output, this state is per process.
+ * the other states list none (the user's tabs are not read). A `ready` space
+ * where the agent has many Pages open for the task ends with a suggestion to
+ * reuse one. Like the rest of the round output, this state is per process.
  */
 
 export type RoundSpaceState =
@@ -25,6 +26,8 @@ export type RoundStatusPage = {
   title: string;
   targetId: string;
   openedBy: string;
+  /** Opened by the agent for the current task, as counted by the Page budget. */
+  createdInTask?: boolean;
 };
 
 export type RoundSpaceStatus = {
@@ -48,6 +51,13 @@ export type RoundStatusRefresher = (
 ) => Promise<RoundSpaceStatus>;
 
 const REFRESH_TIMEOUT_MS = 1_500;
+
+/**
+ * Open Pages of the current task at which the line suggests reusing one. It is
+ * below the Page budget on purpose: the budget stops newPage(), this only
+ * reminds the agent that every open Page costs memory.
+ */
+const REUSE_HINT_PAGE_COUNT = 5;
 
 const touched = new Map<number, TouchedSpace>();
 const statuses = new Map<number, RoundSpaceStatus>();
@@ -186,7 +196,7 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
       const tags = pageTags(page, notice);
       return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
     });
-    return pages.length > 0 ? `${head}: ${pages.join(", ")}` : head;
+    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}`;
   });
   return {
     line: `[${parts.join("; ")}]\n`,
@@ -204,6 +214,18 @@ export function resetRoundStatus(): void {
 /** Ledger-label order: p2 before p10. */
 export function sortPages(pages: RoundStatusPage[]): RoundStatusPage[] {
   return [...pages].sort((a, b) => labelNumber(a.label) - labelNumber(b.label));
+}
+
+/**
+ * Names the agent's own Pages, so that the Page it reuses is not one of the
+ * user's or one that an earlier finish() kept for the user.
+ */
+function reuseHint(status: RoundSpaceStatus): string {
+  if (status.state !== "ready") return "";
+  const own = (status.pages ?? []).filter((page) => page.createdInTask);
+  if (own.length < REUSE_HINT_PAGE_COUNT) return "";
+  const labels = own.map((page) => page.label).join(", ");
+  return ` | you opened ${own.length} Pages (${labels}); to save memory, consider reusing one you no longer need with goto()`;
 }
 
 function pageTags(

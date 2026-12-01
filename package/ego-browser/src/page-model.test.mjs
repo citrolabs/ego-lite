@@ -2017,6 +2017,37 @@ test("the round status reports finish results without reading the space again", 
   });
 });
 
+test("the round status suggests reusing a Page once the task has five open", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const lifecycleCalls = [];
+    const { task } = finishFixtureTask(fixture, lifecycleCalls);
+    const kept = await openTestPage(task, "https://example.test/kept");
+    await task.finish({ keep: [kept.label] });
+
+    const { task: claimed } = finishFixtureTask(fixture, lifecycleCalls);
+    fixture.addExternalTab("target-user", "https://example.test/user");
+    const opened = [];
+    for (let index = 0; index < 4; index += 1) {
+      opened.push(await claimed.newPage());
+    }
+    assert.doesNotMatch(await roundStatusLine(), /you opened/);
+
+    opened.push(await claimed.newPage());
+    const labels = opened.map((page) => page.label).join(", ");
+    assert.match(
+      await roundStatusLine(),
+      new RegExp(
+        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); to save memory, consider reusing one you no longer need with goto\\(\\)\\]$`,
+      ),
+      "the Page kept by finish() and the user's Page are not offered",
+    );
+
+    await opened[0].close();
+    assert.doesNotMatch(await roundStatusLine(), /you opened/);
+  });
+});
+
 test("the round status reports a closed space", async () => {
   await withFixture(async (fixture) => {
     resetSink();
