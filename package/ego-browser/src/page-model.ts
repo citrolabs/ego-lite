@@ -1537,6 +1537,11 @@ class TaskSpace {
   /** Give control of this task space to the user while keeping Page state. */
   async handOff(): Promise<void> {
     this[touchRoundToken]();
+    // Once control is handed over, the program's end can no longer disable
+    // its file chooser interception or restore its probes: the browser
+    // refuses the commands, which would read as a hard stop and discard this
+    // round's output. Release them while the space is still the agent's.
+    await releaseProgramInterceptions();
     await this.#services.gate.withSpace(this.spaceId, async () => {
       await this.#reconcilePages();
       await this.#services.ledger.beginUserControl(this.spaceId);
@@ -1560,6 +1565,8 @@ class TaskSpace {
       );
     }
     this[touchRoundToken]();
+    // As in handOff: finishing gives the space up.
+    await releaseProgramInterceptions();
     return this.#services.gate.withSpace(this.spaceId, async () => {
       const { ledger, tabs } = await this.#reconcilePages();
       const keepLabels =

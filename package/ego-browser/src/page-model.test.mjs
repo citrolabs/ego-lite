@@ -6248,6 +6248,49 @@ test("handles print as one line instead of their whole object", async () => {
   });
 });
 
+test("handOff and finish release the program's interceptions before giving the space up", async () => {
+  for (const giveUp of ["handOff", "finish"]) {
+    await withFixture(async (fixture) => {
+      const order = [];
+      const task = taskForRound(fixture, "round-a", {
+        async handOffTaskSpace() {
+          order.push("handOff");
+        },
+        async completeTaskSpace() {
+          order.push("finish");
+        },
+      });
+      const page = await openTestPage(
+        task,
+        "https://example.test/upload-guard",
+      );
+      await page.click("#open-upload");
+      const disposed = () =>
+        fixture.calls.filter(([kind]) => kind === "disposeFileChooser").length;
+      assert.equal(disposed(), 0);
+      if (giveUp === "handOff") {
+        const before = fixture.calls.length;
+        await task.handOff();
+        assert.equal(disposed(), 1);
+        assert.deepEqual(order, ["handOff"]);
+        assert.ok(
+          fixture.calls
+            .slice(before)
+            .some(([kind]) => kind === "disposeFileChooser"),
+        );
+      } else {
+        await task.finish({ keep: "all" });
+        assert.equal(disposed(), 1, "released before the space was given up");
+      }
+      assert.equal(
+        fixture.calls.filter(([kind]) => kind === "fileInputProbeRestore")
+          .length,
+        1,
+      );
+    });
+  }
+});
+
 test("releaseProgramInterceptions disposes guards and probes and keeps the program open", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
