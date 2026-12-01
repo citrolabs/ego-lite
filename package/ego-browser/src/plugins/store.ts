@@ -110,6 +110,8 @@ export type Lockfile = { format: 1; plugins: Record<string, LockEntry> };
 type IndexCache = {
   url?: string;
   attemptedAt?: number;
+  /** When the request that produced `index` started. */
+  requestedAt?: number;
   fetchedAt?: number;
   index?: PluginIndex;
   error?: string;
@@ -281,10 +283,12 @@ export async function refreshOfficialIndex(
     const text = await readUrlText(url, timeoutMs);
     const index = parseIndex(JSON.parse(text), url);
     const fetchedAt = Date.now();
+    // Order by when each request started: a slow, older response must not
+    // replace one requested later (it may lack newer revocations).
     update((current) =>
-      (current.fetchedAt ?? 0) > fetchedAt
+      (current.requestedAt ?? current.fetchedAt ?? 0) > attemptedAt
         ? current
-        : { url, attemptedAt, fetchedAt, index },
+        : { url, attemptedAt, requestedAt: attemptedAt, fetchedAt, index },
     );
     return { ok: true };
   } catch (error) {

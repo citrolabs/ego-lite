@@ -440,9 +440,28 @@ async function executeCommand(
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let result: unknown;
-  const liveness: PluginRun = { cancelled: false, handles: new Map() };
+  const liveness: PluginRun = {
+    signal: controller.signal,
+    cancelled: false,
+    handles: new Map(),
+  };
+  // A plugin may call another through page.runPlugin(); when the outer one
+  // is cancelled, the inner one must stop too.
+  const parent = pluginRuns.getStore();
+  if (parent?.signal.aborted) throw cancelled();
+  let rejectOnParentAbort: (error: Error) => void = () => {};
+  const parentAborted = new Promise<never>((_, reject) => {
+    rejectOnParentAbort = reject;
+  });
+  parentAborted.catch(() => {});
+  const onParentAbort = () => {
+    controller.abort();
+    rejectOnParentAbort(cancelled());
+  };
+  parent?.signal.addEventListener("abort", onParentAbort, { once: true });
   try {
     result = await Promise.race([
+      parentAborted,
       // Loading counts toward the timeout: a stalled top-level await in the
       // entry or its imports must not hang the round.
       // Track the timers and handles the plugin creates, so a timed-out
@@ -475,6 +494,7 @@ async function executeCommand(
     throw attributePluginError(error, ref);
   } finally {
     clearTimeout(timer);
+    parent?.signal.removeEventListener("abort", onParentAbort);
     // Whatever the outcome, timers the plugin left behind must not hold the
     // round's process open.
     releasePluginRun(liveness);
@@ -508,6 +528,8 @@ type EntryFunction = (args: unknown, context: unknown) => unknown;
 // Agent's own calls) but no longer hold the process open.
 
 type PluginRun = {
+  /** Aborted when the command times out; nested runPlugin calls follow it. */
+  signal: AbortSignal;
   cancelled: boolean;
   handles: Map<number, { unref?: () => unknown }>;
 };

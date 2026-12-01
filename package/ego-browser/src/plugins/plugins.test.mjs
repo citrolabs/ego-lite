@@ -1014,6 +1014,81 @@ test("a failed index refresh never replaces a newer one written meanwhile", asyn
   assert.equal(cache.fetchedAt, fresh.fetchedAt);
 });
 
+test("an older index response that finishes last does not replace a newer one", async (t) => {
+  const box = sandbox(t);
+  const held = [];
+  let requests = 0;
+  const server = createServer((request, response) => {
+    requests += 1;
+    const revoked = requests === 2 ? [{ id: "demo", versions: "*" }] : [];
+    const send = () =>
+      response.end(JSON.stringify({ format: 1, plugins: [], revoked }));
+    if (requests === 1) held.push(send);
+    else send();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  box.setEnv(
+    "EGO_BROWSER_PLUGIN_INDEX",
+    `http://127.0.0.1:${server.address().port}/index.json`,
+  );
+  const older = refreshOfficialIndex(5_000);
+  while (held.length === 0) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal((await refreshOfficialIndex(5_000)).ok, true);
+  held[0]();
+  assert.equal((await older).ok, true);
+  const cache = JSON.parse(
+    readFileSync(join(box.home, "index-cache.json"), "utf8"),
+  );
+  assert.deepEqual(cache.index.revoked, [{ id: "demo", versions: "*" }]);
+});
+
+test("a nested plugin call stops when the outer plugin times out", async (t) => {
+  const box = sandbox(t);
+  const calls = [];
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    async evaluate() {
+      calls.push(Date.now());
+      return 1;
+    }
+    runPlugin(ref, args, options) {
+      return runPluginCommand(this, task, ref, args, options);
+    }
+  }
+  box.publish("bundled", {
+    id: "inner",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      for (let i = 0; i < 20; i += 1) {
+        await page.evaluate("1");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  box.publish("bundled", {
+    id: "outer",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => page.runPlugin("inner/read", {}, { timeout: 10_000 });\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "outer/read", {}, { timeout: 60 }),
+    { code: "TIMEOUT" },
+  );
+  const stoppedAt = Date.now();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(
+    calls.filter((time) => time > stoppedAt + 30).length,
+    0,
+    "the inner plugin made no browser call after the outer timeout",
+  );
+});
+
 test("an automatic install yields to a pin made while it downloaded", async (t) => {
   const box = sandbox(t);
   box.publish("bundled", { id: "demo", version: "1.0.0" });
