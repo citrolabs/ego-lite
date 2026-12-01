@@ -260,30 +260,42 @@ export async function refreshOfficialIndex(
 ): Promise<{ ok: boolean; error?: string }> {
   const url = officialIndexUrl();
   if (!url) return { ok: false, error: "the official index is disabled" };
-  const previous = readIndexCache();
-  const cache: IndexCache = {
-    ...(previous.url === url ? previous : {}),
-    url,
-    attemptedAt: Date.now(),
+  const attemptedAt = Date.now();
+  // Another process may refresh while this one waits on the network: every
+  // write re-reads the cache under the store lock and never replaces a newer
+  // successful index (it may carry new revocations).
+  const update = (change: (cache: IndexCache) => IndexCache) => {
+    try {
+      withStoreLock(() => {
+        const current = readIndexCache();
+        writeJsonFile(
+          pluginPaths().indexCache,
+          change(current.url === url ? current : {}),
+        );
+      });
+    } catch {
+      // A read-only home only loses the retry throttle.
+    }
   };
   try {
     const text = await readUrlText(url, timeoutMs);
     const index = parseIndex(JSON.parse(text), url);
-    cache.index = index;
-    cache.fetchedAt = Date.now();
-    delete cache.error;
-    ensureHome();
-    writeJsonFile(pluginPaths().indexCache, cache);
+    const fetchedAt = Date.now();
+    update((current) =>
+      (current.fetchedAt ?? 0) > fetchedAt
+        ? current
+        : { url, attemptedAt, fetchedAt, index },
+    );
     return { ok: true };
   } catch (error) {
-    cache.error = (error as Error)?.message || String(error);
-    try {
-      ensureHome();
-      writeJsonFile(pluginPaths().indexCache, cache);
-    } catch {
-      // A read-only home only loses the retry throttle.
-    }
-    return { ok: false, error: cache.error };
+    const message = (error as Error)?.message || String(error);
+    update((current) => ({
+      ...current,
+      url,
+      attemptedAt: Math.max(current.attemptedAt ?? 0, attemptedAt),
+      error: message,
+    }));
+    return { ok: false, error: message };
   }
 }
 
@@ -474,12 +486,30 @@ function installedDirName(version: string, integrity: string): string {
 /** Install a bundle as the active version of its plugin. */
 export function installBundle(
   bundle: PluginBundle,
+  options: { source: LockEntry["source"]; origin?: string; pinned?: boolean },
+): LockEntry {
+  return installBundleIf(bundle, options, undefined)!;
+}
+
+/** The lockfile entry an automatic install decided from; null: none. */
+export type ExpectedEntry = Pick<LockEntry, "version" | "integrity"> & {
+  pinned?: boolean;
+};
+
+/**
+ * Install unless the plugin's lockfile entry changed since the caller decided
+ * to install (`expect`), for example a pin or rollback by another round while
+ * the bundle downloaded. Returns undefined and changes nothing in that case.
+ */
+export function installBundleIf(
+  bundle: PluginBundle,
   {
     source,
     origin,
     pinned,
   }: { source: LockEntry["source"]; origin?: string; pinned?: boolean },
-): LockEntry {
+  expect: ExpectedEntry | null | undefined,
+): LockEntry | undefined {
   ensureHome();
   const { id, version } = bundle.manifest;
   const integrity = bundleIntegrity(bundle);
@@ -499,6 +529,20 @@ export function installBundle(
     throw error;
   }
   return withStoreLock(() => {
+    if (expect !== undefined) {
+      const current = readLock().plugins[id];
+      const unchanged =
+        expect === null
+          ? current === undefined
+          : current !== undefined &&
+            current.version === expect.version &&
+            current.integrity === expect.integrity &&
+            Boolean(current.pinned) === Boolean(expect.pinned);
+      if (!unchanged) {
+        rmSync(staging, { recursive: true, force: true });
+        return undefined;
+      }
+    }
     if (installedDirIntact(target, integrity)) {
       // Another round already installed this exact bundle and may be loading
       // it now; keep that directory instead of replacing it underneath.

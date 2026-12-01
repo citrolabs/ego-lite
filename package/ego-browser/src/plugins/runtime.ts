@@ -27,7 +27,7 @@ import { notePluginUsed } from "./hints.js";
 import {
   bundleFromDirectory,
   downloadOfficialBundle,
-  installBundle,
+  installBundleIf,
   installFailure,
   loadOfficialCatalog,
   officialIndexIsStale,
@@ -181,9 +181,12 @@ async function resolveSource(id: string): Promise<ResolvedPlugin> {
     );
   }
   try {
-    installBundle(await downloadOfficialBundle(latest, INSTALL_TIMEOUT_MS), {
-      source: "official",
-    });
+    // Another round may install it meanwhile; its installation then stands.
+    installBundleIf(
+      await downloadOfficialBundle(latest, INSTALL_TIMEOUT_MS),
+      { source: "official" },
+      null,
+    );
   } catch (error) {
     throw installFailure(id, error);
   }
@@ -225,9 +228,11 @@ async function repairDamagedInstall(
     );
   }
   try {
-    installBundle(await downloadOfficialBundle(version, INSTALL_TIMEOUT_MS), {
-      source: "official",
-    });
+    installBundleIf(
+      await downloadOfficialBundle(version, INSTALL_TIMEOUT_MS),
+      { source: "official" },
+      entry,
+    );
   } catch (error) {
     throw installFailure(id, error);
   }
@@ -237,8 +242,16 @@ async function repairDamagedInstall(
 async function ensureOfficialCurrent(
   catalog: OfficialCatalog,
   installed: ResolvedPlugin,
+  depth = 0,
 ): Promise<ResolvedPlugin> {
   const id = installed.manifest.id;
+  if (depth > 2) {
+    throw new PluginError(
+      "PLUGIN_INSTALL_FAILED",
+      `${id} kept changing while it was being updated`,
+      { plugin: id, nextStep: "Retry the call." },
+    );
+  }
   const version = installed.manifest.version;
   const revocation = revocationFor(catalog, id, version, installed.integrity);
   const pinned = Boolean(installed.lock?.pinned);
@@ -256,10 +269,16 @@ async function ensureOfficialCurrent(
     (revocation || !intact || compareVersions(replacement.version, version) > 0)
   ) {
     try {
-      installBundle(
+      const applied = installBundleIf(
         await downloadOfficialBundle(replacement, INSTALL_TIMEOUT_MS),
         { source: "official" },
+        installed.lock,
       );
+      if (!applied) {
+        // A pin, rollback or update by another round won the race; decide
+        // again from what it installed.
+        return ensureOfficialCurrent(catalog, resolveInstalled(id)!, depth + 1);
+      }
       if (replacement.version !== version) {
         bufferOutput(
           `[ego-browser:plugins] Updated ${id} ${version} → ${replacement.version}.\n`,
@@ -294,9 +313,13 @@ async function updateOfficialAfterSiteChange(
     return undefined;
   }
   try {
-    installBundle(await downloadOfficialBundle(next, INSTALL_TIMEOUT_MS), {
-      source: "official",
-    });
+    const applied = installBundleIf(
+      await downloadOfficialBundle(next, INSTALL_TIMEOUT_MS),
+      { source: "official" },
+      plugin.lock,
+    );
+    // A pin or rollback made meanwhile stands; do not retry over it.
+    if (!applied) return undefined;
   } catch {
     return undefined;
   }

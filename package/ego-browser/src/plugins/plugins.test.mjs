@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { execFile } from "node:child_process";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { dirname, join } from "node:path";
@@ -28,8 +29,10 @@ import {
 } from "../../dist/src/plugins/manifest.js";
 import {
   bundleFromDirectory,
+  installBundleIf,
   installedVersionDir,
   readLock,
+  refreshOfficialIndex,
 } from "../../dist/src/plugins/store.js";
 import {
   runPluginCommand,
@@ -975,6 +978,60 @@ test("reinstalling identical content keeps the directory other rounds may be loa
   writeFileSync(marker, "kept");
   assert.equal((await updatePlugin("acme.same"))[0].status, "up to date");
   assert.equal(readFileSync(marker, "utf8"), "kept");
+});
+
+test("a failed index refresh never replaces a newer one written meanwhile", async (t) => {
+  const box = sandbox(t);
+  let release;
+  const server = createServer((request, response) => {
+    release = () => {
+      response.statusCode = 500;
+      response.end("down");
+    };
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/index.json`;
+  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", url);
+
+  const pending = refreshOfficialIndex(5_000);
+  while (!release) await new Promise((resolve) => setTimeout(resolve, 10));
+  // Another process refreshes successfully and learns of a revocation.
+  const fresh = {
+    url,
+    attemptedAt: Date.now(),
+    fetchedAt: Date.now(),
+    index: { format: 1, plugins: [], revoked: [{ id: "demo", versions: "*" }] },
+  };
+  mkdirSync(box.home, { recursive: true });
+  writeFileSync(join(box.home, "index-cache.json"), JSON.stringify(fresh));
+  release();
+  assert.equal((await pending).ok, false);
+  const cache = JSON.parse(
+    readFileSync(join(box.home, "index-cache.json"), "utf8"),
+  );
+  assert.deepEqual(cache.index, fresh.index);
+  assert.equal(cache.fetchedAt, fresh.fetchedAt);
+});
+
+test("an automatic install yields to a pin made while it downloaded", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  await runPluginCommand(page, task, "demo/read");
+  const decidedFrom = { ...readLock().plugins.demo };
+  await pinPlugin("demo");
+  const newer = join(box.root, "newer", "demo");
+  writePlugin(newer, { id: "demo", version: "1.0.1" });
+  assert.equal(
+    installBundleIf(
+      bundleFromDirectory(newer),
+      { source: "official" },
+      decidedFrom,
+    ),
+    undefined,
+  );
+  assert.equal(readLock().plugins.demo.version, "1.0.0");
+  assert.equal(readLock().plugins.demo.pinned, true);
 });
 
 test("removePlugin rejects ids that are not a single plugin directory", async (t) => {
