@@ -597,6 +597,33 @@ test("a timed-out plugin's timers do not keep the round's process alive", async 
   }
 });
 
+test("timeout cleanup leaves shared SDK work started by the plugin referenced", async (t) => {
+  const box = sandbox(t);
+  const { runAsSharedWork } = await import("../../dist/src/plugin-hooks.js");
+  globalThis.__shared = runAsSharedWork;
+  t.after(() => {
+    clearTimeout(globalThis.__sharedTimer);
+    clearTimeout(globalThis.__ownTimer);
+    delete globalThis.__shared;
+  });
+  box.publish("bundled", {
+    id: "sharer",
+    version: "1.0.0",
+    body: `export default async () => {
+      // Like a session attachment other callers will await.
+      globalThis.__sharedTimer = globalThis.__shared(() => setTimeout(() => {}, 5_000));
+      globalThis.__ownTimer = setTimeout(() => {}, 5_000);
+      await new Promise(() => {});
+    };\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(page, task, "sharer/read", {}, { timeout: 50 }),
+    { code: "TIMEOUT" },
+  );
+  assert.equal(globalThis.__ownTimer.hasRef(), false, "the plugin's own timer");
+  assert.equal(globalThis.__sharedTimer.hasRef(), true, "shared work stays");
+});
+
 test("SITE_CHANGED fetches a fixed official version and retries once", async (t) => {
   const box = sandbox(t);
   box.publish("bundled", { id: "demo", version: "1.0.0" });

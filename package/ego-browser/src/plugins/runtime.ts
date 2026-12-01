@@ -20,6 +20,7 @@ import {
 } from "../browser-runtime.js";
 import { withPage } from "../native-gate.js";
 import {
+  pluginRunContext,
   resetAmbientInput,
   runWithAbortSignal,
   runWithoutAbortSignal,
@@ -673,7 +674,7 @@ type PluginRun = {
   handles: Map<number, { unref?: () => unknown }>;
 };
 
-const pluginRuns = new AsyncLocalStorage<PluginRun>();
+const pluginRuns = pluginRunContext as AsyncLocalStorage<PluginRun>;
 const handleOwners = new Map<number, PluginRun>();
 let livenessHook: AsyncHook | undefined;
 let activeRuns = 0;

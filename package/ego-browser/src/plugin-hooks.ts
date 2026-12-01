@@ -122,3 +122,19 @@ export function resetAmbientInput(signal: AbortSignal): void {
 export function runWithoutAbortSignal<T>(fn: () => T): T {
   return ambientAbort.exit(fn);
 }
+
+/**
+ * Async context of the site plugin run that is executing now. The plugin
+ * runtime uses it to find timers and handles a plugin created; shared SDK
+ * work started on the plugin's behalf is excluded with runAsSharedWork().
+ */
+export const pluginRunContext = new AsyncLocalStorage<unknown>();
+
+/**
+ * Start work whose result other callers share (a session attachment, domain
+ * setup): it belongs to no plugin, so neither a plugin's cancellation nor its
+ * timeout cleanup (which unrefs the plugin's handles) may affect it.
+ */
+export function runAsSharedWork<T>(fn: () => T): T {
+  return pluginRunContext.exit(() => ambientAbort.exit(fn));
+}

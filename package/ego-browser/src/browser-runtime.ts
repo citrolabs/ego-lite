@@ -1,4 +1,8 @@
-import { ambientAbortSignal, throwIfAmbientAborted } from "./plugin-hooks.js";
+import {
+  ambientAbortSignal,
+  runAsSharedWork,
+  throwIfAmbientAborted,
+} from "./plugin-hooks.js";
 import { state } from "./state.js";
 import {
   buildEgoError,
@@ -861,7 +865,9 @@ export async function ensureSession(
   if (target.sessionInflight) {
     return target.sessionInflight;
   }
-  target.sessionInflight = (async () => {
+  // Shared by every caller that needs this session: start it as shared work,
+  // so a cancelled plugin's cleanup cannot unref its timers.
+  target.sessionInflight = runAsSharedWork(async () => {
     try {
       if (!target.sessionId) {
         const attached = await rawCdp(
@@ -887,7 +893,7 @@ export async function ensureSession(
     } finally {
       target.sessionInflight = null;
     }
-  })();
+  });
   return target.sessionInflight;
 }
 
@@ -1487,9 +1493,12 @@ function sharedSetupCommand(
 ): Promise<void> {
   let inflight: Promise<void> | null = target[key];
   if (!inflight) {
-    inflight = rawCdp(method, params, sessionId).then(() => {
-      if (target.sessionId === sessionId) onSuccess();
-    });
+    // Shared with later callers: not owned by a plugin that may be cancelled.
+    inflight = runAsSharedWork(() => rawCdp(method, params, sessionId)).then(
+      () => {
+        if (target.sessionId === sessionId) onSuccess();
+      },
+    );
     target[key] = inflight;
     const clear = () => {
       if (target[key] === inflight) target[key] = null;
