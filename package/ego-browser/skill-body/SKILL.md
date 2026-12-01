@@ -284,9 +284,10 @@ is shown next to the Agent cursor.
 
 ### Using several Pages
 
-By default, work in one Page and open each URL in turn with `goto()`. Create a
-blank Page with `await task.newPage()` and navigate it only when two Pages must
-be open at the same time.
+The last line of output lists the open Pages. To open a new URL, call `goto()`
+on one of your own Pages that you are done with; this saves memory. For parallel
+work, create blank Pages with `await task.newPage()` and navigate them, and try
+to keep at most five open.
 
 `await task.pages()` returns the Pages in the space; `await task.tabs()` lists
 every tab as `{ label?, page, targetId, title, url, active, openedBy }`.
