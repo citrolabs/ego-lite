@@ -245,6 +245,19 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
     "array order does",
   );
 
+  const strict = {
+    type: "object",
+    additionalProperties: false,
+    properties: { a: { type: "string" } },
+  };
+  for (const key of ["constructor", "toString", "__proto__"]) {
+    assert.equal(
+      validateJsonSchema(strict, JSON.parse(`{"${key}": 1}`)).issues.length,
+      1,
+      `${key} is not a declared property`,
+    );
+  }
+
   const anyOfSchema = { type: "string", anyOf: [{ enum: [1, "a"] }] };
   assert.equal(validateJsonSchema(anyOfSchema, "a").issues.length, 0);
   assert.match(
@@ -395,6 +408,19 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
     { code: "TIMEOUT" },
     "loading the entry counts toward the timeout",
   );
+  // An entry whose loading outlasts the timeout never starts.
+  box.publish("bundled", {
+    id: "lateload",
+    version: "1.0.0",
+    body: `await new Promise((resolve) => setTimeout(resolve, 80));\nexport default async () => { globalThis.__lateLoadRan = true; return {}; };\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(page, task, "lateload/read", {}, { timeout: 20 }),
+    { code: "TIMEOUT" },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(globalThis.__lateLoadRan, undefined);
+
   // After a timeout the plugin keeps running, but its Page calls fail.
   const calls = [];
   class Page {

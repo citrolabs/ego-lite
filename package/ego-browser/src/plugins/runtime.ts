@@ -415,7 +415,11 @@ async function executeCommand(
     result = await Promise.race([
       // Loading counts toward the timeout: a stalled top-level await in the
       // entry or its imports must not hang the round.
-      loadEntry(plugin, commandName).then((run) => run(args, context)),
+      loadEntry(plugin, commandName).then((run) => {
+        // Loading may finish after the timeout was reported; never start then.
+        if (controller.signal.aborted) throw cancelled();
+        return run(args, context);
+      }),
       new Promise((_, reject) => {
         timer = setTimeout(
           () =>

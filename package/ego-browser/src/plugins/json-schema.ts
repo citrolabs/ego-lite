@@ -190,7 +190,7 @@ function visit(
     }
     if (schema.additionalProperties !== undefined) {
       for (const name of Object.keys(value)) {
-        if (name in properties) continue;
+        if (Object.hasOwn(properties, name)) continue;
         if (schema.additionalProperties === false) {
           const known = Object.keys(properties);
           issues.push({
