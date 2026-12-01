@@ -48,6 +48,9 @@ export async function getJson(url, context) {
       headers: { accept: "application/json" },
     })
     .catch((error) => {
+      // Native errors (the user took control, the space ended) carry an
+      // error_code and must reach the Agent unchanged.
+      if (error?.error_code) throw error;
       throw new Error(
         `Wikipedia request failed from Node (${nodeError?.message}) and from the page (${error.message})`,
       );

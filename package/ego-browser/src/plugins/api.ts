@@ -7,13 +7,19 @@ import {
 } from "./catalog.js";
 import { PluginError } from "./errors.js";
 import { notePageTouched } from "./hints.js";
-import { apiIncompatibility, compareVersions } from "./manifest.js";
+import {
+  apiIncompatibility,
+  bundleIntegrity,
+  compareVersions,
+} from "./manifest.js";
 import {
   bundleFromOrigin,
   downloadOfficialBundle,
   installBundle,
   installFailure,
   installedVersionDir,
+  readInstalledBundle,
+  type LockEntry,
   loadOfficialCatalog,
   officialIndexIsStale,
   parseThirdPartyOrigin,
@@ -218,10 +224,17 @@ export async function updatePlugin(id?: string) {
     }
     try {
       if (entry.source === "official") {
-        const latest = pickOfficialVersion(catalog, pluginId);
-        const broken = !existsSync(
-          installedVersionDir(pluginId, entry.version, entry.integrity),
-        );
+        const newest = pickOfficialVersion(catalog, pluginId);
+        // Damaged files (missing, edited) are repaired even without a newer
+        // version: from the same version when it is still published.
+        const broken = !installedBundleIntact(pluginId, entry);
+        const latest =
+          broken &&
+          (!newest || compareVersions(newest.version, entry.version) <= 0)
+            ? pickOfficialVersion(catalog, pluginId, {
+                exact: entry.version,
+              }) || newest
+            : newest;
         if (
           !latest ||
           (!broken && compareVersions(latest.version, entry.version) <= 0)
@@ -244,7 +257,7 @@ export async function updatePlugin(id?: string) {
           id: pluginId,
           from: entry.version,
           to: latest.version,
-          status: "updated",
+          status: latest.version === entry.version ? "repaired" : "updated",
         });
       } else {
         if (!entry.origin) {
@@ -416,3 +429,16 @@ export const pluginHelpers = {
   removePlugin,
   rollbackPlugin,
 };
+
+/** True when the installed files still hash to the recorded integrity. */
+function installedBundleIntact(id: string, entry: LockEntry): boolean {
+  try {
+    return (
+      bundleIntegrity(
+        readInstalledBundle(id, entry.version, entry.integrity),
+      ) === entry.integrity
+    );
+  } catch {
+    return false;
+  }
+}

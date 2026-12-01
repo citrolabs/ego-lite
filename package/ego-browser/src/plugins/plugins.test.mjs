@@ -713,6 +713,13 @@ test("modified installed files are restored for official plugins and refused for
   );
   assert.doesNotMatch(readFileSync(installed, "utf8"), /tampered/);
 
+  // updatePlugin() repairs damaged files even without a newer version.
+  tamper();
+  assert.deepEqual(await updatePlugin("demo"), [
+    { id: "demo", from: "1.0.0", to: "1.0.0", status: "repaired" },
+  ]);
+  assert.doesNotMatch(readFileSync(installed, "utf8"), /tampered/);
+
   // Pinning stops updates, not repair.
   await pinPlugin("demo");
   tamper();

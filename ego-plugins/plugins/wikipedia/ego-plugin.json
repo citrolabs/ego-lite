@@ -1,7 +1,7 @@
 {
   "id": "wikipedia",
   "name": "Wikipedia",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Search Wikipedia and read articles (lead, sections, infobox, categories) in any language edition.",
   "homepage": "https://github.com/citrolabs/ego-plugins/tree/main/plugins/wikipedia",
   "engines": {
