@@ -1759,9 +1759,13 @@ class TaskSpace {
         "task.cdp only supports Target. and Browser. commands",
       );
     }
-    return this.#sharedSpace(() =>
+    const result = await this.#sharedSpace(() =>
       this.#services.cdp(method, params, undefined, options.timeout),
     );
+    // A raw activation moves the foreground without the Page model seeing
+    // it; the Page activated earlier must activate itself again.
+    if (method === "Target.activateTarget") invalidateActivation();
+    return result;
   }
 
   /**
@@ -2899,6 +2903,7 @@ class Page {
           // Raw CDP can navigate or mutate the document, so existing refs are no
           // longer safe even when the command looked observational.
           await this.#invalidateRefs(page);
+          if (method === "Target.activateTarget") invalidateActivation();
         }
       },
       // Raw input events need the space to themselves like other input.

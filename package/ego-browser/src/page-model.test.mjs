@@ -6346,6 +6346,33 @@ test("task.newPage() makes the next action on the earlier Page activate it again
   });
 });
 
+test("a raw Target.activateTarget makes the earlier Page activate itself again", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/first");
+    const activations = () =>
+      fixture.calls.filter(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Target.activateTarget" &&
+          params.targetId === "target-1",
+      ).length;
+
+    await page.click("#open-upload");
+    const before = activations();
+
+    // Another tab is brought to the foreground behind the Page model's back.
+    await task.cdp("Target.activateTarget", { targetId: "target-other" });
+    await page.click("#open-upload");
+    assert.equal(activations(), before + 1, "task.cdp moved the foreground");
+
+    await page.cdp("Target.activateTarget", { targetId: "target-other" });
+    const afterPageCdp = activations();
+    await page.click("#open-upload");
+    assert.equal(activations(), afterPageCdp + 1, "page.cdp moved it too");
+  });
+});
+
 test("click({ hover: false }) returns only after its trailing pointer move landed", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");

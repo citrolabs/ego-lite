@@ -33,6 +33,7 @@ let flushed = false;
 let lifecycleHooked = false;
 let finalizing = false;
 let hardStopsSuppressed = 0;
+let sinkGeneration = 0;
 
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 export function bufferOutput(chunk: string): void {
@@ -121,16 +122,23 @@ export function flushRound(stream: WritableLike, thrown: boolean): void {
  */
 export async function finalizeRoundStatus(): Promise<void> {
   if (hardStopMessage !== null) return;
+  // A host that keeps the context alive may start the next program while
+  // this refresh is still running. resetSink() then starts a new sink
+  // generation with nothing suppressed, and this refresh must not hand its
+  // suppression on to that program or undo it when it returns.
+  const generation = sinkGeneration;
   hardStopsSuppressed += 1;
   try {
     await refreshRoundStatus();
   } finally {
-    hardStopsSuppressed -= 1;
+    if (generation === sinkGeneration) hardStopsSuppressed -= 1;
   }
 }
 
 /** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */
 export function resetSink(): void {
+  sinkGeneration += 1;
+  hardStopsSuppressed = 0;
   buffer = [];
   hardStopMessage = null;
   flushed = false;

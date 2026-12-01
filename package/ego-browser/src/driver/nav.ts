@@ -4,7 +4,6 @@ import {
   ensureSession,
   invalidateSession,
   isBrowserRuntime,
-  noteForegroundChange,
   pendingDialog,
   setPreferredTarget,
 } from "../browser-runtime.js";
@@ -147,9 +146,6 @@ export async function currentTab() {
 export async function switchTab(target: string | { targetId: string }) {
   const targetId = typeof target === "object" ? target.targetId : target;
   await cdp("Target.activateTarget", { targetId });
-  // A Page that activated itself earlier in this program is no longer in the
-  // foreground; its next action must activate it again.
-  noteForegroundChange();
   setPreferredTarget(targetId);
   return targetId;
 }

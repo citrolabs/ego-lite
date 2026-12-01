@@ -1,6 +1,6 @@
 import { parse } from "acorn";
 
-import { browserCdp } from "./browser-runtime.js";
+import { browserCdp, noteForegroundChange } from "./browser-runtime.js";
 import { state } from "./state.js";
 
 let hasWarnedAboutFunctionJs = false;
@@ -22,6 +22,9 @@ export async function cdp(method, params: any = {}, sessionId = undefined) {
   const result = state.cdpOverride
     ? await state.cdpOverride(method, params, sessionId)
     : (await browserCdp(method, params, sessionId)).result || {};
+  // A raw activation (also what switchTab sends) moves the foreground tab
+  // without the Page model seeing it.
+  if (method === "Target.activateTarget") noteForegroundChange();
   if (
     !sessionId &&
     (method === "Network.enable" || method === "Network.disable")
