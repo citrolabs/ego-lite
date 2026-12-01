@@ -212,11 +212,11 @@ export class NativeOperationGate {
       const acquired: GateOwnership = { spaceId, active: true };
       return await this.#ownership.run(acquired, async () => {
         try {
-          // A cancelled site plugin must not keep holding the lease with an
-          // operation that may never finish (a stuck evaluate): the Agent's
-          // next operation would wait behind it. Its browser request keeps
-          // running; its result is dropped.
-          return await untilAmbientAbort(operation());
+          // The lease is held until the operation settles, so its state
+          // changes (ledger writes, page creation) keep their order. A
+          // cancelled plugin's operation settles quickly: its pending CDP
+          // requests are abandoned on cancellation (see rawCdp()).
+          return await operation();
         } finally {
           // AsyncLocalStorage also flows into detached child tasks. Mark this
           // lease inactive when its awaited operation ends so late work queues

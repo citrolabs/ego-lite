@@ -71,9 +71,9 @@ Ship `dist/out/` as one unit inside the app, keeping `ego-browser/` next to
 
 Errors:
 
-| Case                                                    | Behavior                                                                                     |
-| ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Any extra argument, e.g. `ego-browser skill foo`        | Print usage to stderr, exit non-zero                                                         |
+| Case                                                                                  | Behavior                                                                                       |
+| ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Any extra argument, e.g. `ego-browser skill foo`                                      | Print usage to stderr, exit non-zero                                                           |
 | Neither the platform guide nor `ego-browser/SKILL.md` exists next to the resolved SDK | Print the paths that were checked to stderr, exit non-zero; do not fall back to another source |
 
 Also list `skill` in `ego-browser help`, e.g. "Print the usage guide for this

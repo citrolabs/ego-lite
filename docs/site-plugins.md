@@ -7,7 +7,7 @@ repository; the launcher that embeds the SDK needs no change.
 
 ```js
 const task = await taskSpace("research");
-const page = task.page("p1");
+const page = await task.newPage();
 const { posts } = await page.runPlugin("x/timeline", {
   user: "nasa",
   limit: 20,

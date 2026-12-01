@@ -449,12 +449,15 @@ test("a cancelled holder does not fail the next waiter's space selection", async
   const next = gate.withSpace(2, () => "ran");
   controller.abort(new Error("plugin timed out"));
   release();
-  await assert.rejects(holding, /plugin timed out/);
+  // The holder finishes its own operation (it keeps the lease until then).
+  await holding;
   assert.equal(await next, "ran");
 });
 
-test("a cancelled plugin's stuck operation stops holding the lease", async () => {
-  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+test("a cancelled plugin's operation keeps the lease until it settles", async () => {
+  const { runWithAbortSignal, ambientAbortSignal } =
+    await import("../dist/src/plugin-hooks.js");
+  const log = [];
   const gate = new NativeOperationGate({
     async selectSpace() {},
     async ensureSession() {
@@ -462,13 +465,30 @@ test("a cancelled plugin's stuck operation stops holding the lease", async () =>
     },
   });
   const controller = new AbortController();
-  const stuck = runWithAbortSignal(controller.signal, () =>
-    gate.withSpace(1, () => new Promise(() => {})),
+  let started;
+  const running = new Promise((resolve) => (started = resolve));
+  // Like an operation awaiting a CDP request, which rejects on cancellation;
+  // it still records its state change before giving up the lease.
+  const cancelled = runWithAbortSignal(controller.signal, () =>
+    gate.withSpace(1, async () => {
+      started();
+      const signal = ambientAbortSignal();
+      try {
+        await new Promise((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason)),
+        );
+      } finally {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        log.push("first:commit");
+      }
+    }),
   );
-  const next = gate.withSpace(1, () => "ran");
+  await running;
+  const next = gate.withSpace(1, () => log.push("second"));
   controller.abort(new Error("plugin timed out"));
-  await assert.rejects(stuck, /plugin timed out/);
-  assert.equal(await next, "ran");
+  await assert.rejects(cancelled, /plugin timed out/);
+  await next;
+  assert.deepEqual(log, ["first:commit", "second"]);
 });
 
 test("a cancelled plugin stops waiting for a slow selection, which stays serialized", async () => {

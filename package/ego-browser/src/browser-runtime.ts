@@ -669,8 +669,19 @@ function rawCdp(
     params,
     ...(sessionId ? { sessionId } : {}),
   });
+  // A request issued by a site plugin is abandoned on the SDK side when that
+  // plugin is cancelled (the browser may still finish it): the operation
+  // awaiting it unwinds at once and frees its gate lease in order.
+  const cancelSignal = ambientAbortSignal();
   return new Promise<any>((resolve, reject) => {
+    const onCancel = () => {
+      if (!pending.has(id)) return;
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(cancelSignal!.reason);
+    };
     const timer = setTimeout(() => {
+      cancelSignal?.removeEventListener("abort", onCancel);
       pending.delete(id);
       // Commands sent outside browserCdp() skip its dialog check. Name the
       // dialog if one is what stalled this command.
@@ -691,17 +702,21 @@ function rawCdp(
       sessionId,
       resolve: (response) => {
         clearTimeout(timer);
+        cancelSignal?.removeEventListener("abort", onCancel);
         resolve(response);
       },
       reject: (error) => {
         clearTimeout(timer);
+        cancelSignal?.removeEventListener("abort", onCancel);
         reject(error);
       },
     });
+    cancelSignal?.addEventListener("abort", onCancel, { once: true });
     try {
       runtime.sendCDPMessage(payload);
     } catch (error) {
       clearTimeout(timer);
+      cancelSignal?.removeEventListener("abort", onCancel);
       pending.delete(id);
       reject(buildEgoError(error));
     }

@@ -228,7 +228,7 @@ complete call and error handling.
 Creates a tab in the current task space.
 
 ```js
-const tab = await ego.createTab('https://example.com/');
+const tab = await ego.createTab("https://example.com/");
 console.log(tab.targetId);
 ```
 
@@ -337,7 +337,7 @@ Captures a structured snapshot for the current task space.
 
 ```js
 const snapshot = await ego.snapshot({
-  scope: 'only_within_viewport',
+  scope: "only_within_viewport",
   includeActionMarks: true,
   interactiveOnly: true,
   includeStableLocator: true,
@@ -348,7 +348,7 @@ console.log(snapshot.content);
 console.log(snapshot.refs);
 
 const subtree = await ego.snapshot({
-  scope: 'subtree',
+  scope: "subtree",
   root: snapshot.refs[0].backendNodeId,
 });
 ```
@@ -473,9 +473,9 @@ Creates an agent-owned task space by name, optionally using a specific profile.
 
 ```js
 const { profiles } = await ego.listProfiles();
-const profile = profiles.find(item => !item.isDefault) ?? profiles[0];
+const profile = profiles.find((item) => !item.isDefault) ?? profiles[0];
 if (!profile) {
-  throw new Error('No available profile');
+  throw new Error("No available profile");
 }
 
 const taskName = `profile-demo-${Date.now()}`;
@@ -537,8 +537,10 @@ agent-owned task space. This includes regular Spaces created by the user. Pass
 
 ```js
 const spaces = await ego.listTaskSpaces();
-const checkout = spaces.taskSpaces.find(space => space.name === 'checkout-flow');
-const task = await ego.claimTaskSpace(checkout.id, 'checkout-flow');
+const checkout = spaces.taskSpaces.find(
+  (space) => space.name === "checkout-flow",
+);
+const task = await ego.claimTaskSpace(checkout.id, "checkout-flow");
 ego.useTaskSpace(task.id);
 ```
 
@@ -658,7 +660,7 @@ Throws `TypeError` when any argument is passed. The thrown error has
 Updates the user-visible agent progress text for the current task space.
 
 ```js
-await ego.setAgentTaskState('Waiting for checkout page');
+await ego.setAgentTaskState("Waiting for checkout page");
 ```
 
 Arguments:
@@ -709,12 +711,14 @@ to the user, or unavailable, the message is not sent and
 `ego.onSendCDPMessageError` receives the reconstructed error message and code.
 
 ```js
-const task = await ego.createTaskSpace('cdp-demo');
+const task = await ego.createTaskSpace("cdp-demo");
 ego.useTaskSpace(task.id);
-ego.sendCDPMessage(JSON.stringify({
-  id: 1,
-  method: 'Runtime.enable',
-}));
+ego.sendCDPMessage(
+  JSON.stringify({
+    id: 1,
+    method: "Runtime.enable",
+  }),
+);
 ```
 
 Arguments:
@@ -742,7 +746,7 @@ If no task has been selected, the send fails with EGO_TASK_SPACE_NOT_SELECTED.
 Property used to receive raw CDP messages from the browser side.
 
 ```js
-ego.onCDPMessage = message => {
+ego.onCDPMessage = (message) => {
   const event = JSON.parse(message);
   console.log(event.method);
 };
@@ -761,12 +765,14 @@ ego.onSendCDPMessageError = (message, error_code) => {
   console.error(message, error_code);
 };
 
-const task = await ego.createTaskSpace('cdp-version');
+const task = await ego.createTaskSpace("cdp-version");
 ego.useTaskSpace(task.id);
-ego.sendCDPMessage(JSON.stringify({
-  id: 2,
-  method: 'Browser.getVersion',
-}));
+ego.sendCDPMessage(
+  JSON.stringify({
+    id: 2,
+    method: "Browser.getVersion",
+  }),
+);
 ```
 
 Arguments delivered to the callback:
@@ -796,11 +802,11 @@ including:
 User-control example:
 
 ```js
-const task = await ego.createTaskSpace('user-control-demo');
+const task = await ego.createTaskSpace("user-control-demo");
 ego.useTaskSpace(task.id);
 await ego.handOffTaskSpace();
 
-const result = await ego.createTab('https://example.com/');
+const result = await ego.createTab("https://example.com/");
 console.log(result.error);
 console.log(result.error_code); // "EGO_TASK_SPACE_USER_IN_CONTROL"
 
@@ -815,10 +821,12 @@ ego.onSendCDPMessageError = (message, error_code) => {
   console.log(message);
   console.log(error_code); // "EGO_TASK_SPACE_USER_IN_CONTROL"
 };
-ego.sendCDPMessage(JSON.stringify({
-  id: 1,
-  method: 'Browser.getVersion',
-}));
+ego.sendCDPMessage(
+  JSON.stringify({
+    id: 1,
+    method: "Browser.getVersion",
+  }),
+);
 
 await ego.takeOverTaskSpace();
 ```
@@ -827,22 +835,22 @@ await ego.takeOverTaskSpace();
 
 ```js
 const { profiles } = await ego.listProfiles();
-const profile = profiles.find(item => !item.isDefault) ?? profiles[0];
+const profile = profiles.find((item) => !item.isDefault) ?? profiles[0];
 if (!profile) {
-  throw new Error('No available profile');
+  throw new Error("No available profile");
 }
 
-const task = await ego.createTaskSpace('checkout-flow', profile.id);
+const task = await ego.createTaskSpace("checkout-flow", profile.id);
 if (task.error) {
   throw new Error(`${task.error} (${task.error_code})`);
 }
 ego.useTaskSpace(task.id);
 
-await ego.createTab('https://example.com/');
-await ego.setAgentTaskState('Reading page');
+await ego.createTab("https://example.com/");
+await ego.setAgentTaskState("Reading page");
 
 const snapshot = await ego.snapshot({
-  scope: 'only_within_viewport',
+  scope: "only_within_viewport",
   includeActionMarks: true,
   interactiveOnly: true,
 });
