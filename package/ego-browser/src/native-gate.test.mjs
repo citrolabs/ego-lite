@@ -377,3 +377,29 @@ test("a lifecycle operation does not overtake a Page request made before it", as
   finish.release();
   await finish.done;
 });
+
+test("operations queued under an ambient abort signal are dropped when it aborts", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  const ran = [];
+  const gate = new NativeOperationGate({
+    async selectSpace() {},
+    async ensureSession() {
+      throw new Error("not used");
+    },
+  });
+  let release;
+  const holding = gate.withSpace(
+    1,
+    () => new Promise((resolve) => (release = resolve)),
+  );
+  const controller = new AbortController();
+  const queued = runWithAbortSignal(controller.signal, () =>
+    gate.withSpace(1, () => ran.push("queued")),
+  );
+  controller.abort(new Error("plugin timed out"));
+  await assert.rejects(queued, /plugin timed out/);
+  release();
+  await holding;
+  await gate.withSpace(1, () => ran.push("later"));
+  assert.deepEqual(ran, ["later"]);
+});

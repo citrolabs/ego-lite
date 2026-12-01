@@ -6,6 +6,8 @@
  * here at load time keeps page-model.ts free of an import cycle.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
 export type PluginRunner = (
   page: unknown,
   task: unknown,
@@ -44,4 +46,19 @@ export function notifyPageTouched(page: unknown, task: unknown): void {
   } catch {
     // Discovery hints are advisory and must never fail a Page operation.
   }
+}
+
+const ambientAbort = new AsyncLocalStorage<AbortSignal>();
+
+/**
+ * Run `fn` so that native operations it queues are cancelled when `signal`
+ * aborts (a timed-out site plugin must not reach the browser later).
+ */
+export function runWithAbortSignal<T>(signal: AbortSignal, fn: () => T): T {
+  return ambientAbort.run(signal, fn);
+}
+
+/** The abort signal of the code running now, if it set one. */
+export function ambientAbortSignal(): AbortSignal | undefined {
+  return ambientAbort.getStore();
 }

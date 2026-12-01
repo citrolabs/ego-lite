@@ -7,8 +7,8 @@ import {
   readdirSync,
   renameSync,
   rmSync,
-  rmdirSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
@@ -519,10 +519,12 @@ export function installBundleIf(
   const { id, version } = bundle.manifest;
   const integrity = bundleIntegrity(bundle);
   const target = installedVersionDir(id, version, integrity);
-  // Stage outside installed/<id>/: another process pruning that directory
-  // under the store lock must not delete a bundle still being written.
+  // Stage outside installed/: another process pruning installed/<id>/ under
+  // the store lock must not delete a bundle still being written. The staging
+  // directory itself is never removed, so concurrent installs cannot race on
+  // creating and removing it.
   const staging = join(
-    pluginPaths().installed,
+    pluginPaths().home,
     ".staging",
     `${id}-${process.pid}-${Date.now()}`,
   );
@@ -560,11 +562,6 @@ export function installBundleIf(
       if (existsSync(target)) renameSync(target, old);
       renameSync(staging, target);
       rmSync(old, { recursive: true, force: true });
-    }
-    try {
-      rmdirSync(dirname(staging)); // only succeeds when no other install is staging
-    } catch {
-      // Another process is still staging; it removes the directory later.
     }
 
     const lock = readLock();
@@ -666,7 +663,28 @@ function pruneVersions(id: string, keep: Array<string | undefined>): void {
   }
   for (const name of names) {
     if (keep.includes(name)) continue;
-    rmSync(join(dir, name), { recursive: true, force: true });
+    const path = join(dir, name);
+    // A call in this or another process may still be running this version
+    // (and import from it); keep it until it has been unused for a while.
+    try {
+      if (Date.now() - statSync(path).mtimeMs < PRUNE_GRACE_MS) continue;
+    } catch {
+      continue;
+    }
+    rmSync(path, { recursive: true, force: true });
+  }
+}
+
+/** How long a replaced version stays after it was last installed or run. */
+const PRUNE_GRACE_MS = 60 * 60_000;
+
+/** Record that a version is in use, so pruning keeps it for a while. */
+export function markInstalledDirUsed(dir: string): void {
+  try {
+    const now = new Date();
+    utimesSync(dir, now, now);
+  } catch {
+    // Best effort: a read-only store only loses the grace period.
   }
 }
 

@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  existsSync,
   mkdirSync,
+  utimesSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -1198,6 +1200,26 @@ test("an automatic install yields to a pin made while it downloaded", async (t) 
   );
   assert.equal(readLock().plugins.demo.version, "1.0.0");
   assert.equal(readLock().plugins.demo.pinned, true);
+});
+
+test("pruning keeps replaced versions that were used recently", async (t) => {
+  const box = sandbox(t);
+  const source = join(box.root, "third", "acme.prune");
+  const versions = ["1.0.0", "1.0.1", "1.0.2"];
+  const dirs = [];
+  for (const version of versions) {
+    writePlugin(source, { id: "acme.prune", version });
+    await installPlugin(source, { allowThirdParty: true });
+    dirs.push(dirname(installedFile("acme.prune", "read.mjs")));
+  }
+  // 1.0.0 is neither active nor the rollback target, but may still be running.
+  assert.ok(existsSync(dirs[0]));
+  // Once it has been unused for a while, the next install removes it.
+  const old = new Date(Date.now() - 2 * 60 * 60_000);
+  utimesSync(dirs[0], old, old);
+  writePlugin(source, { id: "acme.prune", version: "1.0.3" });
+  await installPlugin(source, { allowThirdParty: true });
+  assert.equal(existsSync(dirs[0]), false);
 });
 
 test("removePlugin rejects ids that are not a single plugin directory", async (t) => {

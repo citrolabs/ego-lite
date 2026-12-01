@@ -12,6 +12,7 @@ import {
   hardStopRecorded,
 } from "../output-sink.js";
 import { validatePublicApiOptions } from "../public-api-schema.js";
+import { runWithAbortSignal } from "../plugin-hooks.js";
 import { PluginError, attributePluginError } from "./errors.js";
 import {
   formatSchemaIssues,
@@ -40,6 +41,7 @@ import {
   readLock,
   refreshOfficialIndex,
   resolveInstalled,
+  markInstalledDirUsed,
   snapshotLocalPlugin,
   withNetworkCancellation,
   revocationFor,
@@ -476,6 +478,7 @@ async function executeCommand(
     );
   }
 
+  if (plugin.source !== "local") markInstalledDirUsed(plugin.dir);
   const roundConsole = createRoundConsole();
   const controller = new AbortController();
   const cancelled = () =>
@@ -533,12 +536,15 @@ async function executeCommand(
       // entry or its imports must not hang the round.
       // Track the timers and handles the plugin creates, so a timed-out
       // plugin cannot keep the round's process alive.
+      // Native operations the plugin queues are cancelled with it.
       trackPluginRun(liveness, () =>
-        loadEntry(plugin, commandName).then((run) => {
-          // Loading may finish after the timeout was reported; never start then.
-          if (controller.signal.aborted) throw cancelled();
-          return run(args, context);
-        }),
+        runWithAbortSignal(controller.signal, () =>
+          loadEntry(plugin, commandName).then((run) => {
+            // Loading may finish after the timeout was reported; never start then.
+            if (controller.signal.aborted) throw cancelled();
+            return run(args, context);
+          }),
+        ),
       ),
       new Promise((_, reject) => {
         timer = setTimeout(

@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 import { browserEgo, ensureSession } from "./browser-runtime.js";
 import { invokeEgo } from "./ego-errors.js";
+import { ambientAbortSignal } from "./plugin-hooks.js";
 
 type SpaceScope = {
   spaceId: number;
@@ -166,11 +167,18 @@ export class NativeOperationGate {
     options: WithSpaceOptions,
     operation: () => T | Promise<T>,
   ): Promise<T> {
+    // Code running under an ambient abort signal (a site plugin) gives up
+    // queued operations when it is cancelled, before they reach the browser.
+    const ambient = ambientAbortSignal();
+    const signal =
+      ambient && options.signal
+        ? AbortSignal.any([options.signal, ambient])
+        : (ambient ?? options.signal);
     const lease = await this.#acquire(
       spaceId,
       options.mode ?? "exclusive",
       targetId,
-      options.signal,
+      signal,
     );
     try {
       await lease.ready;
