@@ -157,7 +157,11 @@ async function suppressingHardStops<T>(work: () => Promise<T>): Promise<T> {
 export async function withHardStopsSuppressed<T>(
   work: () => Promise<T>,
 ): Promise<T> {
-  return suppressingHardStops(work);
+  // Only the quiet context, never the settle window: teardown of a scope the
+  // previous program left open is queued after the sink was reset for the
+  // next program, and a window opened then would hide that program's own
+  // hard stops until the teardown settled.
+  return runQuietly(work);
 }
 
 /** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */

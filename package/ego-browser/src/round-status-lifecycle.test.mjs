@@ -111,3 +111,29 @@ test("a teardown refusal that arrives after the next program began does not stop
   assert.equal(flushRound(sink, false), true);
   assert.equal(chunks.join(""), "stopped for real\n");
 });
+
+test("a stale teardown that starts after the reset does not hide the next program's hard stop", async () => {
+  const { flushRound, withHardStopsSuppressed } =
+    await import("../dist/src/output-sink.js");
+  // The host begins the next program: the sink is reset first, then the
+  // scope the previous program left open is torn down in the background.
+  resetSink();
+  let finishTeardown;
+  const teardown = withHardStopsSuppressed(
+    () =>
+      new Promise((resolve) => {
+        finishTeardown = resolve;
+      }),
+  );
+  bufferOutput("business output\n");
+  // An unrelated refusal in the new program, while the teardown is pending.
+  markHardStop("the user controls this task space");
+  const chunks = [];
+  assert.equal(
+    flushRound({ write: (chunk) => chunks.push(chunk) }, false),
+    true,
+  );
+  assert.equal(chunks.join(""), "the user controls this task space\n");
+  finishTeardown();
+  await teardown;
+});
