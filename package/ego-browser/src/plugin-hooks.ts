@@ -82,17 +82,22 @@ const inputResets = new WeakMap<AbortSignal, Set<() => void>>();
  * that code is cancelled, its held input is released through CDP and these
  * resets run, so the controller does not keep reporting a released key.
  */
-export function onAmbientInputPressed(reset: () => void): void {
+export function onAmbientInputPressed(reset: () => void): () => void {
   const signal = ambientAbort.getStore();
-  if (!signal) return;
+  if (!signal) return () => {};
   // Recorded after cleanup already ran: forget it right away.
   if (signal.aborted) {
     reset();
-    return;
+    return () => {};
   }
   let resets = inputResets.get(signal);
   if (!resets) inputResets.set(signal, (resets = new Set()));
   resets.add(reset);
+  // Call once the input is released: the reset must not later clear the
+  // same key or button pressed again by someone else.
+  return () => {
+    resets.delete(reset);
+  };
 }
 
 /** Run and forget the input resets registered under `signal`. */

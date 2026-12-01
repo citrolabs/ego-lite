@@ -85,6 +85,8 @@ export class PageKeyboardController {
   ) => Promise<unknown>;
   readonly #pressedCodes = new Set<string>();
   readonly #pressedModifiers = new Set<string>();
+  /** Unregisters the cancellation reset of each pressed key's owner. */
+  readonly #pendingResets = new Map<string, () => void>();
 
   constructor(
     services: PageKeyboardServices,
@@ -197,12 +199,17 @@ export class PageKeyboardController {
     }
     // Forget only this key if its (plugin) owner is cancelled; keys the
     // caller holds stay recorded.
-    onAmbientInputPressed(() => {
-      this.#pressedCodes.delete(definition.code);
-      if (isModifier(definition.key)) {
-        this.#pressedModifiers.delete(definition.key);
-      }
-    });
+    this.#pendingResets.get(definition.code)?.();
+    this.#pendingResets.set(
+      definition.code,
+      onAmbientInputPressed(() => {
+        this.#pendingResets.delete(definition.code);
+        this.#pressedCodes.delete(definition.code);
+        if (isModifier(definition.key)) {
+          this.#pressedModifiers.delete(definition.key);
+        }
+      }),
+    );
 
     const text = keyText(definition, this.#pressedModifiers);
     const commands = editingCommands(
@@ -238,6 +245,8 @@ export class PageKeyboardController {
       this.#pressedModifiers.delete(definition.key);
     }
     this.#pressedCodes.delete(definition.code);
+    this.#pendingResets.get(definition.code)?.();
+    this.#pendingResets.delete(definition.code);
     await dispatchKey(this.#services, sessionId, {
       type: "keyUp",
       modifiers: this.modifierMask(),

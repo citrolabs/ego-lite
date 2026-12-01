@@ -727,6 +727,8 @@ class PageMouse {
   #y = 0;
   #buttons = 0;
   #lastButton: MouseButton | "none" = "none";
+  /** Unregisters the cancellation reset of each pressed button's owner. */
+  readonly #pendingResets = new Map<MouseButton, () => void>();
 
   constructor(
     run: RawActionRunner,
@@ -798,10 +800,15 @@ class PageMouse {
     this.#buttons = nextButtons;
     this.#lastButton = button;
     // Forget only this button if its (plugin) owner is cancelled.
-    onAmbientInputPressed(() => {
-      this.#buttons &= ~mouseButtonMask(button);
-      if (this.#lastButton === button) this.#lastButton = "none";
-    });
+    this.#pendingResets.get(button)?.();
+    this.#pendingResets.set(
+      button,
+      onAmbientInputPressed(() => {
+        this.#pendingResets.delete(button);
+        this.#buttons &= ~mouseButtonMask(button);
+        if (this.#lastButton === button) this.#lastButton = "none";
+      }),
+    );
   }
 
   async up(options: PageMouseButtonOptions = {}): Promise<void> {
@@ -822,6 +829,8 @@ class PageMouse {
     );
     this.#buttons = nextButtons;
     this.#lastButton = "none";
+    this.#pendingResets.get(button)?.();
+    this.#pendingResets.delete(button);
   }
 
   async wheel(

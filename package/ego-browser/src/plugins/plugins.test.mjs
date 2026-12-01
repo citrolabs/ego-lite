@@ -1382,6 +1382,66 @@ test("a cancelled plugin's late key-up does not undo the Agent's own press", asy
   await keyboard.up("Control");
 });
 
+test("a key the plugin released and the caller pressed again survives the plugin's cancellation", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const { PageKeyboardController } =
+    await import("../../dist/src/driver/page-keyboard.js");
+  const previous = state.cdpOverride;
+  state.cdpOverride = async () => ({});
+  t.after(() => {
+    state.cdpOverride = previous;
+    delete globalThis.__callerPress;
+  });
+  const keyboard = new PageKeyboardController(
+    {
+      cdp: browserCdp,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      withTemporaryClipboardText: (_content, action) => action(),
+      platform: "linux",
+    },
+    (operation) => operation("S1"),
+  );
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    keyboard = keyboard;
+  }
+  let callerPressed;
+  globalThis.__callerPress = new Promise(
+    (resolve) => (callerPressed = resolve),
+  );
+  box.publish("bundled", {
+    id: "tapper",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      await page.keyboard.press("Control");
+      globalThis.__pluginTapped();
+      await globalThis.__callerPress;
+      await new Promise(() => {});
+    };\n`,
+  });
+  let tapped;
+  const pluginTapped = new Promise((resolve) => (tapped = resolve));
+  globalThis.__pluginTapped = tapped;
+  const run = runPluginCommand(
+    new Page(),
+    task,
+    "tapper/read",
+    {},
+    { timeout: 200 },
+  );
+  await pluginTapped;
+  // The plugin pressed and released Control; now the caller holds it.
+  await keyboard.down("Control");
+  const held = keyboard.modifierMask();
+  callerPressed();
+  await assert.rejects(run, { code: "TIMEOUT" });
+  assert.equal(keyboard.modifierMask(), held, "the caller's Control stays");
+  await keyboard.up("Control");
+});
+
 test("cancelling a plugin forgets only the keys it pressed", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
