@@ -1,4 +1,4 @@
-import { throwIfAmbientAborted } from "./plugin-hooks.js";
+import { ambientAbortSignal, throwIfAmbientAborted } from "./plugin-hooks.js";
 import { state } from "./state.js";
 import {
   buildEgoError,
@@ -533,6 +533,87 @@ function isInputRelease(method: string, params: any): boolean {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Input held by cancellable code (site plugins)
+//
+// A plugin can time out between pressing and releasing input (a key-down,
+// then a delay before its key-up). Unreferenced timers let the round's
+// process exit before the release, leaving the key or button held in the
+// browser. Input pressed under an ambient abort signal is therefore recorded
+// until released, and releaseHeldInput() sends the releases on cancellation.
+
+type HeldInput = {
+  method: string;
+  params: Record<string, unknown>;
+  sessionId?: string;
+};
+const heldInput = new WeakMap<AbortSignal, Map<string, HeldInput>>();
+
+function trackHeldInput(method: string, params: any, sessionId?: string) {
+  const signal = ambientAbortSignal();
+  if (!signal || !method.startsWith("Input.")) return;
+  let held = heldInput.get(signal);
+  if (!held) heldInput.set(signal, (held = new Map()));
+  const type = params?.type;
+  if (method === "Input.dispatchKeyEvent") {
+    const key = `key:${sessionId}:${params.code || params.key}`;
+    if (type === "keyDown" || type === "rawKeyDown") {
+      held.set(key, {
+        method,
+        sessionId,
+        params: {
+          type: "keyUp",
+          key: params.key,
+          code: params.code,
+          windowsVirtualKeyCode: params.windowsVirtualKeyCode,
+          nativeVirtualKeyCode: params.nativeVirtualKeyCode,
+        },
+      });
+    } else if (type === "keyUp") held.delete(key);
+  } else if (method === "Input.dispatchMouseEvent") {
+    const key = `mouse:${sessionId}:${params.button}`;
+    if (type === "mousePressed") {
+      held.set(key, {
+        method,
+        sessionId,
+        params: {
+          type: "mouseReleased",
+          x: params.x,
+          y: params.y,
+          button: params.button,
+          clickCount: params.clickCount ?? 1,
+        },
+      });
+    } else if (type === "mouseReleased") held.delete(key);
+  } else if (method === "Input.dispatchTouchEvent") {
+    const key = `touch:${sessionId}`;
+    if (type === "touchStart") {
+      held.set(key, {
+        method,
+        sessionId,
+        params: { type: "touchCancel", touchPoints: [] },
+      });
+    } else if (type === "touchEnd" || type === "touchCancel") held.delete(key);
+  }
+}
+
+/**
+ * Release every key, button and touch still held by code that ran under
+ * `signal`. Sends only release events (allowed after cancellation) and
+ * never rejects.
+ */
+export async function releaseHeldInput(signal: AbortSignal): Promise<void> {
+  const held = heldInput.get(signal);
+  if (!held || held.size === 0) return;
+  const pending = [...held.values()];
+  held.clear();
+  await Promise.allSettled(
+    pending.map(({ method, params, sessionId }) =>
+      browserCdp(method, params, sessionId, 2_000),
+    ),
+  );
+}
+
 function rawCdp(
   method,
   params: any = {},
@@ -599,6 +680,7 @@ export async function browserCdp(
   timeoutMs = responseTimeoutMs(),
 ) {
   if (!isInputRelease(method, params)) throwIfAmbientAborted();
+  trackHeldInput(method, params, sessionId);
   // Test mock: cdpOverride bypasses everything including session injection.
   // Include the effective timeout so tests can verify timing contracts without
   // waiting for a real CDP deadline.

@@ -1233,11 +1233,15 @@ test("a timed-out plugin still releases keys it pressed, but sends nothing new",
     runPluginCommand(new Page(), task, "presser/read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  // Released before TIMEOUT is reported, so an exiting process cannot leave
+  // the key held.
   assert.deepEqual(sent, [
     "Input.dispatchKeyEvent:keyDown",
     "Input.dispatchKeyEvent:keyUp",
   ]);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  // The plugin's own late key-up may follow; no new key-down does.
+  assert.equal(sent.filter((entry) => entry.endsWith(":keyDown")).length, 1);
   assert.equal(globalThis.__pressError, "TIMEOUT");
 });
 

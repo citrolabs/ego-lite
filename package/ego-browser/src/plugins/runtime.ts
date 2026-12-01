@@ -12,6 +12,7 @@ import {
   hardStopRecorded,
 } from "../output-sink.js";
 import { validatePublicApiOptions } from "../public-api-schema.js";
+import { releaseHeldInput } from "../browser-runtime.js";
 import { runWithAbortSignal } from "../plugin-hooks.js";
 import { PluginError, attributePluginError } from "./errors.js";
 import {
@@ -568,6 +569,9 @@ async function executeCommand(
     // After a timeout the plugin's code may still be running; every further
     // Page or TaskSpace call it makes now fails instead of acting.
     controller.abort(cancelled());
+    // Release keys and buttons the plugin still holds before its timers stop
+    // holding the process open; otherwise the process may exit mid-press.
+    await releaseHeldInput(controller.signal);
     throw attributePluginError(error, ref);
   } finally {
     clearTimeout(timer);
