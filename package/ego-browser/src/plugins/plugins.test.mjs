@@ -1287,6 +1287,52 @@ test("hints name the call once per task space and skip plugins already used", as
   assert.equal(await buildRoundHints(url), undefined, "hints can be disabled");
 });
 
+test("hints reuse the round status URL and skip spaces that saw every hint", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  const { recordRoundSpaceStatus, resetRoundStatus } =
+    await import("../../dist/src/round-status.js");
+  t.after(resetRoundStatus);
+  let cdpCalls = 0;
+  const cdpTask = {
+    name: "status-space",
+    async cdp() {
+      cdpCalls += 1;
+      return { targetInfo: { url: "https://other.org/" } };
+    },
+  };
+  const statusPage = { label: "p4", spaceId: 21, targetId: "T21" };
+  recordRoundSpaceStatus(21, {
+    state: "ready",
+    pages: [
+      {
+        label: "p4",
+        title: "Item",
+        targetId: "T21",
+        openedBy: "agent",
+        url: "https://news.example.com/item/2",
+      },
+    ],
+  });
+  notePageTouched(statusPage, cdpTask);
+  const offer = await buildRoundHints();
+  assert.match(offer.text, /Page p4 is on news\.example\.com/);
+  assert.equal(cdpCalls, 0, "no CDP call when round status has the URL");
+  offer.commit();
+
+  resetHints();
+  let lookups = 0;
+  notePageTouched(statusPage, cdpTask);
+  assert.equal(
+    await buildRoundHints(async () => {
+      lookups += 1;
+      return "https://news.example.com/item/3";
+    }),
+    undefined,
+  );
+  assert.equal(lookups, 0, "a space that saw every hint needs no URL lookup");
+});
+
 test("round finalizers append after the output and are dropped on a hard stop", async () => {
   resetSink();
   bufferOutput("result\n");

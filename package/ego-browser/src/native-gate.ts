@@ -130,6 +130,7 @@ export class NativeOperationGate {
         page.targetId,
         options.sessionTimeoutMs,
       );
+      throwIfAmbientAborted();
       return operation({
         spaceId: page.spaceId,
         targetId: page.targetId,
@@ -182,6 +183,9 @@ export class NativeOperationGate {
     );
     try {
       await lease.ready;
+      // Selecting the space can take a while; a plugin cancelled meanwhile
+      // must not start its operation now.
+      throwIfAmbientAborted();
       const acquired: GateOwnership = { spaceId, active: true };
       return await this.#ownership.run(acquired, async () => {
         try {
@@ -306,6 +310,12 @@ const defaultGate = new NativeOperationGate({
   },
   ensureSession,
 });
+
+/** Throw when the ambient abort signal (a cancelled site plugin) aborted. */
+function throwIfAmbientAborted(): void {
+  const ambient = ambientAbortSignal();
+  if (ambient?.aborted) throw ambient.reason;
+}
 
 export function withSpace<T>(
   spaceId: number,

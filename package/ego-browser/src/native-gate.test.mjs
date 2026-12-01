@@ -403,3 +403,26 @@ test("operations queued under an ambient abort signal are dropped when it aborts
   await gate.withSpace(1, () => ran.push("later"));
   assert.deepEqual(ran, ["later"]);
 });
+
+test("an operation whose ambient signal aborts during space selection never runs", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  let finishSelect;
+  const gate = new NativeOperationGate({
+    selectSpace: () => new Promise((resolve) => (finishSelect = resolve)),
+    async ensureSession() {
+      throw new Error("not used");
+    },
+  });
+  const controller = new AbortController();
+  let ran = false;
+  const pending = runWithAbortSignal(controller.signal, () =>
+    gate.withSpace(2, () => {
+      ran = true;
+    }),
+  );
+  while (!finishSelect) await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.abort(new Error("plugin timed out"));
+  finishSelect();
+  await assert.rejects(pending, /plugin timed out/);
+  assert.equal(ran, false);
+});

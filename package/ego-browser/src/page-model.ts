@@ -1934,6 +1934,7 @@ function readyRoundStatus(
   tabs: RuntimeTab[],
 ): RoundSpaceStatus {
   const titles = new Map(tabs.map((tab) => [tab.targetId, tab.title || ""]));
+  const urls = new Map(tabs.map((tab) => [tab.targetId, tab.url]));
   return {
     state: "ready",
     pages: sortPages(
@@ -1943,6 +1944,7 @@ function readyRoundStatus(
           label,
           title: titles.get(page.targetId)!,
           targetId: page.targetId,
+          url: urls.get(page.targetId) || undefined,
           openedBy: page.openedBy,
           createdInTask: page.createdInTask,
         })),

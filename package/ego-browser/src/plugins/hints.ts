@@ -16,6 +16,7 @@ import {
   writeJsonFile,
 } from "./store.js";
 import { knownPlugins } from "./catalog.js";
+import { roundStatusPageUrl } from "../round-status.js";
 
 /**
  * Passive plugin discovery. When a round touched a Page on a site that has a
@@ -81,7 +82,18 @@ export async function buildRoundHints(
   ) => Promise<string | undefined> = targetUrl,
 ): Promise<RoundFinalizerResult | undefined> {
   if (!hintsEnabled() || touched.size === 0) return undefined;
-  const pages = [...touched.values()];
+  const seenPath = pluginPaths().hints;
+  const seenBefore = pruneSeen(readJsonFile<SeenFile>(seenPath) || {});
+  const hintable = knownPlugins().filter(
+    (plugin) => plugin.manifest && !plugin.revoked,
+  );
+  // A space that already saw (or used) every plugin needs no URL lookup.
+  const pages = [...touched.values()].filter(({ page, task }) =>
+    hintable.some((plugin) => {
+      const key = seenKey(page.spaceId, task.name, plugin.id);
+      return !usedThisRound.has(key) && seenBefore[key] === undefined;
+    }),
+  );
   const located: Array<{ page: PageLike; task: TaskLike; host: string }> = [];
   for (const { page, task } of pages) {
     const host = urlHostname(
@@ -93,8 +105,7 @@ export async function buildRoundHints(
   if (officialIndexIsStale()) await refreshOfficialIndex(INDEX_REFRESH_MS);
 
   const plugins = knownPlugins();
-  const seenPath = pluginPaths().hints;
-  const seen = pruneSeen(readJsonFile<SeenFile>(seenPath) || {});
+  const seen = seenBefore;
   const now = Date.now();
   const blocks: string[] = [];
   for (const { page, task, host } of located) {
@@ -167,6 +178,9 @@ async function targetUrl(
   task: TaskLike,
 ): Promise<string | undefined> {
   if (!page.targetId) return undefined;
+  // The round-status refresh just read the tab inventory; reuse its URL.
+  const known = roundStatusPageUrl(page.spaceId, page.targetId);
+  if (known) return known;
   // A browser-level call: unlike Runtime.evaluate it answers even when the
   // page is busy or shows a JavaScript dialog.
   const result = await task.cdp(
