@@ -141,7 +141,17 @@ export async function runPluginCommand(
       () => updateOfficialAfterSiteChange(plugin),
       remaining,
       timedOut,
-    ).catch(() => undefined);
+    ).catch((updateError) => {
+      // The call's deadline passing is reported as such; any other update
+      // failure keeps the original SITE_CHANGED.
+      if (
+        updateError instanceof PluginError &&
+        updateError.code === "TIMEOUT"
+      ) {
+        throw updateError;
+      }
+      return undefined;
+    });
     if (!updated) throw error;
     if (remaining() <= 0) throw timedOut();
     plugin = updated;
@@ -576,6 +586,18 @@ async function executeCommand(
         );
       }),
     ]);
+    // Validated inside the protected block: a malformed result gets the same
+    // cancellation and held-input cleanup as a thrown error.
+    if (command.returns) {
+      const checked = validateJsonSchema(command.returns, result);
+      if (checked.issues.length > 0) {
+        throw new PluginError(
+          "SITE_CHANGED",
+          `the result no longer matches the declared ${schemaResultShape(command.returns)} shape (${formatSchemaIssues(checked.issues)})`,
+          { plugin: ref, details: { issues: checked.issues } },
+        );
+      }
+    }
   } catch (error) {
     // After a timeout the plugin's code may still be running; every further
     // Page or TaskSpace call it makes now fails instead of acting.
@@ -593,16 +615,6 @@ async function executeCommand(
     endPluginRun(liveness);
   }
 
-  if (command.returns) {
-    const checked = validateJsonSchema(command.returns, result);
-    if (checked.issues.length > 0) {
-      throw new PluginError(
-        "SITE_CHANGED",
-        `the result no longer matches the declared ${schemaResultShape(command.returns)} shape (${formatSchemaIssues(checked.issues)})`,
-        { plugin: ref, details: { issues: checked.issues } },
-      );
-    }
-  }
   return result;
 }
 

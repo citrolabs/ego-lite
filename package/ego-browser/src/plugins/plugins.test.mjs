@@ -654,6 +654,64 @@ test("SITE_CHANGED fetches a fixed official version and retries once", async (t)
   );
 });
 
+test("a malformed result still releases input the plugin holds", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const sent = [];
+  const previous = state.cdpOverride;
+  state.cdpOverride = async (method, params) => {
+    sent.push(params.type);
+    return {};
+  };
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  globalThis.__press = () =>
+    browserCdp(
+      "Input.dispatchKeyEvent",
+      { type: "keyDown", key: "Shift", code: "ShiftLeft" },
+      "S1",
+    );
+  box.publish("bundled", {
+    id: "sloppy",
+    version: "1.0.0",
+    body: `export default async () => { await globalThis.__press(); return { items: [1] }; };\n`,
+  });
+  await assert.rejects(runPluginCommand(page, task, "sloppy/read"), {
+    code: "SITE_CHANGED",
+  });
+  assert.deepEqual(sent, ["keyDown", "keyUp"]);
+});
+
+test("the deadline passing during a SITE_CHANGED update reports TIMEOUT", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  const server = createServer(() => {});
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.closeAllConnections());
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/index.json`;
+  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", url);
+  // The cache is fresh, so only the SITE_CHANGED update contacts the
+  // (unanswering) network index.
+  mkdirSync(box.home, { recursive: true });
+  writeFileSync(
+    join(box.home, "index-cache.json"),
+    JSON.stringify({ url, attemptedAt: Date.now() }),
+  );
+  await assert.rejects(
+    runPluginCommand(
+      page,
+      task,
+      "demo/read",
+      { mode: "drift" },
+      { timeout: 400 },
+    ),
+    { code: "TIMEOUT" },
+  );
+});
+
 test("SITE_CHANGED never retries a command that changes site data", async (t) => {
   const box = sandbox(t);
   box.publish("bundled", { id: "writer", version: "1.0.0", readOnly: false });
