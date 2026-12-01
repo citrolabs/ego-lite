@@ -158,7 +158,7 @@ test("listTaskSpaces throws on binding error objects", async () => {
   );
 });
 
-test("profiles returns the browser profiles exposed by Ego Lite", async () => {
+test("profiles returns the browser profiles exposed by ego lite", async () => {
   const expected = [
     { id: "Default", name: "Personal", isDefault: true },
     { id: "Profile 2", name: "Work", isDefault: false },
@@ -536,7 +536,7 @@ test("taskSpace rejects profile selection when resuming a numeric space id", asy
   );
 });
 
-test("taskSpace rejects empty profile ids before calling Ego Lite", async () => {
+test("taskSpace rejects empty profile ids before calling ego lite", async () => {
   await withEgo(
     {
       async listTaskSpaces() {
@@ -645,7 +645,7 @@ test("newTaskSpace creates and selects an agent task space", async () => {
     {
       async createTaskSpace(name) {
         calls.push(["createTaskSpace", name]);
-        // Ego Lite's create result may omit ownership even though creation by
+        // ego lite's create result may omit ownership even though creation by
         // this API always produces an Agent-owned space.
         return { taskId: name, id: 7, name };
       },
@@ -806,9 +806,9 @@ test("useOrCreateTaskSpace reports a user-owned name as EGO_TASK_SPACE_NAME_IN_U
           assert.equal(error.error_code, "EGO_TASK_SPACE_NAME_IN_USE");
           assert.match(
             error.message,
-            /^useOrCreateTaskSpace: A task space named "checkout-flow" already exists and belongs to the user \(id 7\)/,
+            /^useOrCreateTaskSpace: A task space named "checkout-flow" already exists and belongs to the user\./,
           );
-          assert.match(error.message, /claimTaskSpace\(7\)/);
+          assert.match(error.message, /claimTaskSpace\("checkout-flow"\)/);
           assert.doesNotMatch(
             error.message,
             /Control of this task space is with the user/,

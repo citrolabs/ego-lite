@@ -13,6 +13,7 @@ import { formatCliLogValue } from "./format.js";
 import {
   bufferOutput,
   createRoundConsole,
+  finalizeRoundStatus,
   flushRound,
   installLifecycleFlush,
   resetSink,
@@ -35,6 +36,16 @@ const HOST_PROGRAM_LISTENERS = Symbol.for("ego-browser.hostProgramListeners");
  * Installed once per process, even when two copies of the SDK load (the
  * bundled one and a `--sdk-path` one).
  */
+/**
+ * End a program for a host that keeps the context alive: release the program
+ * scope, then re-read the task spaces the program used so the status line the
+ * flush prints is current (run.ts does the same for a one-shot script).
+ */
+async function endHostProgram(): Promise<void> {
+  await endProgram();
+  await finalizeRoundStatus();
+}
+
 function installHostProgramListeners(): void {
   const host = process as unknown as Record<symbol, boolean | undefined>;
   if (host[HOST_PROGRAM_LISTENERS]) return;
@@ -46,7 +57,7 @@ function installHostProgramListeners(): void {
     beginProgram();
   });
   process.on("ego:script-end", async (event?: { thrown?: boolean }) => {
-    await endProgram();
+    await endHostProgram();
     flushRound(process.stdout, Boolean(event?.thrown));
   });
 }
@@ -134,7 +145,7 @@ export function installEgoSdk(
   // daemon) calls these around every program it runs.
   for (const [name, value] of [
     ["__egoBeginProgram", beginProgram],
-    ["__egoEndProgram", endProgram],
+    ["__egoEndProgram", endHostProgram],
   ] as const) {
     Object.defineProperty(target, name, {
       value,
@@ -217,6 +228,10 @@ if (isDirectCli()) {
   }
 } else {
   installEgoSdk();
+  // The host runs each heredoc in a short-lived process and does not have to
+  // call disposeEgoSdk(), so process exit is the only reliable end of the SDK
+  // round. Cleanup is synchronous and idempotent, which `exit` requires.
+  process.once("exit", disposeDownloadArtifacts);
 }
 
 function createCliLog() {

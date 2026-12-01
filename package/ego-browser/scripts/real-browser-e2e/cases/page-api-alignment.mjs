@@ -11,6 +11,17 @@ export function pageApiAlignmentCase() {
       "complete",
       "waitForLoadState defaults to the load state"
     );
+    await page.waitForLoadState({ state: "domcontentloaded", timeout: 2_000 });
+    let unknownLoadState = "";
+    try {
+      await page.waitForLoadState({ state: "complete" });
+    } catch (error) {
+      unknownLoadState = String(error.message);
+    }
+    assert(
+      unknownLoadState.includes('supports only "domcontentloaded", "load", and "networkidle"'),
+      "a state inside the options object is validated like the positional one: " + unknownLoadState
+    );
 
     assertEqual(
       JSON.stringify(await page.selectOption("#dropdown", "Beta")),

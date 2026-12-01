@@ -55,7 +55,7 @@ test("invokeEgo recognizes a permission reason from a resolved native error", as
         /^task\.listTabs: A browser permission prompt/,
       );
       assert.match(error.message, /location access/);
-      assert.match(error.message, /takeOverTaskSpace\(spaceId\)/);
+      assert.match(error.message, /takeOverTaskSpace\(name\)/);
       return true;
     },
   );
@@ -111,7 +111,7 @@ for (const [reason, firstLine] of [
     const lines = message.split("\n");
     assert.equal(lines[0], firstLine);
     assert.match(message, /Wait for the user to handle the prompt/);
-    assert.match(message, /takeOverTaskSpace\(spaceId\)/);
+    assert.match(message, /takeOverTaskSpace\(name\)/);
   });
 }
 
@@ -209,7 +209,7 @@ test("resolveEgoError overrides the native error message with the owned wording 
   });
   assert.equal(code, "EGO_TASK_SPACE_INACTIVE");
   // Owned id-less guidance replaces the native "Task space 7 ..." text.
-  assert.match(message, /claimTaskSpace\(spaceId\)/);
+  assert.match(message, /claimTaskSpace\(name\)/);
   assert.doesNotMatch(message, /\b7\b/);
 });
 
@@ -220,7 +220,7 @@ test("inactive guidance does not attribute an agent-finished task to the user", 
   assert.doesNotMatch(message, /user has taken control/i);
   assert.match(message, /task\.finish\(\)/);
   assert.match(message, /takeOverTaskSpace\(\) cannot resume/);
-  assert.match(message, /claimTaskSpace\(spaceId\)/);
+  assert.match(message, /claimTaskSpace\(name\)/);
 });
 
 test("user-control guidance names both the agent handoff and a browser takeover", () => {
@@ -271,7 +271,7 @@ test("resolveEgoError uses the id-less guidance block for a bare user-control co
   const { code, message } = resolveEgoError("EGO_TASK_SPACE_USER_IN_CONTROL");
   assert.equal(code, "EGO_TASK_SPACE_USER_IN_CONTROL");
   assert.match(message, /Control of this task space is with the user/);
-  assert.match(message, /takeOverTaskSpace\(spaceId\)/);
+  assert.match(message, /takeOverTaskSpace\(name\)/);
   assert.doesNotMatch(message, /<id>/);
 });
 
