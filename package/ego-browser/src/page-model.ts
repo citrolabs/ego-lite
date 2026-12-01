@@ -2912,7 +2912,11 @@ class Page {
           // Raw CDP can navigate or mutate the document, so existing refs are no
           // longer safe even when the command looked observational.
           await this.#invalidateRefs(page);
-          if (method === "Target.activateTarget") invalidateActivation();
+          if (
+            method === "Target.activateTarget" ||
+            method === "Page.bringToFront"
+          )
+            invalidateActivation();
         }
       },
       // Raw input events need the space to themselves like other input.

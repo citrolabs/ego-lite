@@ -129,7 +129,10 @@ test("the SDK follows a host's program lifecycle events and drains each program'
     console.log("in program 2");
     phase = "ending-2";
     await end(2, true);
+    const secondPageModel = await import(${JSON.stringify(secondCopyUrl.replace("index.js", "page-model.js"))});
+    const activeRelease = globalThis[Symbol.for("ego-browser.releaseProgramInterceptions")];
     process.stderr.write(JSON.stringify({
+      releaseIsSecondCopy: activeRelease === secondPageModel.releaseProgramInterceptions,
       chunks,
       starts: process.listenerCount("ego:script-start"),
       ends: process.listenerCount("ego:script-end"),
@@ -146,6 +149,11 @@ test("the SDK follows a host's program lifecycle events and drains each program'
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stderr.trim().split("\n").pop());
   assert.equal(report.starts, 1, "one start listener for two SDK copies");
+  assert.equal(
+    report.releaseIsSecondCopy,
+    true,
+    "task-space wrappers release the active copy's interceptions",
+  );
   assert.equal(report.ends, 1, "one end listener for two SDK copies");
   const text = (phase) =>
     report.chunks

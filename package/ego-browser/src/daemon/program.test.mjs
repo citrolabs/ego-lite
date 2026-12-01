@@ -383,6 +383,32 @@ test("var declarations inside top-level control flow persist like other top-leve
   assert.deepEqual(envelope.value, [3, "a", 7, 5, null, 1]);
 });
 
+test("the deadline counts a program's leading synchronous work", async () => {
+  globalThis.__lateEffect = false;
+  const cell = wrapProgram(
+    rewriteProgram(
+      "const t = Date.now(); while (Date.now() - t < 150) {}\nawait new Promise((r) => setTimeout(r, 80));\nglobalThis.__lateEffect = true;\n1",
+    ),
+    {
+      requestId: "mixed",
+      timeoutMs: 100,
+      spillDir: "/s",
+      inlineLimit: 1_000_000,
+    },
+  );
+  const started = Date.now();
+  const envelope = await runCell(cell, "mixed");
+  assert.equal(envelope.error?.code, "EGO_RUN_DEADLINE");
+  assert.ok(Date.now() - started < 215, "answered when the sync work yielded");
+  assert.equal(
+    globalThis.__lateEffect,
+    false,
+    "the result did not wait for it",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  delete globalThis.__lateEffect;
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.

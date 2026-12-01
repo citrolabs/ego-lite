@@ -334,11 +334,14 @@ export function wrapProgram(
   let ${P}timer, ${P}result;
   try {
     if (typeof globalThis.__egoBeginProgram === "function") globalThis.__egoBeginProgram();
+    // Armed before the program is invoked: its leading synchronous work must
+    // not postpone the deadline, only delay the moment the timer can fire.
+    const ${P}deadline = new Promise((_, reject) => { ${P}timer = setTimeout(() => reject(Object.assign(new Error("EGO_RUN_DEADLINE: the program ran longer than " + ${P}s.timeoutMs + " ms; the session will be rebuilt"), { code: "EGO_RUN_DEADLINE" })), ${P}s.timeoutMs); });
     const ${P}value = await Promise.race([
       (async () => {
 ${program.body}
       })(),
-      new Promise((_, reject) => { ${P}timer = setTimeout(() => reject(Object.assign(new Error("EGO_RUN_DEADLINE: the program ran longer than " + ${P}s.timeoutMs + " ms; the session will be rebuilt"), { code: "EGO_RUN_DEADLINE" })), ${P}s.timeoutMs); }),
+      ${P}deadline,
     ]);
     // Synchronous work keeps the deadline timer from firing, so a program
     // that blocked past its deadline can win the race; it is late all the same.

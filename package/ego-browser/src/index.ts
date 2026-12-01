@@ -48,6 +48,16 @@ async function endHostProgram(): Promise<void> {
   await finalizeRoundStatus();
 }
 
+const ACTIVE_RELEASE = Symbol.for("ego-browser.releaseProgramInterceptions");
+
+/** Release the interceptions of the SDK copy the scripts are using. */
+function releaseActiveProgramInterceptions(): Promise<void> | null {
+  const release = (globalThis as unknown as Record<symbol, unknown>)[
+    ACTIVE_RELEASE
+  ] as (() => Promise<void> | null) | undefined;
+  return (release ?? releaseProgramInterceptions)();
+}
+
 type HostProgramHooks = {
   start(): void;
   end(thrown: boolean): Promise<void>;
@@ -225,6 +235,11 @@ export function installEgoSdk(
     });
     target.ego.helpers = installed;
     target.ego.learnings = {};
+    // The wrappers below are installed once per `ego` object, by whichever
+    // SDK copy loads first; the program scope they must clean up belongs to
+    // the copy loaded last.
+    (globalThis as unknown as Record<symbol, unknown>)[ACTIVE_RELEASE] =
+      releaseProgramInterceptions;
     if (!(target.ego as Record<symbol, unknown>)[EGO_WRAPPED]) {
       const taskSelection: { spaceId?: unknown } = {};
       wrapCreateTab(target.ego);
@@ -293,7 +308,7 @@ function wrapInvalidating(
     ego[name] = function (...args: unknown[]) {
       // As in wrapUseTaskSpace: the sessions are about to be forgotten, so
       // the program's file chooser guards are released while reachable.
-      const releasing = releaseProgramInterceptions();
+      const releasing = releaseActiveProgramInterceptions();
       if (releasing) {
         return releasing
           .then(() => original.apply(this, args))
@@ -336,7 +351,9 @@ function wrapUseTaskSpace(ego: EgoRuntime, selection: { spaceId?: unknown }) {
     // The program's file chooser guards live on sessions the switch is about
     // to forget; release them first, while they can still be disabled.
     const releasing =
-      selection.spaceId !== args[0] ? releaseProgramInterceptions() : null;
+      selection.spaceId !== args[0]
+        ? releaseActiveProgramInterceptions()
+        : null;
     if (releasing) {
       return releasing
         .then(() => original.apply(this, args))
