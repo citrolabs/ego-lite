@@ -1,6 +1,10 @@
 import { state } from "./state.js";
 import { markHardStop } from "./output-sink.js";
-import { isQuietContext, runQuietlySync } from "./quiet-context.js";
+import {
+  isQuietContext,
+  runLoudlySync,
+  runQuietlySync,
+} from "./quiet-context.js";
 import {
   buildEgoError,
   invokeEgo,
@@ -1678,7 +1682,10 @@ function handleSendError(message, error_code) {
   if (userControlProbeState === "stopped" && userControlStopError) {
     // The cached error may have been built for quiet work; a program that
     // runs into it now is stopped by it all the same.
-    if (!quiet) markHardStop(userControlStopError.message);
+    if (!quiet) {
+      const { message: stopMessage } = userControlStopError;
+      runLoudlySync(() => markHardStop(stopMessage));
+    }
     rejectAllPending(userControlStopError);
     return;
   }
@@ -1735,7 +1742,11 @@ function stopForUserControl(
   quiet = false,
 ): void {
   if (generation !== userControlProbeGeneration) return;
-  userControlStopError = buildEgoErrorFor(errorLike, quiet);
+  // Judged again now: commands of a program may have joined the pending
+  // set while the probe ran, and the stop is theirs too.
+  const stillQuiet =
+    quiet && [...pending.values()].every((entry) => entry.quiet);
+  userControlStopError = buildEgoErrorFor(errorLike, stillQuiet);
   userControlProbeState = "stopped";
   rejectAllPending(userControlStopError);
 }
@@ -1744,7 +1755,7 @@ function stopForUserControl(
 function buildEgoErrorFor(error: unknown, quiet: boolean) {
   return quiet
     ? runQuietlySync(() => buildEgoError(error))
-    : buildEgoError(error);
+    : runLoudlySync(() => buildEgoError(error));
 }
 
 function rejectAllPending(error: Error): void {

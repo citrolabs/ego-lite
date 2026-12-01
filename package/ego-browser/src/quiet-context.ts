@@ -23,6 +23,16 @@ export function runQuietlySync<T>(work: () => T): T {
   }
 }
 
+/**
+ * Run `work` as loud work even when called from a quiet async chain. A
+ * failure reported by a callback can concern requests of several origins;
+ * whoever handles it decides from those requests, not from the context the
+ * callback happened to inherit.
+ */
+export function runLoudlySync<T>(work: () => T): T {
+  return quietWork.exit(work);
+}
+
 export function isQuietContext(): boolean {
   return quietSyncDepth > 0 || quietWork.getStore() === true;
 }

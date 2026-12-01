@@ -1508,6 +1508,62 @@ test("a user-control CDP failure probes the native permission reason before reje
   }
 });
 
+test("a program command refused while a cleanup-started probe runs still records the hard stop", async () => {
+  const { runQuietly } = await import("../dist/src/quiet-context.js");
+  const sink = await import("../dist/src/output-sink.js");
+  const previous = globalThis.ego;
+  let answerProbe;
+  const runtime = {
+    setAgentTaskState() {
+      return new Promise((resolve) => {
+        answerProbe = () =>
+          resolve({
+            error: "microphone",
+            error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+          });
+      });
+    },
+    sendCDPMessage() {
+      queueMicrotask(() => {
+        runtime.onSendCDPMessageError(
+          "The task is under user control.",
+          "EGO_TASK_SPACE_USER_IN_CONTROL",
+        );
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  sink.resetSink();
+  try {
+    // Teardown of the previous program is refused first and starts the probe.
+    const cleanup = runQuietly(() =>
+      browserCdp("Browser.getVersion", {}, undefined, 1000),
+    ).catch((error) => error);
+    await new Promise((resolve) => setImmediate(resolve));
+    // The next program's command is refused while that probe is running.
+    const command = browserCdp("Browser.getVersion", {}, undefined, 1000).catch(
+      (error) => error,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    answerProbe();
+    assert.equal((await cleanup).error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+    assert.equal((await command).error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+    sink.bufferOutput("business output\n");
+    const chunks = [];
+    assert.equal(
+      sink.flushRound({ write: (chunk) => chunks.push(chunk) }, false),
+      true,
+      "the program was hard-stopped",
+    );
+    assert.doesNotMatch(chunks.join(""), /business output/);
+  } finally {
+    sink.resetSink();
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 test("concurrent user-control CDP failures share one permission probe", async () => {
   const previous = globalThis.ego;
   let probes = 0;
