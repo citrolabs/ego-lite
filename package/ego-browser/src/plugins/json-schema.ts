@@ -85,7 +85,19 @@ function visit(
       }
     }
     if (!matched) {
-      issues.push({ path, message: "does not match any allowed shape" });
+      // "url or id": alternatives that only require fields read better as a list.
+      const alternatives = anyOf.every(
+        (option) =>
+          Array.isArray(option.required) && Object.keys(option).length === 1,
+      )
+        ? anyOf.map((option) => option.required!.join(" and "))
+        : undefined;
+      issues.push({
+        path,
+        message: alternatives
+          ? `needs ${alternatives.join(" or ")}`
+          : "does not match any allowed shape",
+      });
       return value;
     }
     // Sibling keywords still apply, to the value with the branch's defaults.
@@ -309,7 +321,7 @@ export function schemaCallExample(
   schema: JsonSchema | undefined,
 ): string {
   const properties = schema?.properties || {};
-  const required = (schema?.required || []).filter((name) =>
+  const required = requiredForExample(schema).filter((name) =>
     Object.hasOwn(properties, name),
   );
   const head = `await page.runPlugin(${JSON.stringify(ref)}`;
@@ -321,9 +333,20 @@ export function schemaCallExample(
   return `${head}, { ${fields.join(", ")} })`;
 }
 
+/**
+ * Required arguments for an example call: `required`, plus the first
+ * alternative of an `anyOf` of requirements (e.g. "url or id" → url).
+ */
+function requiredForExample(schema: JsonSchema | undefined): string[] {
+  const alternative = schema?.anyOf?.find(
+    (option) => Array.isArray(option.required) && option.required.length > 0,
+  );
+  return [...(schema?.required || []), ...(alternative?.required || [])];
+}
+
 /** "limit = 20, lang" style list of optional arguments, or "". */
 export function schemaOptionalArgs(schema: JsonSchema | undefined): string {
-  const required = new Set(schema?.required || []);
+  const required = new Set(requiredForExample(schema));
   return Object.entries(schema?.properties || {})
     .filter(([name]) => !required.has(name))
     .map(([name, property]) =>

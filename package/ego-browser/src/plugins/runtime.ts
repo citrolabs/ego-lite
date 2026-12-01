@@ -99,6 +99,9 @@ export async function runPluginCommand(
     timedOut,
   );
   notePluginUsed(page.spaceId, task.name, id);
+  // Synchronous work (scanning, hashing, waiting for the store lock) can use
+  // up the deadline before its timer fires; never start a command late.
+  if (remaining() <= 0) throw timedOut();
   try {
     return await executeCommand(
       plugin,
@@ -127,7 +130,8 @@ export async function runPluginCommand(
       remaining,
       timedOut,
     ).catch(() => undefined);
-    if (!updated || remaining() <= 0) throw error;
+    if (!updated) throw error;
+    if (remaining() <= 0) throw timedOut();
     plugin = updated;
     return executeCommand(
       plugin,

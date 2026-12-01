@@ -1,7 +1,7 @@
 {
   "id": "x",
   "name": "X",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Read posts, searches, threads and profiles on x.com using the signed-in browser session.",
   "homepage": "https://github.com/citrolabs/ego-plugins/tree/main/plugins/x",
   "engines": {
@@ -351,7 +351,15 @@
             "default": 20,
             "description": "Number of replies to collect; 0 for none."
           }
-        }
+        },
+        "anyOf": [
+          {
+            "required": ["url"]
+          },
+          {
+            "required": ["id"]
+          }
+        ]
       },
       "returns": {
         "type": "object",

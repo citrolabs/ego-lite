@@ -292,6 +292,21 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
     example,
     'await page.runPlugin("x/search", { query: "<query>", tab: "top", limit: 1 })',
   );
+  const eitherSchema = {
+    type: "object",
+    properties: { url: { type: "string" }, id: { type: "string" } },
+    anyOf: [{ required: ["url"] }, { required: ["id"] }],
+  };
+  assert.equal(
+    schemaCallExample("x/post", eitherSchema),
+    'await page.runPlugin("x/post", { url: "<url>" })',
+  );
+  assert.match(
+    formatSchemaIssues(validateJsonSchema(eitherSchema, {}).issues),
+    /\$: needs url or id/,
+  );
+  assert.equal(validateJsonSchema(eitherSchema, { id: "1" }).issues.length, 0);
+
   assert.doesNotThrow(
     () => new Function(`return async (page) => { ${example}; }`),
     "the example is valid JavaScript",
@@ -1224,6 +1239,29 @@ test("a timed-out plugin still releases keys it pressed, but sends nothing new",
     "Input.dispatchKeyEvent:keyUp",
   ]);
   assert.equal(globalThis.__pressError, "TIMEOUT");
+});
+
+test("a command never starts after resolving used up its timeout", async (t) => {
+  const box = sandbox(t);
+  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  // An integrity revocation makes resolution hash the local plugin, which
+  // runs synchronously and here takes longer than the whole timeout.
+  box.revoke("bundled", [{ integrity: "sha256-unrelated", reason: "x" }]);
+  const local = join(box.home, "local", "slowhash");
+  writePlugin(local, {
+    id: "slowhash",
+    version: "1.0.0",
+    body: `export default async () => { globalThis.__lateRan = true; return { items: [], version: "1.0.0" }; };\n`,
+  });
+  writeFileSync(join(local, "notes.md"), "x".repeat(1_900_000));
+  const started = Date.now();
+  await assert.rejects(
+    runPluginCommand(page, task, "slowhash/read", {}, { timeout: 1 }),
+    { code: "TIMEOUT" },
+  );
+  assert.ok(Date.now() - started >= 1, "resolution outlasted the timeout");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(globalThis.__lateRan, undefined);
 });
 
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
