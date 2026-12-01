@@ -84,6 +84,39 @@ export function rewriteProgram(source: string): RewrittenProgram {
     prologueEnd = node.end;
   }
 
+  // `var` is function-scoped, so one inside top-level control flow
+  // (`for (var i = 0; ...)`, a block, an `if`) is a top-level binding too.
+  for (const statement of body) {
+    if (statement.type === "VariableDeclaration") continue;
+    visitNestedVars(statement, null, (node, parent) => {
+      for (const declarator of node.declarations) {
+        hoisted.push(...patternNames(declarator.id));
+      }
+      const loopTarget =
+        (parent?.type === "ForInStatement" ||
+          parent?.type === "ForOfStatement") &&
+        parent.left === node;
+      const assignments = node.declarations
+        .filter((declarator: AnyNode) => declarator.init)
+        .map((declarator: AnyNode) => assignmentSource(source, declarator));
+      const forInit = parent?.type === "ForStatement" && parent.init === node;
+      edits.push({
+        start: node.start,
+        end: node.end,
+        text: loopTarget
+          ? source.slice(
+              node.declarations[0].id.start,
+              node.declarations[0].id.end,
+            )
+          : forInit
+            ? assignments.join(", ")
+            : assignments.length
+              ? `void (${assignments.join(", ")});`
+              : ";",
+      });
+    });
+  }
+
   body.forEach((node, index) => {
     const last = index === body.length - 1;
     switch (node.type) {
@@ -169,6 +202,35 @@ export function rewriteProgram(source: string): RewrittenProgram {
       rewritten.slice(0, edit.start) + edit.text + rewritten.slice(edit.end);
   }
   return { hoisted: [...new Set(hoisted)], body: rewritten };
+}
+
+function assignmentSource(source: string, declarator: AnyNode): string {
+  const target = source.slice(declarator.id.start, declarator.id.end);
+  const init = source.slice(declarator.init.start, declarator.init.end);
+  return declarator.init.type === "SequenceExpression"
+    ? `(${target} = (${init}))`
+    : `(${target} = ${init})`;
+}
+
+/** Call `visit` for every `var` declaration below `node`, outside functions. */
+function visitNestedVars(
+  node: AnyNode,
+  parent: AnyNode | null,
+  visit: (node: AnyNode, parent: AnyNode | null) => void,
+): void {
+  if (!node || typeof node.type !== "string") return;
+  if (/Function|^Class/.test(node.type) || node.type === "StaticBlock") return;
+  if (node.type === "VariableDeclaration") {
+    if (node.kind === "var") visit(node, parent);
+    return;
+  }
+  for (const value of Object.values(node)) {
+    if (Array.isArray(value)) {
+      for (const child of value) visitNestedVars(child, node, visit);
+    } else if (value && typeof value === "object") {
+      visitNestedVars(value as AnyNode, node, visit);
+    }
+  }
 }
 
 function patternNames(pattern: AnyNode, out: string[] = []): string[] {

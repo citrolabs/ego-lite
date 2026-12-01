@@ -355,6 +355,34 @@ test("a program that blocks past its deadline is reported late, not successful",
   assert.equal(envelope.error.code, "EGO_RUN_DEADLINE");
 });
 
+test("var declarations inside top-level control flow persist like other top-level bindings", async () => {
+  const rewritten = rewriteProgram(
+    [
+      "for (var counter = 0, step = 1; counter < 3; counter += step) {}",
+      "for (var key in { a: 1 }) {}",
+      "for (var [first] of [[7]]) {}",
+      "if (true) { var inBlock = (1, 5); var later; }",
+      "function untouched() { var local = 1; return local; }",
+      "[counter, key, first, inBlock, later, untouched()]",
+    ].join("\n"),
+  );
+  for (const name of ["counter", "step", "key", "first", "inBlock", "later"]) {
+    assert.ok(rewritten.hoisted.includes(name), name);
+  }
+  assert.ok(!rewritten.hoisted.includes("local"));
+  assert.match(rewritten.body, /for \(\(counter = 0\), \(step = 1\);/);
+  assert.match(rewritten.body, /var local = 1/);
+  const cell = wrapProgram(rewritten, {
+    requestId: "vars",
+    timeoutMs: 1_000,
+    spillDir: "/s",
+    inlineLimit: 1_000_000,
+  });
+  const envelope = await runCell(cell, "vars");
+  assert.equal(envelope.ok, true, envelope.error?.message);
+  assert.deepEqual(envelope.value, [3, "a", 7, 5, null, 1]);
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.

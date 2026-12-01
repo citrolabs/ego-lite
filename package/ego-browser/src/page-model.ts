@@ -1540,9 +1540,11 @@ class TaskSpace {
     // Once control is handed over, the program's end can no longer disable
     // its file chooser interception or restore its probes: the browser
     // refuses the commands, which would read as a hard stop and discard this
-    // round's output. Release them while the space is still the agent's.
-    await releaseProgramInterceptions();
+    // round's output. Release them while the space is still the agent's, and
+    // inside the gate, so an action still running keeps its guard until it
+    // is done.
     await this.#services.gate.withSpace(this.spaceId, async () => {
+      await releaseProgramInterceptions();
       await this.#reconcilePages();
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
@@ -1565,9 +1567,9 @@ class TaskSpace {
       );
     }
     this[touchRoundToken]();
-    // As in handOff: finishing gives the space up.
-    await releaseProgramInterceptions();
     return this.#services.gate.withSpace(this.spaceId, async () => {
+      // As in handOff: finishing gives the space up.
+      await releaseProgramInterceptions();
       const { ledger, tabs } = await this.#reconcilePages();
       const keepLabels =
         options.keep === "all"
