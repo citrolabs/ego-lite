@@ -1873,6 +1873,53 @@ test("a command that returns while holding input has it released first", async (
   assert.deepEqual(sent, ["keyDown", "keyUp"], "released before returning");
 });
 
+test("work a command left running cannot use the browser after it returns", async (t) => {
+  const box = sandbox(t);
+  const calls = [];
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    async evaluate() {
+      calls.push("evaluate");
+      return 1;
+    }
+  }
+  box.publish("bundled", {
+    id: "leftover",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      setTimeout(() => {
+        page.evaluate("1").catch((error) => { globalThis.__leftoverError = error.code; });
+      }, 30);
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await runPluginCommand(new Page(), task, "leftover/read");
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual(calls, []);
+  assert.equal(globalThis.__leftoverError, "PLUGIN_BROKEN");
+});
+
+test("a downloaded bundle with files outside the bundle rules is rejected", async (t) => {
+  const box = sandbox(t);
+  const source = join(box.root, "third", "acme.csv");
+  writePlugin(source, { id: "acme.csv", version: "1.0.0" });
+  const bundle = bundleFromDirectory(source);
+  bundle.files["config.csv"] = "a,b\n";
+  const server = createServer((request, response) => {
+    response.end(JSON.stringify(bundle));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  await assert.rejects(
+    installPlugin(`http://127.0.0.1:${server.address().port}/acme.json`, {
+      allowThirdParty: true,
+    }),
+    { code: "PLUGIN_INSTALL_FAILED", message: /config\.csv/ },
+  );
+  assert.equal(readLock().plugins["acme.csv"], undefined);
+});
+
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const calls = [];

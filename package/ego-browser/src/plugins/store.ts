@@ -801,6 +801,27 @@ export function scanLocalPlugins(): LocalPluginScan {
 // Bundles from directories, URLs and Git
 
 const SKIPPED_NAMES = new Set(["node_modules", ".git", "test", "tests"]);
+const BUNDLE_FILE = /\.(m?js|json|md|txt)$/;
+
+/**
+ * Whether a bundle path is one a plugin bundle contains. The same rule
+ * selects files from a directory and checks downloaded bundles, so an
+ * installed bundle always re-hashes to its recorded integrity.
+ */
+function isBundlePath(name: string): boolean {
+  const parts = name.split("/");
+  return (
+    name !== MANIFEST_FILE &&
+    BUNDLE_FILE.test(name) &&
+    parts.every(
+      (part) =>
+        part !== "" &&
+        part !== ".." &&
+        !part.startsWith(".") &&
+        !SKIPPED_NAMES.has(part),
+    )
+  );
+}
 
 export function bundleFromDirectory(dir: string): PluginBundle {
   const manifestPath = join(dir, MANIFEST_FILE);
@@ -823,8 +844,7 @@ export function bundleFromDirectory(dir: string): PluginBundle {
       }
       if (!entry.isFile()) continue;
       const name = relative(dir, path).split(sep).join("/");
-      if (name === MANIFEST_FILE) continue;
-      if (!/\.(m?js|json|md|txt)$/.test(name)) continue;
+      if (!isBundlePath(name)) continue;
       total += statSync(path).size;
       if (total > MAX_BUNDLE_BYTES) {
         throw new Error(`${dir} is larger than ${MAX_BUNDLE_BYTES} bytes`);
@@ -852,6 +872,13 @@ function parseBundle(text: string, source: string): PluginBundle {
     throw new Error(`${source} is not a plugin bundle (format 1)`);
   }
   validateManifest(bundle.manifest, source);
+  for (const [name, content] of Object.entries(bundle.files)) {
+    if (!isBundlePath(name) || typeof content !== "string") {
+      throw new Error(
+        `${source}: ${JSON.stringify(name)} is not a file a plugin bundle may contain (.js, .mjs, .json, .md, .txt outside hidden and test directories)`,
+      );
+    }
+  }
   for (const [name, command] of Object.entries(bundle.manifest.commands)) {
     if (typeof bundle.files[command.entry] !== "string") {
       throw new Error(

@@ -511,6 +511,12 @@ async function executeCommand(
   if (plugin.source !== "local") markInstalledDirUsed(plugin.dir);
   const roundConsole = createRoundConsole();
   const controller = new AbortController();
+  const finished = () =>
+    new PluginError(
+      "PLUGIN_BROKEN",
+      "the command already returned; work it left running may not use the browser",
+      { plugin: ref },
+    );
   const cancelled = () =>
     new PluginError(
       "TIMEOUT",
@@ -626,13 +632,13 @@ async function executeCommand(
         );
       }
     }
-    // A plugin that returns while still holding input (a release scheduled
-    // for later) is cancelled and its input released now: its timers are
-    // unref'd in the finally below and the process may exit before they fire.
-    if (heldInputEntries(controller.signal).length > 0) {
-      controller.abort(cancelled());
-      await releaseHeldInput(controller.signal);
-    }
+    // A command that returned is over: work it left behind (timers, nested
+    // runs) must not act on the browser while the caller continues. Its
+    // input is released now, before its timers are unref'd below and the
+    // process may exit.
+    controller.abort(finished());
+    await releaseHeldInput(controller.signal);
+    await Promise.allSettled([...liveness.childCleanups]);
   } catch (error) {
     // After a timeout the plugin's code may still be running; every further
     // Page or TaskSpace call it makes now fails instead of acting.
@@ -836,7 +842,15 @@ function abortGuard(signal: AbortSignal, error: () => Error) {
   };
   const guardFunction = (fn: (...args: unknown[]) => unknown, self?: object) =>
     function guarded(this: unknown, ...args: unknown[]) {
-      if (signal.aborted) throw error();
+      if (signal.aborted) {
+        // The abort reason says why (timed out, already returned). Async
+        // methods reject, so .catch() on the call still sees it.
+        const reason = signal.reason instanceof Error ? signal.reason : error();
+        if (fn.constructor?.name === "AsyncFunction") {
+          return Promise.reject(reason);
+        }
+        throw reason;
+      }
       const result = fn.apply(self ?? this, args);
       return result instanceof Promise ? result.then(wrap) : wrap(result);
     };
