@@ -6336,6 +6336,31 @@ test("raw CDP input drops the cached activation like the input helpers", async (
   });
 });
 
+test("a new program arms its guard only after the previous scope was torn down", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload-guard");
+    await page.click("#open-upload");
+    const kinds = () =>
+      fixture.calls
+        .map(([kind]) => kind)
+        .filter(
+          (kind) =>
+            kind === "prepareFileChooser" || kind === "disposeFileChooser",
+        );
+    assert.deepEqual(kinds(), ["prepareFileChooser"]);
+
+    // The host starts the next program without waiting for teardown.
+    beginProgram();
+    await page.click("#open-upload");
+    assert.deepEqual(
+      kinds(),
+      ["prepareFileChooser", "disposeFileChooser", "prepareFileChooser"],
+      "the old interception is disabled before the new one is armed",
+    );
+  });
+});
+
 test("releaseProgramInterceptions disposes guards and probes and keeps the program open", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");

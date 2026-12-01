@@ -214,3 +214,26 @@ test("a timed-out refresh is aborted and its late cache writes are ignored", asy
     '[7 "" unknown (round status deadline reached, check listTaskSpaces())]\n',
   );
 });
+
+test("a refresh that outlives a reset writes nothing into the next round", async () => {
+  resetRoundStatus();
+  let answerOld;
+  touchRoundSpace(
+    7,
+    "old round",
+    () =>
+      new Promise((resolve) => {
+        answerOld = resolve;
+      }),
+  );
+  const oldRefresh = refreshRoundStatus(5_000);
+  // The host starts the next program before the old refresh has an answer.
+  resetRoundStatus();
+  touchRoundSpace(7, "new round");
+  recordRoundSpaceStatus(7, { state: "ready", pages: [page("p1", "Home")] });
+  answerOld({ state: "user_control", pages: null });
+  await oldRefresh;
+  assert.match(line(), /"new round" ready: p1/);
+  assert.doesNotMatch(line(), /user_control|unknown/);
+  resetRoundStatus();
+});

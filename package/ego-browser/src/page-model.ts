@@ -731,7 +731,7 @@ function invalidateActivation(): void {
 export function beginProgram(): void {
   const stale = programScope;
   programScope = newProgramScope();
-  void disposeProgramScope(stale);
+  void queueScopeTeardown(stale);
 }
 
 /**
@@ -742,7 +742,7 @@ export function beginProgram(): void {
 export async function endProgram(): Promise<void> {
   const scope = programScope;
   programScope = newProgramScope();
-  await disposeProgramScope(scope);
+  await queueScopeTeardown(scope);
 }
 
 /**
@@ -758,7 +758,18 @@ export function releaseProgramInterceptions(): Promise<void> | null {
     programScope.probeRestorers.size === 0
   )
     return null;
-  return disposeProgramScope(programScope);
+  return queueScopeTeardown(programScope);
+}
+
+// Teardowns run one after another, and arming waits for them: disabling an
+// old interception after a new guard was armed on the same session would
+// leave that guard believing it is active while the browser no longer
+// intercepts.
+let scopeTeardown: Promise<void> = Promise.resolve();
+
+function queueScopeTeardown(scope: ProgramScope): Promise<void> {
+  scopeTeardown = scopeTeardown.then(() => disposeProgramScope(scope));
+  return scopeTeardown;
 }
 
 async function disposeProgramScope(scope: ProgramScope): Promise<void> {
@@ -4310,6 +4321,7 @@ class Page {
   async #programFileChooserGuard(
     sessionId: string,
   ): Promise<FileChooserInterception> {
+    await scopeTeardown;
     let guard = programScope.fileChooserGuards.get(sessionId);
     if (guard?.active()) return guard;
     // The runtime drops a guard on its own when its timer expires or the
@@ -4342,6 +4354,7 @@ class Page {
 
   /** Install the file-input probe once per document; true when it is live. */
   async #ensureFileInputProbe(sessionId: string): Promise<boolean> {
+    await scopeTeardown;
     const epoch = this.#services.documentEpoch?.(sessionId) ?? -1;
     if (epoch >= 0 && fileInputProbes.get(sessionId) === epoch) {
       return true;
