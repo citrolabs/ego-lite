@@ -79,3 +79,35 @@ test("an uncaught SDK error explains an unverified space and preserves the error
     '[7 "research" unknown (status not verified before exit, check listTaskSpaces())]\n',
   );
 });
+
+test("a teardown refusal that arrives after the next program began does not stop that program", async () => {
+  const { flushRound, withHardStopsSuppressed } =
+    await import("../dist/src/output-sink.js");
+  resetSink();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  // The previous program's teardown: its command is refused late.
+  const teardown = withHardStopsSuppressed(async () => {
+    await gate;
+    markHardStop("the user controls this task space");
+  });
+
+  // The host stopped waiting and began the next program.
+  resetSink();
+  bufferOutput("next program output\n");
+  release();
+  await teardown;
+  const chunks = [];
+  const sink = { write: (chunk) => chunks.push(chunk) };
+  assert.equal(flushRound(sink, false), false);
+  assert.equal(chunks.join(""), "next program output\n");
+
+  // The next program's own hard stop still counts.
+  bufferOutput("business output\n");
+  markHardStop("stopped for real");
+  chunks.length = 0;
+  assert.equal(flushRound(sink, false), true);
+  assert.equal(chunks.join(""), "stopped for real\n");
+});

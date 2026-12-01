@@ -1,4 +1,6 @@
 import { state } from "./state.js";
+import { markHardStop } from "./output-sink.js";
+import { isQuietContext, runQuietlySync } from "./quiet-context.js";
 import {
   buildEgoError,
   invokeEgo,
@@ -642,9 +644,13 @@ function rawCdp(
           : new CdpRequestTimeoutError(method, timeoutMs, sessionId),
       );
     }, timeoutMs);
+    // Whether this request belongs to quiet work (see quiet-context): a
+    // refusal of it must not become a hard stop.
+    const quiet = isQuietContext();
     pending.set(id, {
       method,
       sessionId,
+      quiet,
       resolve: (response) => {
         clearTimeout(timer);
         resolve(response);
@@ -659,7 +665,7 @@ function rawCdp(
     } catch (error) {
       clearTimeout(timer);
       pending.delete(id);
-      reject(buildEgoError(error));
+      reject(buildEgoErrorFor(error, quiet));
     }
   });
 }
@@ -1661,12 +1667,18 @@ function recordNetworkEvent(targetId: string, target, data): void {
 // calls may do so on newer ego lite builds.
 function handleSendError(message, error_code) {
   if (pending.size === 0) return;
+  // The callback names no request. When everything waiting is quiet work,
+  // the refusal is that work's and no program's hard stop.
+  const quiet = [...pending.values()].every((entry) => entry.quiet);
 
   if (error_code !== "EGO_TASK_SPACE_USER_IN_CONTROL") {
-    rejectAllPending(buildEgoError({ error: message, error_code }));
+    rejectAllPending(buildEgoErrorFor({ error: message, error_code }, quiet));
     return;
   }
   if (userControlProbeState === "stopped" && userControlStopError) {
+    // The cached error may have been built for quiet work; a program that
+    // runs into it now is stopped by it all the same.
+    if (!quiet) markHardStop(userControlStopError.message);
     rejectAllPending(userControlStopError);
     return;
   }
@@ -1674,18 +1686,19 @@ function handleSendError(message, error_code) {
 
   userControlProbeState = "probing";
   const generation = ++userControlProbeGeneration;
-  void probeUserControlReason(message, error_code, generation);
+  void probeUserControlReason(message, error_code, generation, quiet);
 }
 
 async function probeUserControlReason(
   message: string,
   error_code: string,
   generation: number,
+  quiet = false,
 ): Promise<void> {
   const fallback = { error: message, error_code };
   const runtime = browserEgo();
   if (typeof runtime.setAgentTaskState !== "function") {
-    stopForUserControl(fallback, generation);
+    stopForUserControl(fallback, generation, quiet);
     return;
   }
 
@@ -1693,11 +1706,11 @@ async function probeUserControlReason(
     const result = await runtime.setAgentTaskState("Waiting for the user");
     if (generation !== userControlProbeGeneration) return;
     if (isEgoUserControlError(result)) {
-      stopForUserControl(result, generation);
+      stopForUserControl(result, generation, quiet);
       return;
     }
     if (result && typeof result === "object" && "error" in result) {
-      stopForUserControl(fallback, generation);
+      stopForUserControl(fallback, generation, quiet);
       return;
     }
 
@@ -1711,15 +1724,27 @@ async function probeUserControlReason(
     stopForUserControl(
       isEgoUserControlError(error) ? error : fallback,
       generation,
+      quiet,
     );
   }
 }
 
-function stopForUserControl(errorLike: unknown, generation: number): void {
+function stopForUserControl(
+  errorLike: unknown,
+  generation: number,
+  quiet = false,
+): void {
   if (generation !== userControlProbeGeneration) return;
-  userControlStopError = buildEgoError(errorLike);
+  userControlStopError = buildEgoErrorFor(errorLike, quiet);
   userControlProbeState = "stopped";
   rejectAllPending(userControlStopError);
+}
+
+/** Build an ego error; for quiet work it is not recorded as a hard stop. */
+function buildEgoErrorFor(error: unknown, quiet: boolean) {
+  return quiet
+    ? runQuietlySync(() => buildEgoError(error))
+    : buildEgoError(error);
 }
 
 function rejectAllPending(error: Error): void {

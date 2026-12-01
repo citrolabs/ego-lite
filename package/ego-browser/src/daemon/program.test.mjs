@@ -556,6 +556,19 @@ test("removing a function declaration does not join the statements around it", a
   assert.deepEqual(envelope.value, ["a", "b"]);
 });
 
+test("the wrapper declares nothing but the program's own names at the top of the cell", () => {
+  const cell = wrapProgram(rewriteProgram("const a = 1;\na"), {
+    requestId: "scope",
+    timeoutMs: 1_000,
+    spillDir: "/s",
+    inlineLimit: 1_000,
+  });
+  // Everything after the `var` header sits inside the awaited wrapper.
+  const afterHeader = cell.replace(/^var a;\n/, "");
+  assert.ok(afterHeader.startsWith("await (async () => {"));
+  assert.ok(afterHeader.trimEnd().endsWith("})();"), afterHeader.slice(-40));
+});
+
 test("a program with top-level destructuring runs and keeps its bindings", async () => {
   // The REPL header declares the bound names (`var a, c, d, rest;`), never
   // the pattern; the body assigns through the original pattern.

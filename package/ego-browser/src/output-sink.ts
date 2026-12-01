@@ -1,6 +1,7 @@
 import { writeSync } from "node:fs";
 
 import { formatCliLogValue } from "./format.js";
+import { isQuietContext, runQuietly } from "./quiet-context.js";
 import {
   consumeUnhandledPageNotices,
   resetPageNotices,
@@ -62,7 +63,7 @@ export function createRoundConsole(
  * the guidance exactly once.
  */
 export function markHardStop(message: string): void {
-  if (hardStopsSuppressed > 0) return;
+  if (hardStopsSuppressed > 0 || isQuietContext()) return;
   if (hardStopMessage === null) {
     hardStopMessage = message;
   }
@@ -126,14 +127,23 @@ export function flushRound(stream: WritableLike, thrown: boolean): boolean {
  */
 export async function finalizeRoundStatus(): Promise<void> {
   if (hardStopMessage !== null) return;
-  // A host that keeps the context alive may start the next program while
-  // this refresh is still running. resetSink() then starts a new sink
-  // generation with nothing suppressed, and this refresh must not hand its
-  // suppression on to that program or undo it when it returns.
+  await suppressingHardStops(() => refreshRoundStatus());
+}
+
+/**
+ * Two layers, because a refusal can surface in two ways. Errors raised in
+ * the work's own async chain are recognized by the quiet context, which
+ * follows the work even when it outlives its program. Errors raised from a
+ * native callback carry no such context, so until the sink is reset for the
+ * next program every hard stop is ignored: the script has settled, and
+ * nothing that happens now may replace its output. The reset ends that
+ * window, so the next program's own hard stops count again.
+ */
+async function suppressingHardStops<T>(work: () => Promise<T>): Promise<T> {
   const generation = sinkGeneration;
   hardStopsSuppressed += 1;
   try {
-    await refreshRoundStatus();
+    return await runQuietly(work);
   } finally {
     if (generation === sinkGeneration) hardStopsSuppressed -= 1;
   }
@@ -147,13 +157,7 @@ export async function finalizeRoundStatus(): Promise<void> {
 export async function withHardStopsSuppressed<T>(
   work: () => Promise<T>,
 ): Promise<T> {
-  const generation = sinkGeneration;
-  hardStopsSuppressed += 1;
-  try {
-    return await work();
-  } finally {
-    if (generation === sinkGeneration) hardStopsSuppressed -= 1;
-  }
+  return suppressingHardStops(work);
 }
 
 /** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */

@@ -373,6 +373,31 @@ export function wrapProgram(
   const spillBase =
     options.requestId.replace(/[^A-Za-z0-9_-]/g, "_") || "result";
   return `${header}await (async () => {
+  // Helpers are declared inside the wrapper: at the top of the cell they
+  // would be REPL globals and overwrite a variable of the same name that an
+  // earlier program persisted.
+function ${P}replacer() {
+  // The objects on the path from the root to the value being visited: only
+  // a value that contains itself is circular, not one referenced twice.
+  const ancestors = [];
+  return function (key, value) {
+    if (typeof value === "bigint") return value.toString() + "n";
+    if (typeof value === "function") return "[Function " + (value.name || "anonymous") + "]";
+    if (typeof value === "symbol") return value.toString();
+    if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };
+    if (value && typeof value === "object") {
+      while (ancestors.length && ancestors[ancestors.length - 1] !== this) ancestors.pop();
+      if (ancestors.includes(value)) return "[Circular]";
+      ancestors.push(value);
+      if (typeof value.label === "string" && typeof value.goto === "function") return { "$page": value.label };
+      if (typeof value.spaceId !== "undefined" && typeof value.finish === "function") return { "$taskSpace": value.spaceId, name: value.name };
+    }
+    return value;
+  };
+}
+function ${P}inspect(value) {
+  try { return JSON.stringify(value, ${P}replacer()) ?? String(value); } catch { return String(value); }
+}
   const ${P}s = { t0: performance.now(), timeoutMs: ${options.timeoutMs}, spillDir: ${JSON.stringify(options.spillDir)}, inlineLimit: ${options.inlineLimit}, logs: [] };
   const ${P}exit = process.exit, ${P}console = globalThis.console, ${P}flush = globalThis.__egoBrowserFlushRound;
   const ${P}sink = { write: (chunk) => { ${P}s.logs.push(String(chunk)); return true; } };
@@ -436,28 +461,6 @@ ${program.body}
     process.stdout.write(${marker} + json + "\\n");
   }
 })();
-function ${P}replacer() {
-  // The objects on the path from the root to the value being visited: only
-  // a value that contains itself is circular, not one referenced twice.
-  const ancestors = [];
-  return function (key, value) {
-    if (typeof value === "bigint") return value.toString() + "n";
-    if (typeof value === "function") return "[Function " + (value.name || "anonymous") + "]";
-    if (typeof value === "symbol") return value.toString();
-    if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };
-    if (value && typeof value === "object") {
-      while (ancestors.length && ancestors[ancestors.length - 1] !== this) ancestors.pop();
-      if (ancestors.includes(value)) return "[Circular]";
-      ancestors.push(value);
-      if (typeof value.label === "string" && typeof value.goto === "function") return { "$page": value.label };
-      if (typeof value.spaceId !== "undefined" && typeof value.finish === "function") return { "$taskSpace": value.spaceId, name: value.name };
-    }
-    return value;
-  };
-}
-function ${P}inspect(value) {
-  try { return JSON.stringify(value, ${P}replacer()) ?? String(value); } catch { return String(value); }
-}
 `;
 }
 
