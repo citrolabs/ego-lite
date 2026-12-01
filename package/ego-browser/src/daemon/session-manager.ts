@@ -53,6 +53,12 @@ class Session {
   rebuilt = 0;
   /** Why the next program will get a fresh context. */
   pendingReason: string | null = "new session";
+  /**
+   * Set when a REPL opens and cleared by the first program that runs in it,
+   * so that program reports the fresh context even when the REPL was started
+   * on behalf of an earlier request whose deadline passed meanwhile.
+   */
+  freshContext: { reason: string | null } | null = null;
   busy = false;
   queued = 0;
   /** Set by close(): queued programs must fail instead of reopening a REPL. */
@@ -196,11 +202,7 @@ export class SessionManager {
             `the ${timeoutMs} ms deadline passed while waiting ${queueMs} ms for session ${session.id}; the program did not start`,
           );
         }
-        let fresh = false;
-        let rebuiltReason: string | undefined;
         if (!session.connection) {
-          fresh = true;
-          rebuiltReason = session.pendingReason ?? undefined;
           await this.#openWithin(session, timeoutMs - (this.#now() - queuedAt));
           // The client may have left while the REPL started; the program must
           // not run unseen. The REPL stays for the next program.
@@ -231,6 +233,10 @@ export class SessionManager {
           spillDir: this.#options.spillDir,
           inlineLimit: this.#options.inlineLimit,
         });
+        const freshContext = session.freshContext;
+        session.freshContext = null;
+        const fresh = freshContext !== null;
+        const rebuiltReason = freshContext?.reason ?? undefined;
         const started = this.#now();
         let outcome;
         try {
@@ -394,6 +400,7 @@ export class SessionManager {
       }
     });
     if (session.pendingReason !== "new session") session.rebuilt += 1;
+    session.freshContext = { reason: session.pendingReason };
     session.connection = connection;
     session.pendingReason = null;
     this.#log(

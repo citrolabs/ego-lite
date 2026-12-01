@@ -291,6 +291,17 @@ function wrapInvalidating(
       clearPreferredTarget();
     };
     ego[name] = function (...args: unknown[]) {
+      // As in wrapUseTaskSpace: the sessions are about to be forgotten, so
+      // the program's file chooser guards are released while reachable.
+      const releasing = releaseProgramInterceptions();
+      if (releasing) {
+        return releasing
+          .then(() => original.apply(this, args))
+          .then((value) => {
+            after();
+            return value;
+          });
+      }
       const result = original.apply(this, args);
       if (result && typeof result.then === "function") {
         return result.then((value) => {

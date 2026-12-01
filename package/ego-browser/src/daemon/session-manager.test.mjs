@@ -347,6 +347,32 @@ test("a program whose client disconnected while its REPL started is skipped", as
   assert.equal(transports.length, 1, "req-2 runs in the REPL req-1 started");
 });
 
+test("a REPL that finished starting between requests still reports a fresh context", async () => {
+  const { sessions, transports } = manager({
+    behavior: { startupDelayMs: 1200 },
+  });
+  await assert.rejects(
+    sessions.exec(
+      { cmd: "exec", session: "s", program: "1", timeoutMs: 1000 },
+      "req-1",
+    ),
+    (error) => error.code === "EGO_RUN_DEADLINE",
+  );
+  // The start req-1 began completes before req-2 arrives.
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const next = await sessions.exec(
+    { cmd: "exec", session: "s", program: "2" },
+    "req-2",
+  );
+  assert.equal(transports.length, 1);
+  assert.equal(next.session.fresh, true, "the first program in the new REPL");
+  const later = await sessions.exec(
+    { cmd: "exec", session: "s", program: "3" },
+    "req-3",
+  );
+  assert.equal(later.session.fresh, false);
+});
+
 test("closing a session while its REPL starts kills the REPL once it is up", async () => {
   const { sessions, transports } = manager({
     behavior: { startupDelayMs: 100 },

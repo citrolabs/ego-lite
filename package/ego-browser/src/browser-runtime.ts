@@ -91,8 +91,17 @@ const frameSessionCache = new Map<
 // does not answer input or animation-frame waits.
 let pageTargetsCreated = 0;
 
+// Activations made outside the Page model (the compatibility `switchTab`
+// helper), which change the foreground tab without creating a target.
+let foregroundChanges = 0;
+
 export function foregroundEpoch(): number {
-  return pageTargetsCreated;
+  return pageTargetsCreated + foregroundChanges;
+}
+
+/** Record that something other than the Page model activated a tab. */
+export function noteForegroundChange(): void {
+  foregroundChanges += 1;
 }
 
 export function invalidateFrameDiscovery() {

@@ -2506,6 +2506,13 @@ test("the runtime response timeout defaults to 15 s and honors a test override",
   }
 });
 
+test("an activation outside the Page model advances the foreground epoch", async () => {
+  const runtime = await import("../dist/src/browser-runtime.js");
+  const before = runtime.foregroundEpoch();
+  runtime.noteForegroundChange();
+  assert.equal(runtime.foregroundEpoch(), before + 1);
+});
+
 test("frame discovery is cached until a frame event, including a navigation start", async () => {
   const previous = globalThis.ego;
   let frameTreeReads = 0;
