@@ -1182,6 +1182,50 @@ test("an action already in progress sends no input after the plugin times out", 
   assert.equal(globalThis.__clickError, "TIMEOUT");
 });
 
+test("a timed-out plugin still releases keys it pressed, but sends nothing new", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const sent = [];
+  const previous = state.cdpOverride;
+  state.cdpOverride = async (method, params) => {
+    sent.push(`${method}:${params.type}`);
+    return {};
+  };
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    // Like keyboard.press("Control+A", { delay }): down, wait, up.
+    async press() {
+      await browserCdp("Input.dispatchKeyEvent", { type: "keyDown" }, "S1");
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      await browserCdp("Input.dispatchKeyEvent", { type: "keyUp" }, "S1");
+      await browserCdp("Input.dispatchKeyEvent", { type: "keyDown" }, "S1");
+    }
+  }
+  box.publish("bundled", {
+    id: "presser",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      try { await page.press("a"); } catch (error) { globalThis.__pressError = error.code; }
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "presser/read", {}, { timeout: 30 }),
+    { code: "TIMEOUT" },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(sent, [
+    "Input.dispatchKeyEvent:keyDown",
+    "Input.dispatchKeyEvent:keyUp",
+  ]);
+  assert.equal(globalThis.__pressError, "TIMEOUT");
+});
+
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const calls = [];

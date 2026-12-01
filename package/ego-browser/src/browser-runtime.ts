@@ -516,6 +516,23 @@ export function subscribePageEvents(
   };
 }
 
+/**
+ * Events that release input already pressed: key-up, mouse button release,
+ * touch end/cancel. A cancelled site plugin may still send these (its
+ * cleanup), so no key or button stays held for later actions; every other
+ * command from it is rejected.
+ */
+function isInputRelease(method: string, params: any): boolean {
+  const type = params?.type;
+  return (
+    (method === "Input.dispatchKeyEvent" && type === "keyUp") ||
+    (method === "Input.dispatchMouseEvent" && type === "mouseReleased") ||
+    (method === "Input.dispatchTouchEvent" &&
+      (type === "touchEnd" || type === "touchCancel")) ||
+    (method === "Input.dispatchDragEvent" && type === "dragCancel")
+  );
+}
+
 function rawCdp(
   method,
   params: any = {},
@@ -523,7 +540,7 @@ function rawCdp(
   timeoutMs = responseTimeoutMs(),
 ) {
   try {
-    throwIfAmbientAborted();
+    if (!isInputRelease(method, params)) throwIfAmbientAborted();
   } catch (error) {
     return Promise.reject(error);
   }
@@ -581,7 +598,7 @@ export async function browserCdp(
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
 ) {
-  throwIfAmbientAborted();
+  if (!isInputRelease(method, params)) throwIfAmbientAborted();
   // Test mock: cdpOverride bypasses everything including session injection.
   // Include the effective timeout so tests can verify timing contracts without
   // waiting for a real CDP deadline.
