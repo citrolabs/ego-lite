@@ -73,3 +73,38 @@ export function throwIfAmbientAborted(): void {
   const signal = ambientAbort.getStore();
   if (signal?.aborted) throw signal.reason;
 }
+
+const inputResets = new WeakMap<AbortSignal, Set<() => void>>();
+
+/**
+ * Register how to forget input state (pressed keys, mouse buttons) that a
+ * controller recorded for code running under an ambient abort signal. When
+ * that code is cancelled, its held input is released through CDP and these
+ * resets run, so the controller does not keep reporting a released key.
+ */
+export function onAmbientInputPressed(reset: () => void): void {
+  const signal = ambientAbort.getStore();
+  if (!signal) return;
+  // Recorded after cleanup already ran: forget it right away.
+  if (signal.aborted) {
+    reset();
+    return;
+  }
+  let resets = inputResets.get(signal);
+  if (!resets) inputResets.set(signal, (resets = new Set()));
+  resets.add(reset);
+}
+
+/** Run and forget the input resets registered under `signal`. */
+export function resetAmbientInput(signal: AbortSignal): void {
+  const resets = inputResets.get(signal);
+  if (!resets) return;
+  inputResets.delete(signal);
+  for (const reset of resets) {
+    try {
+      reset();
+    } catch {
+      // A failed reset leaves only stale state, as before.
+    }
+  }
+}

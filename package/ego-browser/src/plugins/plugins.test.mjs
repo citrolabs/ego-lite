@@ -1268,6 +1268,58 @@ test("a command never starts after resolving used up its timeout", async (t) => 
   assert.equal(globalThis.__lateRan, undefined);
 });
 
+test("after a timeout the real keyboard controller no longer holds the released modifier", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const { PageKeyboardController } =
+    await import("../../dist/src/driver/page-keyboard.js");
+  const sent = [];
+  const previous = state.cdpOverride;
+  state.cdpOverride = async (method, params) => {
+    sent.push({ method, ...params });
+    return {};
+  };
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  const keyboard = new PageKeyboardController(
+    {
+      cdp: browserCdp,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      withTemporaryClipboardText: (_content, action) => action(),
+      platform: "linux",
+    },
+    (operation) => operation("S1"),
+  );
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    keyboard = keyboard;
+  }
+  box.publish("bundled", {
+    id: "holder",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      await page.keyboard.press("Control", { delay: 400 }).catch(() => {});
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "holder/read", {}, { timeout: 30 }),
+    { code: "TIMEOUT" },
+  );
+  assert.ok(
+    sent.some((event) => event.type === "keyUp" && event.key === "Control"),
+    "Control was released",
+  );
+  assert.equal(keyboard.modifierMask(), 0);
+  sent.length = 0;
+  await keyboard.press("a");
+  const down = sent.find((event) => event.type === "keyDown");
+  assert.equal(down.modifiers, 0, "a plain press sends no Ctrl");
+});
+
 test("a nested plugin call stops when the outer plugin times out", async (t) => {
   const box = sandbox(t);
   const calls = [];

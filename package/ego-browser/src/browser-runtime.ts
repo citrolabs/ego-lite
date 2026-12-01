@@ -1,4 +1,8 @@
-import { ambientAbortSignal, throwIfAmbientAborted } from "./plugin-hooks.js";
+import {
+  ambientAbortSignal,
+  resetAmbientInput,
+  throwIfAmbientAborted,
+} from "./plugin-hooks.js";
 import { state } from "./state.js";
 import {
   buildEgoError,
@@ -603,6 +607,9 @@ function trackHeldInput(method: string, params: any, sessionId?: string) {
  * never rejects.
  */
 export async function releaseHeldInput(signal: AbortSignal): Promise<void> {
+  // The SDK's keyboard and mouse controllers forget what they recorded as
+  // pressed, so their next action does not carry a released modifier.
+  resetAmbientInput(signal);
   const held = heldInput.get(signal);
   if (!held || held.size === 0) return;
   const pending = [...held.values()];

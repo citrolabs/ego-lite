@@ -1,7 +1,11 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 
-import { notifyPageTouched, pluginRunner } from "./plugin-hooks.js";
+import {
+  notifyPageTouched,
+  onAmbientInputPressed,
+  pluginRunner,
+} from "./plugin-hooks.js";
 import {
   browserCdp,
   browserEgo,
@@ -793,6 +797,10 @@ class PageMouse {
     );
     this.#buttons = nextButtons;
     this.#lastButton = button;
+    onAmbientInputPressed(() => {
+      this.#buttons = 0;
+      this.#lastButton = "none";
+    });
   }
 
   async up(options: PageMouseButtonOptions = {}): Promise<void> {
