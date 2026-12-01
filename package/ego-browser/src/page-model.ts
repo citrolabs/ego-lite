@@ -93,6 +93,7 @@ import {
   withSpace as defaultWithSpace,
   type PageExecutionContext,
   type WithPageOptions,
+  type WithSpaceOptions,
 } from "./native-gate.js";
 import {
   PageLedgerStore,
@@ -112,6 +113,7 @@ import {
 } from "./snapshot-result.js";
 import {
   clearSpacePageNotices,
+  firstNoticeThisRound,
   forgetPageNotice,
   markPageObserved,
   peekUnhandledPageNotices,
@@ -121,6 +123,15 @@ import {
   type UnhandledPageNotice,
 } from "./page-discovery.js";
 import { bufferOutput } from "./output-sink.js";
+import {
+  addRoundStatusPage,
+  forgetRoundSpaceStatus,
+  recordRoundSpaceStatus,
+  removeRoundStatusPage,
+  sortPages,
+  touchRoundSpace,
+  type RoundSpaceStatus,
+} from "./round-status.js";
 import {
   publicApiEntry,
   validatePublicApiOptions,
@@ -372,6 +383,8 @@ type PageWaitForFileChooserOptions = {
   timeout?: number;
 };
 
+type PageLoadState = "domcontentloaded" | "load" | "networkidle";
+
 type PageWaitForEventOptions = {
   timeout?: number;
 };
@@ -437,6 +450,7 @@ type OperationGate = {
   withSpace<T>(
     spaceId: number,
     operation: (scope: SpaceScope) => T | Promise<T>,
+    options?: WithSpaceOptions,
   ): Promise<T>;
   withPage<T>(
     page: PageTarget,
@@ -448,7 +462,7 @@ type OperationGate = {
 type LedgerPort = {
   read(spaceId: number): Promise<PageLedger>;
   discard(spaceId: number): Promise<void>;
-  retainForUser(spaceId: number, targetIds: string[]): Promise<void>;
+  retainForUser(spaceId: number): Promise<void>;
   initializeCreatedSpace(
     spaceId: number,
     targetId: string,
@@ -456,7 +470,7 @@ type LedgerPort = {
   addPage(
     spaceId: number,
     targetId: string,
-    options?: { as?: string; openedBy?: PageOrigin },
+    options?: { openedBy?: PageOrigin },
   ): Promise<ManagedPage>;
   getPage(spaceId: number, label: string): Promise<ManagedPage>;
   setPageRefs(
@@ -465,7 +479,6 @@ type LedgerPort = {
     refs: PageRefState,
   ): Promise<void>;
   closePage(spaceId: number, label: string): Promise<ManagedPage>;
-  releasePage(spaceId: number, label: string): Promise<ManagedPage>;
   keepUnmanaged(
     spaceId: number,
     targetId: string,
@@ -476,7 +489,12 @@ type LedgerPort = {
   reconcile(
     spaceId: number,
     liveTargetIds: Iterable<string>,
-    options?: { autoAdoptNew?: boolean; afterUserControl?: boolean },
+    options?: {
+      assignLabels?: boolean;
+      afterUserControl?: boolean;
+      blankTargetIds?: Iterable<string>;
+      signal?: AbortSignal;
+    },
   ): Promise<PageLedger>;
 };
 
@@ -495,6 +513,11 @@ type PageModelServices = {
   createTab(url: string): Promise<string>;
   listTabs(): Promise<RuntimeTab[]>;
   probeAgentControl(): Promise<boolean>;
+  /**
+   * Native ownership of a space for the round-end status: `null` when the
+   * space no longer exists, `undefined` when it cannot be determined.
+   */
+  taskSpaceOwnership?(spaceId: number): Promise<string | null | undefined>;
   handOffTaskSpace(): Promise<void>;
   completeTaskSpace(): Promise<void>;
   closeTaskSpace(): Promise<void>;
@@ -896,6 +919,16 @@ const initializeTaskSpaceToken = Symbol("initializeTaskSpace");
 const initializeCreatedSpaceToken = Symbol("initializeCreatedSpace");
 const rollbackCreatedTaskSpaceToken = Symbol("rollbackCreatedTaskSpace");
 const describeMissingPageToken = Symbol("describeMissingPage");
+const finishedTaskToken = Symbol("finishedTask");
+const touchRoundToken = Symbol("touchRound");
+/** Gate mode for work that may run alongside other Pages of the same space. */
+const SHARED = { mode: "shared" } as const;
+
+/** Print a compatibility notice once per round. */
+function deprecationNotice(key: string, message: string): void {
+  if (!firstNoticeThisRound(`deprecated:${key}`)) return;
+  bufferOutput(`[ego-browser] ${message}\n`);
+}
 
 const defaultGate: OperationGate = {
   withSpace: defaultWithSpace,
@@ -927,6 +960,15 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     return probeAgentControl(() =>
       browserEgo().snapshot({ maxResultLength: 1 }),
     );
+  },
+  async taskSpaceOwnership(spaceId) {
+    // Read-only and deliberately outside invokeEgo: the round is already over,
+    // so a failure here must not become a hard stop.
+    const result = await browserEgo().listTaskSpaces();
+    const spaces = result?.taskSpaces;
+    if (!Array.isArray(spaces)) return undefined;
+    const space = spaces.find((item) => item?.id === spaceId);
+    return space ? (space.ownership ?? undefined) : null;
   },
   async handOffTaskSpace() {
     const ego = browserEgo();
@@ -1016,7 +1058,7 @@ export function createTaskSpaceHandle(
   if (!descriptor || !Number.isInteger(descriptor.id)) {
     throw new TypeError("TaskSpace requires a numeric id");
   }
-  // Ego Lite imports the SDK before it evaluates the submitted script. Resolve
+  // ego lite imports the SDK before it evaluates the submitted script. Resolve
   // environment-backed settings lazily so SDK callers can configure a round
   // before their first taskSpace() call.
   defaultLedger ||= new PageLedgerStore({
@@ -1055,6 +1097,15 @@ export async function initializeTaskSpaceHandle(
   await task.initializeBackgroundPageDiscovery(initializeTaskSpaceToken);
 }
 
+/**
+ * Count a control-boundary call (claim, takeover) as operating the space in
+ * this round's status line, even when the script does nothing else with it.
+ */
+export function touchTaskSpaceForRound(task: TaskSpace): void {
+  forgetRoundSpaceStatus(task.spaceId);
+  task[touchRoundToken]();
+}
+
 /** Close a newly created space whose Page-model initialization did not commit. */
 export async function rollbackCreatedTaskSpace(task: TaskSpace): Promise<void> {
   await task[rollbackCreatedTaskSpaceToken]();
@@ -1069,6 +1120,8 @@ class TaskSpace {
   readonly recentTabTitles?: string[];
   readonly #services: PageModelServices;
   #userPage?: Page | UnmanagedPage;
+  /** Labels requested through the legacy adopt(page, { as }) in this process. */
+  readonly #legacyLabels = new Map<string, string>();
   #stopBrowserEvents?: () => void;
   #backgroundDiscoveryInitialized = false;
   #finished = false;
@@ -1089,12 +1142,79 @@ class TaskSpace {
   }
 
   page(label: string): Page {
-    return new Page(this, label, this.#services);
+    return new Page(
+      this,
+      this.#legacyLabels.get(label) ?? label,
+      this.#services,
+    );
+  }
+
+  /**
+   * Run work that may overlap other shared work in this space: reads,
+   * reconciliation and tab creation. Input and lifecycle changes stay
+   * exclusive.
+   */
+  #sharedSpace<T>(operation: () => T | Promise<T>): Promise<T> {
+    return this.#services.gate.withSpace(this.id, operation, SHARED);
+  }
+
+  /** Whether finish() ended this handle's task. Internal. */
+  get [finishedTaskToken](): boolean {
+    return this.#finished;
+  }
+
+  /** List this space in the round-end status line. Internal. */
+  [touchRoundToken](): void {
+    touchRoundSpace(this.id, this.name ?? "", (signal) =>
+      this.#roundStatus(signal),
+    );
   }
 
   /** The tab active at the most recent claim/takeover boundary, if any. */
   userPage(): Page | UnmanagedPage | undefined {
+    this[touchRoundToken]();
     return this.#userPage;
+  }
+
+  /**
+   * Read this space's status at the end of the round. Ownership is checked
+   * first so a space the user controls is reported without reading its tabs.
+   */
+  async #roundStatus(signal: AbortSignal): Promise<RoundSpaceStatus> {
+    const ownership = this.#services.taskSpaceOwnership
+      ? await this.#services.taskSpaceOwnership(this.id).catch(() => undefined)
+      : undefined;
+    if (ownership === null) return { state: "closed", pages: [] };
+    if (ownership === "agentDelegatedToUser") {
+      return { state: "user_control", pages: null };
+    }
+    if (ownership === "user") return { state: "finished", pages: null };
+    signal.throwIfAborted();
+    return this.#services.gate.withSpace(
+      this.id,
+      async () => {
+        signal.throwIfAborted();
+        const before =
+          typeof this.#services.ledger.read === "function"
+            ? await this.#services.ledger.read(this.id)
+            : undefined;
+        // A slow read must not lead to a browser call or ledger write after
+        // the refresh has run out of time, on either branch below.
+        signal.throwIfAborted();
+        if (before && !before.initialized) {
+          // Reconciling would set the control baseline and turn tabs opened
+          // later into agent Pages. Report the labeled Pages read-only instead.
+          const tabs = await this.#services.listTabs();
+          signal.throwIfAborted();
+          return readyRoundStatus(before, tabs);
+        }
+        const { ledger, tabs } = await this.#reconcilePages(signal);
+        return readyRoundStatus(ledger, tabs);
+      },
+      // Exclusive: reconciling with a tab list read before a parallel
+      // navigation registered its popup would delete that popup's label.
+      { signal },
+    );
   }
 
   async initializeCreatedSpace(token: symbol): Promise<void> {
@@ -1104,6 +1224,7 @@ class TaskSpace {
     if (this.ownership !== "agent") {
       throw new Error("only a newly created Agent TaskSpace can initialize p1");
     }
+    this[touchRoundToken]();
     await this.#services.gate.withSpace(this.id, async () => {
       const targetId = await this.#waitForCreatedSpaceTab();
       const page = await this.#services.ledger.initializeCreatedSpace(
@@ -1180,18 +1301,38 @@ class TaskSpace {
         "the user-page boundary is captured automatically by claim/takeover",
       );
     }
+    // Control came back to the agent: an earlier terminal status is stale.
+    forgetRoundSpaceStatus(this.id);
+    this[touchRoundToken]();
     await this.#services.gate.withSpace(this.id, async () => {
       const tabs = await this.#services.listTabs();
       if (tabs.length === 0) {
         this.#userPage = undefined;
         return;
       }
-      const ledger = await this.#services.ledger.reconcile(
+      let ledger = await this.#services.ledger.reconcile(
         this.id,
         tabs.map((tab) => tab.targetId),
-        { autoAdoptNew: false, afterUserControl: true },
+        {
+          assignLabels: this.ownership === "agent",
+          afterUserControl: true,
+          blankTargetIds: blankTabIds(tabs),
+        },
       );
       const active = tabs.find((tab) => tab.active);
+      // The user left the SDK's blank anchor in front: make it an agent Page
+      // so userPage() can be navigated like any other Page.
+      if (
+        active &&
+        this.ownership === "agent" &&
+        ledger.unmanagedTargets[active.targetId] === "agent" &&
+        !labelForTarget(ledger, active.targetId)
+      ) {
+        await this.#services.ledger.addPage(this.id, active.targetId, {
+          openedBy: "agent",
+        });
+        ledger = await this.#services.ledger.read(this.id);
+      }
       this.#userPage = active
         ? tabInventory(this, this.#services, ledger, tabs).find(
             (item) => item.targetId === active.targetId,
@@ -1200,7 +1341,11 @@ class TaskSpace {
     });
   }
 
-  /** Return managed Page handles after reconciling the browser tab list. */
+  /**
+   * Return every Page in this space after reconciling the browser tab list.
+   * While the agent controls the space, every tab except the SDK's blank
+   * anchor is a Page, including tabs the user opened.
+   */
   async pages(): Promise<Page[]> {
     const tabs = await this.tabs();
     return tabs
@@ -1208,8 +1353,15 @@ class TaskSpace {
       .map((item) => item.page as Page);
   }
 
-  /** Return managed and unmanaged tabs after reconciling browser state. */
+  /**
+   * Return the full tab list after reconciling browser state: every Page with
+   * its origin and active state, plus tabs that are not Pages (the SDK's
+   * blank anchor, or new tabs while the user controls the space).
+   */
   async tabs(): Promise<TabInventoryItem[]> {
+    this[touchRoundToken]();
+    // Exclusive: reconciling with a tab list read before a parallel
+    // navigation registered its popup would delete that popup's label.
     return this.#services.gate.withSpace(this.id, async () => {
       const { ledger, tabs } = await this.#reconcilePages();
       return tabInventory(this, this.#services, ledger, tabs);
@@ -1224,10 +1376,15 @@ class TaskSpace {
     const deadline = this.#services.now() + timeoutMs;
 
     while (true) {
-      const available = await this.#services.gate.withSpace(this.id, () =>
+      const available = await this.#sharedSpace(() =>
         this.#services.probeAgentControl(),
       );
-      if (available) return;
+      if (available) {
+        // Control is back: an earlier user_control status no longer holds.
+        forgetRoundSpaceStatus(this.id);
+        this[touchRoundToken]();
+        return;
+      }
 
       const remainingMs = deadline - this.#services.now();
       if (remainingMs <= 0) {
@@ -1239,11 +1396,13 @@ class TaskSpace {
 
   /** Give control of this task space to the user while keeping Page state. */
   async handOff(): Promise<void> {
+    this[touchRoundToken]();
     await this.#services.gate.withSpace(this.spaceId, async () => {
       await this.#reconcilePages();
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
         await this.#services.handOffTaskSpace();
+        recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
         this.#stopBackgroundPageDiscovery();
       } catch (error) {
         await this.#services.ledger.cancelUserControl(this.spaceId);
@@ -1260,6 +1419,7 @@ class TaskSpace {
         "task.finish requires the keep option. Expected: await task.finish({ keep })",
       );
     }
+    this[touchRoundToken]();
     return this.#services.gate.withSpace(this.spaceId, async () => {
       const { ledger, tabs } = await this.#reconcilePages();
       const keepLabels =
@@ -1277,6 +1437,9 @@ class TaskSpace {
       const managedByTarget = new Map(
         Object.values(ledger.pages).map((page) => [page.targetId, page]),
       );
+      // Only the agent's own Pages close. Pages of unknown origin (tabs the
+      // user opened, or that were open before the agent took control) stay
+      // open whatever keep says.
       const labelsToClose = Object.entries(ledger.pages)
         .filter(
           ([label, page]) =>
@@ -1286,6 +1449,9 @@ class TaskSpace {
       const closedManagedLabelSet = new Set(labelsToClose);
       const keptManagedLabels = Object.keys(ledger.pages).filter(
         (label) => !closedManagedLabelSet.has(label),
+      );
+      const userLabels = keptManagedLabels.filter(
+        (label) => ledger.pages[label].openedBy !== "agent",
       );
       // Unmanaged tabs the SDK opened itself (the blank anchor page.close()
       // leaves behind) belong to the agent: they are closed, not protected.
@@ -1302,15 +1468,14 @@ class TaskSpace {
           !managedByTarget.has(tab.targetId) &&
           !agentUnmanagedSet.has(tab.targetId),
       ).length;
-      const protectedTabCount = tabs.filter((tab) => {
-        const managed = managedByTarget.get(tab.targetId);
-        if (managed) return managed.openedBy === "unknown";
-        return !agentUnmanagedSet.has(tab.targetId);
-      }).length;
+      const protectedTabCount = userLabels.length + preservedUnmanagedCount;
       const keepsNothing = options.keep !== "all" && options.keep.length === 0;
 
-      if (keepsNothing && protectedTabCount === 0) {
+      const nothingLeft =
+        keepsNothing || Object.keys(ledger.pages).length === 0;
+      if (nothingLeft && protectedTabCount === 0) {
         await this.#services.closeTaskSpace();
+        recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
         await this.#discardTerminalState();
         return {
           spaceId: this.spaceId,
@@ -1322,32 +1487,18 @@ class TaskSpace {
       }
 
       for (const label of labelsToClose) {
-        await this.page(label).close();
+        // Canonical labels only: a legacy adopt alias must not redirect this.
+        await new Page(this, label, this.#services).close();
       }
-      // Tabs an earlier finish() left for the user go only when this finish
-      // keeps nothing; a keep list can only name labels, so it cannot cover them.
-      const retainedEarlier = new Set(
-        keepsNothing ? [] : ledger.retainedTargets,
-      );
-      const anchorsLeftOpen = await this.#closeAgentUnmanagedTabs(
-        agentUnmanagedTargets.filter((id) => !retainedEarlier.has(id)),
-      );
+      await this.#closeAgentUnmanagedTabs(agentUnmanagedTargets);
       await this.#services.completeTaskSpace();
-      await this.#discardTerminalState([
-        ...keptManagedLabels
-          .map((label) => ledger.pages[label])
-          .filter((page) => page.openedBy === "agent")
-          .map((page) => page.targetId),
-        ...agentUnmanagedTargets.filter((id) => retainedEarlier.has(id)),
-        ...anchorsLeftOpen,
-      ]);
-      if (keepsNothing) {
-        bufferOutput(
-          `[ego-browser] finish({ keep: [] }) did not close task space ${this.spaceId}: ` +
-            `${protectedTabCount} tab(s) of user or unknown origin stayed open, ` +
-            "and the space now belongs to the user.\n",
-        );
-      }
+      // The round-end status line reports what stayed open, user Pages
+      // marked, so finish() itself prints nothing here.
+      const kept = readyRoundStatus(ledger, tabs).pages!.filter(
+        (page) => !closedManagedLabelSet.has(page.label),
+      );
+      recordRoundSpaceStatus(this.id, { state: "finished", pages: kept });
+      await this.#discardTerminalState({ retain: true });
       return {
         spaceId: this.spaceId,
         closedSpace: false,
@@ -1407,10 +1558,12 @@ class TaskSpace {
     });
   }
 
-  async #discardTerminalState(retainedTargets: string[] = []): Promise<void> {
+  async #discardTerminalState(
+    options: { retain?: boolean } = {},
+  ): Promise<void> {
     this.#finished = true;
-    if (retainedTargets.length > 0) {
-      await this.#services.ledger.retainForUser(this.spaceId, retainedTargets);
+    if (options.retain) {
+      await this.#services.ledger.retainForUser(this.spaceId);
     } else {
       await this.#services.ledger.discard(this.spaceId);
     }
@@ -1434,13 +1587,13 @@ class TaskSpace {
     }
     if (this.#finished) {
       return new Error(
-        `${error.message}. Task space ${this.id} already finished, which ended its Page labels; do not use Pages after task.finish()`,
+        `${error.message}. Task space ${taskSpaceLocatorText(this)} already finished, which ended its Page labels; do not use Pages after task.finish()`,
         { cause: error },
       );
     }
     if (this.ownership !== "agent") {
       return new Error(
-        `${error.message}. Task space ${this.id} is owned by the user, so labels from a finished Agent task no longer exist; stop operating it unless the user asks you to continue`,
+        `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages, and only when the user continues this task`,
         { cause: error },
       );
     }
@@ -1448,7 +1601,7 @@ class TaskSpace {
       (await this.#services.ledger.read(this.id)).pages,
     );
     return new Error(
-      `${error.message}. Managed Pages in task space ${this.id}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`,
+      `${error.message}. Managed Pages in task space ${taskSpaceLocatorText(this)}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`,
       { cause: error },
     );
   }
@@ -1460,80 +1613,113 @@ class TaskSpace {
     options: CdpOptions = {},
   ): Promise<any> {
     assertCdpCall("TaskSpace.cdp", method, params, options);
+    this[touchRoundToken]();
     if (!method.startsWith("Target.") && !method.startsWith("Browser.")) {
       throw new TypeError(
         "task.cdp only supports Target. and Browser. commands",
       );
     }
-    return this.#services.gate.withSpace(this.id, () =>
+    return this.#sharedSpace(() =>
       this.#services.cdp(method, params, undefined, options.timeout),
     );
   }
 
   /**
-   * Bring an untracked browser tab under the durable Page lifecycle.
-   * Untracked handles intentionally cannot operate on the tab before adoption.
+   * Compatibility for scripts written before every tab became a Page:
+   * returns the Page for an existing tab. `as` names a label alias that
+   * task.page() resolves in this process only.
    */
   async adopt(
-    page: UnmanagedPage,
+    page: Page | UnmanagedPage,
     options: AdoptPageOptions = {},
   ): Promise<Page> {
-    validatePublicApiOptions("TaskSpace.adopt", options);
-    assertUnmanagedPage(page);
+    if (
+      !options ||
+      typeof options !== "object" ||
+      Array.isArray(options) ||
+      Object.keys(options).some((key) => key !== "as") ||
+      (options.as !== undefined && typeof options.as !== "string")
+    ) {
+      throw new TypeError(
+        "task.adopt expects (page, { as? }); adopt is no longer needed: every tab in a space you control is already a Page",
+      );
+    }
+    if (isThenable(page)) {
+      throw new TypeError("await the page before adopting");
+    }
+    if (!(page instanceof UnmanagedPage) && !(page instanceof Page)) {
+      throw new TypeError(
+        "task.adopt expects a Page from task.pages() or task.tabs()",
+      );
+    }
     if (page.spaceId !== this.id) {
       throw new Error(
-        `untracked page ${page.targetId} belongs to space ${page.spaceId}, not space ${this.id}`,
+        `page ${page.targetId ?? (page as Page).label} belongs to space ${page.spaceId}, not space ${this.id}`,
       );
     }
     return this.#services.gate.withSpace(this.id, async () => {
       const { ledger, tabs } = await this.#reconcilePages();
-      const live = tabs.some((tab) => tab.targetId === page.targetId);
-      if (!live) {
-        throw new Error(`untracked page ${page.targetId} is no longer open`);
-      }
-      const existing = Object.entries(ledger.pages).find(
-        ([, entry]) => entry.targetId === page.targetId,
-      );
-      if (existing) {
+      const targetId =
+        page instanceof Page
+          ? (ledger.pages[page.label]?.targetId ?? page.targetId)
+          : page.targetId;
+      if (!targetId || !tabs.some((tab) => tab.targetId === targetId)) {
         throw new Error(
-          `target ${page.targetId} is already page ${existing[0]}`,
+          `page ${targetId ?? (page as Page).label} is no longer open`,
         );
       }
-      if (Object.keys(ledger.pages).length >= this.#services.pageBudget) {
-        throw pageBudgetError(this, this.#services.pageBudget, ledger, tabs);
+      const label = labelForTarget(ledger, targetId);
+      if (!label) {
+        throw new Error(
+          this.ownership === "agent"
+            ? `tab ${targetId} is the SDK's blank anchor tab, not a Page; create one with await task.newPage()`
+            : `task space ${taskSpaceLocatorText(this)} is not under Agent control, so its tabs are not Pages yet`,
+        );
       }
-      const entry = await this.#services.ledger.addPage(
-        this.id,
-        page.targetId,
-        {
-          as: options.as,
-          openedBy: page.openedBy,
-        },
+      if (options.as !== undefined && options.as !== label) {
+        // An alias must never shadow a real label: finish() and task.page()
+        // would otherwise reach a different Page than the label names.
+        if (
+          /^p\d+$/.test(options.as) ||
+          ledger.usedLabels.includes(options.as)
+        ) {
+          throw new Error(
+            `task.adopt cannot use { as: ${JSON.stringify(options.as)} }: it is a Page label. Use ${label} instead`,
+          );
+        }
+        this.#legacyLabels.set(options.as, label);
+      }
+      deprecationNotice(
+        "adopt",
+        `task.adopt() is no longer needed: every tab in a space you control is already a Page (this one is ${label}). Use task.pages() or task.page("${label}").`,
       );
-      return new Page(this, entry.label, this.#services, entry);
+      return new Page(this, label, this.#services, {
+        label,
+        ...ledger.pages[label],
+      });
     });
   }
 
   /**
-   * Stop managing an unknown-origin page without closing its browser tab.
-   * Agent-created pages must be closed so they cannot become untracked orphans.
+   * Compatibility for scripts written before every tab became a Page:
+   * finish() never closes Pages of unknown origin, so there is nothing to
+   * release. Returns the same Page.
    */
-  async release(label: string): Promise<UnmanagedPage> {
+  async release(label: string): Promise<Page> {
     return this.#services.gate.withSpace(this.id, async () => {
       await this.#reconcilePages();
-      const entry = await this.#services.ledger.getPage(this.id, label);
+      const resolved = this.#legacyLabels.get(label) ?? label;
+      const entry = await this.#services.ledger.getPage(this.id, resolved);
       if (entry.openedBy === "agent") {
         throw new Error(
           `page ${label} was created by the agent; close it instead of releasing it`,
         );
       }
-      const released = await this.#services.ledger.releasePage(this.id, label);
-      return new UnmanagedPage(
-        this,
-        released.targetId,
-        released.openedBy,
-        unmanagedPageConstructorToken,
+      deprecationNotice(
+        "release",
+        "task.release() is no longer needed: finish() leaves Pages of user or unknown origin open.",
       );
+      return new Page(this, entry.label, this.#services, entry);
     });
   }
 
@@ -1541,10 +1727,12 @@ class TaskSpace {
     if (args.length > 0) {
       throw new TypeError("task.newPage does not accept arguments");
     }
+    this[touchRoundToken]();
+    // Exclusive: the budget check and tab creation must not interleave with
+    // another newPage(), or two calls could both take the last free slot.
     return this.#services.gate.withSpace(this.id, async () => {
       const { ledger, tabs } = await this.#reconcilePages();
-      const managedCount = Object.keys(ledger.pages).length;
-      if (managedCount >= this.#services.pageBudget) {
+      if (budgetedPageCount(ledger) >= this.#services.pageBudget) {
         throw pageBudgetError(this, this.#services.pageBudget, ledger, tabs);
       }
       const targetId = await this.#services.createTab("about:blank");
@@ -1565,7 +1753,7 @@ class TaskSpace {
         });
       } catch (error) {
         // A tab without a committed label cannot be returned safely. Close it
-        // only when createTab produced a new target. Ego Lite may reuse a blank
+        // only when createTab produced a new target. ego lite may reuse a blank
         // anchor tab; closing a pre-existing target on a ledger error could
         // destroy a page the runtime does not own.
         if (!existedBeforeCreate) {
@@ -1576,12 +1764,19 @@ class TaskSpace {
         }
         throw error;
       }
+      addRoundStatusPage(this.id, {
+        label: entry.label,
+        title: "",
+        targetId,
+        openedBy: entry.openedBy,
+        createdInTask: entry.createdInTask,
+      });
       await this.#services.ensureSession(targetId);
       return new Page(this, entry.label, this.#services, entry);
     });
   }
 
-  async #reconcilePages(): Promise<{
+  async #reconcilePages(signal?: AbortSignal): Promise<{
     ledger: PageLedger;
     tabs: RuntimeTab[];
   }> {
@@ -1591,18 +1786,28 @@ class TaskSpace {
       typeof this.#services.ledger.read === "function"
         ? await this.#services.ledger.read(this.id)
         : undefined;
+    // The round-end refresh passes a signal: once it fires, start no further
+    // browser call or ledger write.
+    signal?.throwIfAborted();
     const tabs = await this.#services.listTabs();
+    signal?.throwIfAborted();
     const ledger = await this.#services.ledger.reconcile(
       this.id,
       tabs.map((tab) => tab.targetId),
-      { autoAdoptNew: this.ownership === "agent" },
+      {
+        assignLabels: this.ownership === "agent",
+        blankTargetIds: blankTabIds(tabs),
+        signal,
+      },
     );
     if (before) {
       const knownTargets = new Set(
         Object.values(before.pages).map((page) => page.targetId),
       );
       for (const [label, page] of Object.entries(ledger.pages)) {
-        if (knownTargets.has(page.targetId)) continue;
+        // Tabs that became Pages at a control boundary were not opened by
+        // the agent's actions, so they are not reported as new popups.
+        if (knownTargets.has(page.targetId) || !page.createdInTask) continue;
         const tab = tabs.find(
           (candidate) => candidate.targetId === page.targetId,
         );
@@ -1613,6 +1818,9 @@ class TaskSpace {
           tab?.url,
         );
       }
+    }
+    if (this.ownership === "agent") {
+      recordRoundSpaceStatus(this.id, readyRoundStatus(ledger, tabs));
     }
     return { ledger, tabs };
   }
@@ -1678,19 +1886,23 @@ class TaskSpace {
     }
 
     void this.#services.gate
-      .withSpace(this.id, async () => {
-        const before = await this.#services.ledger.read(this.id);
-        const tabs = await this.#services.listTabs();
-        const tab = tabs.find(
-          (candidate) => candidate.targetId === info.targetId,
-        );
-        if (!tab) return;
-        await this.#adoptDiscoveredChildPage(before, {
-          ...tab,
-          openerId: info.openerId,
-          url: tab.url || info.url,
-        });
-      })
+      .withSpace(
+        this.id,
+        async () => {
+          const before = await this.#services.ledger.read(this.id);
+          const tabs = await this.#services.listTabs();
+          const tab = tabs.find(
+            (candidate) => candidate.targetId === info.targetId,
+          );
+          if (!tab) return;
+          await this.#adoptDiscoveredChildPage(before, {
+            ...tab,
+            openerId: info.openerId,
+            url: tab.url || info.url,
+          });
+        },
+        SHARED,
+      )
       .catch(() => {
         // The next task.tabs() reconciliation remains the fallback.
       });
@@ -1708,6 +1920,33 @@ class TaskSpace {
     this.#stopBrowserEvents?.();
     this.#stopBrowserEvents = undefined;
   }
+}
+
+/** Whether a new tab is known to come from a Page other than `opener`. */
+function openedElsewhere(openerId: unknown, opener: string): boolean {
+  return typeof openerId === "string" && openerId !== opener;
+}
+
+/** The ready status of a space from one reconciled ledger and tab list. */
+function readyRoundStatus(
+  ledger: PageLedger,
+  tabs: RuntimeTab[],
+): RoundSpaceStatus {
+  const titles = new Map(tabs.map((tab) => [tab.targetId, tab.title || ""]));
+  return {
+    state: "ready",
+    pages: sortPages(
+      Object.entries(ledger.pages)
+        .filter(([, page]) => titles.has(page.targetId))
+        .map(([label, page]) => ({
+          label,
+          title: titles.get(page.targetId)!,
+          targetId: page.targetId,
+          openedBy: page.openedBy,
+          createdInTask: page.createdInTask,
+        })),
+    ),
+  };
 }
 
 function labelForTarget(
@@ -1736,9 +1975,9 @@ function recordDiscoveredPage(
 }
 
 /**
- * A read-only identity for a live tab that is not managed by the Page model.
- * Obtain one from TaskSpace.tabs(), then call TaskSpace.adopt() before
- * navigating, observing, or closing the tab.
+ * A read-only identity for a live tab that is not a Page: the SDK's blank
+ * anchor tab, or a tab in a space the agent does not control. It cannot be
+ * navigated, observed, or closed.
  */
 class UnmanagedPage {
   readonly spaceId: number;
@@ -1879,7 +2118,6 @@ class Page {
   readonly keyboard: PageKeyboard;
   readonly #task: TaskSpace;
   readonly #services: PageModelServices;
-  readonly #spaceName: string;
   #targetId?: string;
   #openedBy?: PageOrigin;
   #pendingFileChooser?: PendingFileChooser;
@@ -1895,7 +2133,6 @@ class Page {
     this.label = label;
     this.spaceId = task.id;
     this.#task = task;
-    this.#spaceName = task.name;
     this.#services = services;
     this.#targetId = entry?.targetId;
     this.#openedBy = entry?.openedBy;
@@ -1994,6 +2231,8 @@ class Page {
       );
     }
     const page = await this.#resolve();
+    // Exclusive: the native snapshot reads whichever tab is in front, so no
+    // other Page may be activated between #activate() and the capture.
     return this.#withPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       let root: number | undefined;
@@ -2162,7 +2401,7 @@ class Page {
   ): Promise<void> {
     validatePublicApiOptions("Page.waitForURL", options);
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, ({ sessionId }) =>
+    return this.#sharedPage(page, ({ sessionId }) =>
       waitForURLInPage(this.#services, sessionId, expected, options, {
         interrupt: (lastUrl, matches) =>
           matchingPopupWaitError(this.spaceId, this.label, lastUrl, matches),
@@ -2297,7 +2536,7 @@ class Page {
 
   async info(): Promise<Record<string, unknown>> {
     const page = await this.#resolve();
-    return this.#withPage(page, async ({ sessionId }) => {
+    return this.#withSharedPage(page, async ({ sessionId }) => {
       const dialog = this.#services.pendingDialog(sessionId);
       if (dialog) return { dialog };
       return evaluateInSession(
@@ -2370,7 +2609,7 @@ class Page {
     );
     const page = await this.#resolve();
 
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       const deadline = this.#services.now() + timeoutMs;
       let lastUrl = "";
@@ -2462,7 +2701,7 @@ class Page {
     assertUrl(url);
     const { payload, saveAs } = pageFetchPayload(url, options);
     const page = await this.#resolve();
-    return this.#withPage(page, async ({ sessionId }) => {
+    return this.#withSharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       const response = await evaluateInSession<PageFetchResult>(
         this.#services,
@@ -2494,26 +2733,31 @@ class Page {
   ): Promise<any> {
     assertCdpCall("Page.cdp", method, params, options);
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
-      // A modal dialog already belongs to the active Page. Re-activating it
-      // can hand browser control to the user before CDP gets a chance to close
-      // the dialog, so send this one command directly to its existing session.
-      if (method !== "Page.handleJavaScriptDialog") {
-        await this.#activate(page.targetId);
-      }
-      try {
-        return await this.#services.cdp(
-          method,
-          params,
-          sessionId,
-          options.timeout,
-        );
-      } finally {
-        // Raw CDP can navigate or mutate the document, so existing refs are no
-        // longer safe even when the command looked observational.
-        await this.#invalidateRefs(page);
-      }
-    });
+    return this.#services.gate.withPage(
+      page,
+      async ({ sessionId }) => {
+        // A modal dialog already belongs to the active Page. Re-activating it
+        // can hand browser control to the user before CDP gets a chance to close
+        // the dialog, so send this one command directly to its existing session.
+        if (method !== "Page.handleJavaScriptDialog") {
+          await this.#activate(page.targetId);
+        }
+        try {
+          return await this.#services.cdp(
+            method,
+            params,
+            sessionId,
+            options.timeout,
+          );
+        } finally {
+          // Raw CDP can navigate or mutate the document, so existing refs are no
+          // longer safe even when the command looked observational.
+          await this.#invalidateRefs(page);
+        }
+      },
+      // Raw input events need the space to themselves like other input.
+      { mode: method.startsWith("Input.") ? "exclusive" : "shared" },
+    );
   }
 
   async waitForSelector(
@@ -2522,7 +2766,7 @@ class Page {
   ): Promise<true> {
     validatePublicApiOptions("Page.waitForSelector", options);
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       const refMap = await this.#refMapForAction(page, sessionId, selector);
       return waitForSelectorInPage(
@@ -2537,15 +2781,33 @@ class Page {
   }
 
   async waitForLoadState(
-    state: "domcontentloaded" | "load" | "networkidle" = "load",
+    state:
+      | PageLoadState
+      | (PageWaitForLoadStateOptions & { state?: PageLoadState }) = "load",
     options: PageWaitForLoadStateOptions = {},
   ): Promise<void> {
+    // Agents also write waitForLoadState({ state, timeout }), after the shape
+    // of waitForSelector(selector, { state }). Rejecting it stops a script
+    // whose navigation already ran, so read it as the positional form.
+    let loadState: PageLoadState;
+    if (typeof state === "object") {
+      const { state: named = "load", ...rest } = state ?? {};
+      options = { ...rest, ...options };
+      loadState = named;
+    } else {
+      loadState = state;
+    }
     validatePublicApiOptions("Page.waitForLoadState", options);
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       try {
-        await waitForLoadStateInPage(this.#services, sessionId, state, options);
+        await waitForLoadStateInPage(
+          this.#services,
+          sessionId,
+          loadState,
+          options,
+        );
       } finally {
         await this.#invalidateRefs(page);
       }
@@ -2555,7 +2817,7 @@ class Page {
   /** Drain only CDP events routed to this Page session. */
   async events(): Promise<any[]> {
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, ({ sessionId }) =>
+    return this.#sharedPage(page, ({ sessionId }) =>
       this.#services.drainEvents(sessionId),
     );
   }
@@ -2841,7 +3103,7 @@ class Page {
         throw new Error(`page ${this.label} was closed`);
       }
       if (tabs.length <= 1) {
-        // Ego Lite destroys a task space when its last tab closes, so open a
+        // ego lite destroys a task space when its last tab closes, so open a
         // blank anchor first. It is SDK-owned: recording it as an agent-origin
         // unmanaged tab keeps reconcile from adopting it as a managed Page and
         // lets finish() close it instead of protecting it as a user tab.
@@ -2882,10 +3144,17 @@ class Page {
       this.#services.invalidateSession(page.targetId);
       this.#services.pageRefs.clear(page.targetId);
       await this.#services.ledger.closePage(this.spaceId, this.label);
+      removeRoundStatusPage(this.spaceId, this.label);
     });
   }
 
   async #resolve(): Promise<PageTarget> {
+    if (this.#task[finishedTaskToken]) {
+      throw new Error(
+        `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
+      );
+    }
+    this.#task[touchRoundToken]();
     const entry = await this.#services.ledger
       .getPage(this.spaceId, this.label)
       .catch(async (error) => {
@@ -2910,7 +3179,7 @@ class Page {
       argument,
     );
     const page = await this.#resolve();
-    return this.#services.gate.withPage(page, async ({ sessionId }) => {
+    return this.#sharedPage(page, async ({ sessionId }) => {
       if (activate) await this.#activate(page.targetId);
       try {
         return await evaluateInSession<T>(
@@ -3254,7 +3523,7 @@ class Page {
                 cancel: true,
               })
             : undefined;
-        const popupWatch = await this.#watchPopups(inputAction);
+        const popupWatch = await this.#watchPopups(inputAction, page.targetId);
         try {
           await fileChooserGuard?.ready;
           const fileInputProbe = fileChooserGuard
@@ -3318,7 +3587,9 @@ class Page {
           await fileChooserGuard?.dispose();
         }
       },
-      { sessionTimeoutMs },
+      // Navigation only waits on the page: other Pages of the space may load
+      // at the same time. Input needs the space to itself.
+      { sessionTimeoutMs, mode: inputAction ? "exclusive" : "shared" },
     );
   }
 
@@ -3327,18 +3598,27 @@ class Page {
    * records Target.targetCreated events and costs nothing when no popup
    * opens; without it the watch falls back to diffing the tab list.
    */
-  async #watchPopups(inputAction: boolean): Promise<PopupWatch> {
+  /**
+   * Pages of one space may act in parallel, so only tabs this Page opened
+   * belong to its receipt. A tab whose opener is unknown is still reported,
+   * as before.
+   */
+  async #watchPopups(
+    inputAction: boolean,
+    openerTargetId: string,
+  ): Promise<PopupWatch> {
     const discovering = await this.#services.ensureTargetDiscovery(
       this.spaceId,
     );
-    if (!discovering) return this.#pollingPopupWatch();
+    if (!discovering) return this.#pollingPopupWatch(openerTargetId);
     const created = new Map<string, string>();
     const stop = this.#services.subscribeBrowserEvents((event) => {
       const info = event?.params?.targetInfo;
       if (
         event?.method !== "Target.targetCreated" ||
         info?.type !== "page" ||
-        typeof info.targetId !== "string"
+        typeof info.targetId !== "string" ||
+        openedElsewhere(info.openerId, openerTargetId)
       ) {
         return;
       }
@@ -3354,12 +3634,12 @@ class Page {
           await this.#syncWithPage(sessionId);
         }
         if (created.size === 0) return [];
-        return this.#adoptCreatedPopups(created);
+        return this.#adoptCreatedPopups(created, openerTargetId);
       },
     };
   }
 
-  async #pollingPopupWatch(): Promise<PopupWatch> {
+  async #pollingPopupWatch(openerTargetId: string): Promise<PopupWatch> {
     const before = new Set(
       (await this.#services.listTabs()).map((tab) => tab.targetId),
     );
@@ -3372,10 +3652,15 @@ class Page {
         await this.#services.sleep(POPUP_POLL_SETTLE_MS);
         const created = new Map<string, string>();
         for (const tab of await this.#services.listTabs()) {
-          if (!before.has(tab.targetId)) created.set(tab.targetId, tab.url);
+          if (
+            !before.has(tab.targetId) &&
+            !openedElsewhere(tab.openerId, openerTargetId)
+          ) {
+            created.set(tab.targetId, tab.url);
+          }
         }
         if (created.size === 0) return [];
-        return this.#adoptCreatedPopups(created);
+        return this.#adoptCreatedPopups(created, openerTargetId);
       },
     };
   }
@@ -3427,6 +3712,7 @@ class Page {
 
   async #adoptCreatedPopups(
     created: Map<string, string>,
+    openerTargetId: string,
   ): Promise<PopupReceiptEntry[]> {
     // Target discovery is browser-wide; the tab list scopes it to this space.
     let tabs = await this.#services.listTabs();
@@ -3439,7 +3725,7 @@ class Page {
     const popups: PopupReceiptEntry[] = [];
     for (const [targetId, eventUrl] of created) {
       const tab = tabs.find((candidate) => candidate.targetId === targetId);
-      if (!tab) continue;
+      if (!tab || openedElsewhere(tab.openerId, openerTargetId)) continue;
       const url = tab.url || eventUrl;
       try {
         const managed = await this.#services.ledger.addPage(
@@ -3476,6 +3762,21 @@ class Page {
    * unresponsive Page, so it is described the same way: the pending
    * navigation is stopped and the error names the Page and what it shows.
    */
+  /** Page work that may overlap shared work on other Pages of the space. */
+  #sharedPage<T>(
+    page: PageTarget,
+    operation: (context: PageExecutionContext) => T | Promise<T>,
+  ): Promise<T> {
+    return this.#services.gate.withPage(page, operation, SHARED);
+  }
+
+  #withSharedPage<T>(
+    page: PageTarget,
+    operation: (context: PageExecutionContext) => T | Promise<T>,
+  ): Promise<T> {
+    return this.#withPage(page, operation, SHARED);
+  }
+
   async #withPage<T>(
     page: PageTarget,
     operation: (context: PageExecutionContext) => T | Promise<T>,
@@ -3571,7 +3872,7 @@ class Page {
       described.message =
         `${head}, but it still answers JavaScript (document.readyState is "${readyState}"), so no navigation is pending and nothing was stopped. ` +
         (error.method === "Page.captureScreenshot"
-          ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry; page.snapshot() and page.evaluate() work meanwhile."
+          ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry at most once; page.snapshot() and page.evaluate() work meanwhile, and page.evaluate() can read a canvas through canvas.toDataURL('image/png')."
           : "Retry the call once the Page has finished loading (page.waitForLoadState()), use page.snapshot() or page.evaluate() meanwhile, or continue on a new Page from task.newPage().");
       return described;
     }
@@ -3591,7 +3892,7 @@ class Page {
       described.message =
         `${head}: a main-frame navigation had started but not committed. ` +
         `It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}. ` +
-        "Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().";
+        "Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.";
     }
     return described;
   }
@@ -3747,12 +4048,10 @@ class Page {
         currentTargetId: page.targetId,
         ledger,
         pageBudget: this.#services.pageBudget,
-        spaceId: this.spaceId,
-        spaceName: this.#spaceName,
         tabs,
       });
     } catch {
-      return `[${this.label} | space ${JSON.stringify(this.#spaceName)}(${this.spaceId})]`;
+      return `[${this.label}]`;
     }
   }
 
@@ -3808,38 +4107,29 @@ function pageSnapshotOptionsError(message: string): TypeError {
   return new TypeError(`${message}. Expected: ${signature}`);
 }
 
+/**
+ * First line of a snapshot: which Page it shows. The space and its other
+ * Pages are in the round status line, so only a Page budget that is about to
+ * run out is added here, where the script can still reuse a Page instead of
+ * failing on newPage().
+ */
 function snapshotSourceHeader(input: {
   currentLabel: string;
   currentTargetId: string;
   ledger: PageLedger;
   pageBudget: number;
-  spaceId: number;
-  spaceName: string;
   tabs: RuntimeTab[];
 }): string {
-  const tabsByTarget = new Map(input.tabs.map((tab) => [tab.targetId, tab]));
-  const managedTargets = new Set(
-    Object.values(input.ledger.pages).map((page) => page.targetId),
+  const current = input.tabs.find(
+    (tab) => tab.targetId === input.currentTargetId,
   );
-  const current = tabsByTarget.get(input.currentTargetId);
-  const currentTitle = compactPageTitle(
-    current?.title || current?.url || "untitled",
-  );
-  const pages = Object.entries(input.ledger.pages).map(([label, page]) => {
-    const tab = tabsByTarget.get(page.targetId);
-    const title = compactPageTitle(tab?.title || tab?.url || "untitled");
-    return `${label}${page.targetId === input.currentTargetId ? "*" : ""} ${JSON.stringify(title)}`;
-  });
-  const untracked = input.tabs.filter(
-    (tab) => !managedTargets.has(tab.targetId),
-  ).length;
-  const managed = pages.length;
+  const title = compactPageTitle(current?.title || current?.url || "untitled");
+  const budgeted = budgetedPageCount(input.ledger);
   const budget =
-    managed >= input.pageBudget - 1
-      ? ` | budget ${managed}/${input.pageBudget}`
+    budgeted >= input.pageBudget - 1
+      ? ` | budget ${budgeted}/${input.pageBudget}`
       : "";
-  const inventory = pages.length > 0 ? ` — ${pages.join(", ")}` : "";
-  return `[${input.currentLabel} ${JSON.stringify(currentTitle)} | space ${JSON.stringify(input.spaceName)}(${input.spaceId}): ${managed} managed, ${untracked} untracked${inventory}${budget}]`;
+  return `[${input.currentLabel} ${JSON.stringify(title)}${budget}]`;
 }
 
 async function evaluateInSession<T>(
@@ -4060,7 +4350,7 @@ function evaluationExecutionDeadlineError(
   timeoutMs: number,
 ): PageEvaluationTimeoutError {
   return new PageEvaluationTimeoutError(
-    `${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects.`,
+    `${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
     {
       timeoutMs,
       executionStopped: true,
@@ -4107,7 +4397,7 @@ async function recoverPageEvaluationTimeout(
     (await pageEvaluationHealthProbe(services, sessionId))
   ) {
     return new PageEvaluationTimeoutError(
-      `${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects.`,
+      `${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
       {
         timeoutMs,
         executionStopped: true,
@@ -4124,7 +4414,7 @@ async function recoverPageEvaluationTimeout(
   const recovered = await stopPendingNavigationInSession(services, sessionId);
   if (recovered !== "hung") {
     const error = new PageEvaluationTimeoutError(
-      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().`,
+      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Reload or close the Page when that would be unsafe. Otherwise retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.`,
       {
         timeoutMs,
         executionStopped: false,
@@ -4557,12 +4847,12 @@ function tabInventory(
   });
 }
 
-function assertUnmanagedPage(page: unknown): asserts page is UnmanagedPage {
-  if (!(page instanceof UnmanagedPage)) {
-    throw new TypeError(
-      "task.adopt requires an untracked page returned by task.tabs()",
-    );
-  }
+function isThenable(value: unknown): boolean {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }
 
 function pageBudgetError(
@@ -4572,7 +4862,9 @@ function pageBudgetError(
   tabs: RuntimeTab[],
 ): PageBudgetError {
   const tabsByTarget = new Map(tabs.map((tab) => [tab.targetId, tab]));
-  const entries = Object.entries(ledger.pages);
+  const entries = Object.entries(ledger.pages).filter(
+    ([, page]) => page.createdInTask,
+  );
   const lines = entries.map(([label, page]) => {
     const tab = tabsByTarget.get(page.targetId);
     const title = compactPageTitle(tab?.title || tab?.url || "untitled");
@@ -4587,10 +4879,31 @@ function pageBudgetError(
       "",
       ...lines,
       "",
-      `Close: await task.page('${suggestion}').close()`,
       `Reuse: await task.page('${suggestion}').goto(url)`,
+      `Close: await task.page('${suggestion}').close()`,
     ].join("\n"),
   );
+}
+
+/**
+ * How error text refers to a task space: by the name the user sees in the
+ * browser, which every space locator accepts, or by id when it has no name.
+ */
+function taskSpaceLocatorText(space: { id: number; name: string }): string {
+  return space.name ? JSON.stringify(space.name) : String(space.id);
+}
+
+/** Tabs still showing a blank document, such as an untouched SDK anchor. */
+function blankTabIds(tabs: RuntimeTab[]): string[] {
+  return tabs
+    .filter((tab) => !tab.url || tab.url === "about:blank")
+    .map((tab) => tab.targetId);
+}
+
+/** Pages that count against the budget: those the agent opened in this task. */
+function budgetedPageCount(ledger: PageLedger): number {
+  return Object.values(ledger.pages).filter((page) => page.createdInTask)
+    .length;
 }
 
 function compactPageTitle(value: string): string {

@@ -32,6 +32,7 @@ test("update notice is emitted only for a valid available update", async () => {
   assert.match(line, /current 0\.5\.0\.5/);
   assert.match(line, /ego-browser upgrade/);
   assert.match(line, /ask the user/i);
+  assert.match(line, /run `ego-browser skill` again afterward/);
 });
 
 test("version probing stays silent when unsupported, failed, or stalled", async () => {

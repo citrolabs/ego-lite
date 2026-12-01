@@ -34,7 +34,7 @@ export function renderGuide(source, { platform = null, name = "guide" } = {}) {
   const guide = [
     `[ego-browser:skill] ego-browser usage guide ${label}`,
     "",
-    unwrapProse(selectPlatform(match[2], platform, name).trim()),
+    compactTables(unwrapProse(selectPlatform(match[2], platform, name).trim())),
     "",
     `[ego-browser:skill] end of guide v${version}`,
     "",
@@ -111,4 +111,20 @@ export function unwrapProse(markdown) {
     if (fence) inFence = !inFence;
   }
   return lines.join("\n");
+}
+
+// Drop the padding Prettier adds to align table columns, which renders
+// identically. The source keeps it; the guide's length limit should not.
+function compactTables(markdown) {
+  let inFence = false;
+  return markdown
+    .split("\n")
+    .map((line) => {
+      if (/^\s*```/.test(line)) inFence = !inFence;
+      if (inFence || !line.startsWith("|")) return line;
+      return /^[-:| ]+$/.test(line)
+        ? line.replace(/-{3,}/g, "---").replace(/ +/g, " ")
+        : line.replace(/ {2,}\|/g, " |").replace(/\| {2,}/g, "| ");
+    })
+    .join("\n");
 }

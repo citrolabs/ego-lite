@@ -22,6 +22,12 @@ export type PublicApiEntry = {
   signature: string;
   summary: string;
   options?: Record<string, PublicApiOption>;
+  /**
+   * Accept a `label` option and do nothing with it. Only pointer actions show
+   * a label, but Agents add one to other actions as well. Rejecting it there
+   * would stop a script after its earlier actions had already run.
+   */
+  ignoresLabel?: true;
 };
 
 const option = (
@@ -81,13 +87,13 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "claimTaskSpace",
-    signature: "await claimTaskSpace(spaceId)",
+    signature: "await claimTaskSpace(nameOrId)",
     summary:
-      "Claim a user-owned or inactive space after user approval and return TaskSpace.",
+      "Claim a user-owned space, or one whose task has ended, after user approval and return TaskSpace.",
   },
   {
     name: "takeOverTaskSpace",
-    signature: "await takeOverTaskSpace(spaceId)",
+    signature: "await takeOverTaskSpace(nameOrId)",
     summary:
       "Resume an Agent-owned space after user approval and return TaskSpace.",
   },
@@ -116,33 +122,24 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     name: "TaskSpace.userPage",
     signature: "task.userPage()",
     summary:
-      "Return the tab active at the claim/takeover boundary, when one was captured.",
+      "Return the Page active at the claim/takeover boundary, when one was captured.",
   },
   {
     name: "TaskSpace.pages",
     signature: "await task.pages()",
-    summary: "List the managed Page handles in this space.",
+    summary:
+      "List the Pages in this space. While you control it, every tab is a Page, including tabs the user opened.",
   },
   {
     name: "TaskSpace.tabs",
     signature: "await task.tabs()",
-    summary: "List managed Pages and unmanaged tabs in this space.",
+    summary:
+      "List every tab with its Page, origin (agent or unknown) and active state; the SDK's blank anchor tab has no label.",
   },
   {
     name: "TaskSpace.newPage",
     signature: "await task.newPage()",
     summary: "Create and durably label a blank Page.",
-  },
-  {
-    name: "TaskSpace.adopt",
-    signature: "await task.adopt(unmanagedPage, { as? })",
-    summary: "Bring an unmanaged tab under the Page lifecycle.",
-    options: { as: option("string", "Permanent Page label.") },
-  },
-  {
-    name: "TaskSpace.release",
-    signature: "await task.release(label)",
-    summary: "Stop managing an unknown-origin Page without closing it.",
   },
   {
     name: "TaskSpace.waitForControl",
@@ -165,7 +162,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     name: "TaskSpace.finish",
     signature: "await task.finish({ keep })",
     summary:
-      "Finish the task and return a receipt with retained and closed managed Page labels; an empty list closes the space when no protected tabs remain.",
+      "Finish the task: close the agent's Pages not listed in keep and give the space to the user, or close it when nothing is left open. Pages of unknown origin always stay open.",
     options: {
       keep: option(
         "pageRetention",
@@ -202,6 +199,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.goto",
+    ignoresLabel: true,
     signature: "await page.goto(url, { referer?, timeout?, waitUntil? })",
     summary:
       "Navigate this Page in place. Timeout errors report whether the new document committed, plus its URL and readyState when available. A navigation that has not committed by the timeout is stopped so the Page stays usable on its previous document.",
@@ -220,6 +218,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.reload",
+    ignoresLabel: true,
     signature: "await page.reload({ timeout?, waitUntil? })",
     summary:
       "Reload this Page and wait for the selected navigation state. A reload that has not committed by the timeout is stopped so the Page stays usable on its previous document.",
@@ -507,6 +506,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.fill",
+    ignoresLabel: true,
     signature: "await page.fill(selector, value, { clearFirst?, timeout? })",
     summary:
       "Fill the selected field, its editing host, or its unique fillable descendant, then confirm editing took effect.",
@@ -517,6 +517,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.selectOption",
+    ignoresLabel: true,
     signature: "await page.selectOption(selector, valueOrValues, { timeout? })",
     summary:
       "Select by a value-or-label string or { value?, label?, index? }; arrays select multiple options, while null or [] clears the selection. The select must be enabled, but disabled options remain programmatically selectable.",
@@ -524,6 +525,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.focus",
+    ignoresLabel: true,
     signature: "await page.focus(selector, { timeout? })",
     summary:
       "Focus the element, its nearest interactive ancestor, or its unique editable descendant.",
@@ -531,6 +533,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.press",
+    ignoresLabel: true,
     signature: "await page.press(selector, chord, { delay?, timeout? })",
     summary:
       "Focus one element and press a key or shortcut chord. Named keys are case-insensitive; single-character keys preserve case.",
@@ -587,6 +590,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.mouse.down",
+    ignoresLabel: true,
     signature: "await page.mouse.down({ button?, clickCount? })",
     summary: "Press a mouse button at the current Page position.",
     options: {
@@ -599,6 +603,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.mouse.up",
+    ignoresLabel: true,
     signature: "await page.mouse.up({ button?, clickCount? })",
     summary: "Release a mouse button at the current Page position.",
     options: {
@@ -628,6 +633,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.keyboard.press",
+    ignoresLabel: true,
     signature: "await page.keyboard.press(chord, { delay? })",
     summary:
       "Press and release a key or portable shortcut chord. Named keys are case-insensitive; single-character keys preserve case.",
@@ -635,6 +641,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.keyboard.type",
+    ignoresLabel: true,
     signature: "await page.keyboard.type(text, { delay? })",
     summary: "Type text using physical keys where possible.",
     options: { delay },
@@ -677,6 +684,7 @@ export function validatePublicApiOptions(name: string, value: unknown): void {
   for (const [key, optionValue] of Object.entries(value)) {
     const specification = entry.options[key];
     if (!specification) {
+      if (key === "label" && entry.ignoresLabel) continue;
       throw new TypeError(
         validationMessage(
           entry,

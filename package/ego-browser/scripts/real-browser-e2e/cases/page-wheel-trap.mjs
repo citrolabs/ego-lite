@@ -25,26 +25,18 @@ export function pageWheelTrapCase() {
     assertEqual(plain.value, "plain", "fill still works on an ordinary page");
     assert(plain.scrollY > 0 && plain.wheelEvents > 1, "an ordinary page scrolls with wheel input: " + JSON.stringify(plain));
 
-    // Each wheel event blocks the page for 400ms: the auto-scroll must respect
-    // the action deadline instead of finishing every queued motion, and the
-    // error must report the time the action really took.
+    // Each wheel event blocks the page for 400ms, so a full wheel motion would
+    // take several seconds. The first slow event must end the motion, and the
+    // target must then be scrolled into view without wheel input.
     await page.goto(baseUrl + "/wheel-trap?trap=1&slow=400");
     startedAt = Date.now();
-    let failure;
-    try {
-      await page.fill("#target", "slow", { timeout: 1000 });
-    } catch (error) {
-      failure = error;
-    }
+    await page.fill("#target", "slow", { timeout: 2000 });
     const slowMs = Date.now() - startedAt;
-    assert(failure, "a wheel trap with a slow handler fails within the deadline instead of hanging");
-    const reported = /timed out after (\\d+)ms/.exec(failure.message);
-    assert(reported, "the timeout error reports a duration: " + failure.message);
-    assert(
-      Math.abs(Number(reported[1]) - slowMs) < 500,
-      "the reported duration matches the real one: reported " + reported[1] + "ms, measured " + slowMs + "ms"
-    );
-    assert(slowMs < 3000, "the slow wheel trap does not run far past its 1000ms timeout: " + slowMs + "ms");
+    const slow = await state();
+    assertEqual(slow.value, "slow", "fill reaches an input below a slow wheel trap");
+    assert(slow.scrollY > 0, "the page scrolled past the slow wheel trap: " + JSON.stringify(slow));
+    assertEqual(slow.wheelEvents, 1, "the wheel motion stopped after its first slow event");
+    assert(slowMs < 1500, "fill did not spend its budget on slow wheel events: " + slowMs + "ms");
 
     await page.close();
   `;

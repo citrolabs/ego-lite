@@ -32,9 +32,15 @@ Task spaces are isolated browsing contexts with an ownership model (`agent` / `u
 
 - New scripts use `taskSpace(nameOrId)` and operate through the returned
   `TaskSpace` and labeled `Page` objects.
-- `task.pages()` returns managed Page handles; `task.tabs()` returns the full
-  managed and unmanaged tab inventory.
+- While the agent controls a space, every tab is a labeled Page (no
+  `adopt()` step); each Page records `openedBy` (`agent` / `unknown`), and
+  `finish()` only closes the agent's own Pages. `task.pages()` returns the
+  Pages; `task.tabs()` adds origin, active state and the SDK's blank anchor.
 - Control handoff uses `task.handOff()` and `takeOverTaskSpace(spaceId)`.
+- Each round's output ends with a status line for the spaces the script
+  operated (`src/round-status.ts`): `ready` / `user_control` / `finished` /
+  `closed` / `unknown`, with Page labels and titles. It is refreshed after the
+  script settles and replaces the old unhandled-Page and `finish()` notices.
 - The old global helpers remain available only for v1 script compatibility.
 
 ## Key Directories
@@ -115,7 +121,10 @@ These rules apply to every `SKILL.md` in this repo and to the files it points to
   hook (pre-commit runs only the fast checks against one shared build). It
   builds the current checkout, passes the resulting absolute bundle through
   `--sdk-path`, starts a local fixture server, uses a unique temporary task
-  space, and cleans it up. A full pass records a fingerprint of `dist/out`, the
+  space, and cleans it up. Its test settings live in `process.env` of the Node
+  process that every `ego-browser nodejs` call on the machine shares, and it
+  removes them after the last case; an interrupted run leaves them until ego
+  lite restarts. A full pass records a fingerprint of `dist/out`, the
   suite and the CLI under `node_modules/.cache/`; an unchanged rerun skips, and
   `EGO_BROWSER_REAL_E2E_FORCE=1` overrides that.
   Do not link another runtime, reuse a prior E2E space, or manually take control

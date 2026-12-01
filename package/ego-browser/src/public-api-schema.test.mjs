@@ -141,3 +141,38 @@ test("schema-driven option validation rejects unknown and invalid fields", () =>
     /keep must be "all" or an array of unique non-empty Page labels/,
   );
 });
+
+test("only actions accept a label they do not show", () => {
+  const ignoring = PUBLIC_API_SCHEMA.filter((entry) => entry.ignoresLabel).map(
+    (entry) => entry.name,
+  );
+  assert.deepEqual(ignoring, [
+    "Page.goto",
+    "Page.reload",
+    "Page.fill",
+    "Page.selectOption",
+    "Page.focus",
+    "Page.press",
+    "Page.mouse.down",
+    "Page.mouse.up",
+    "Page.keyboard.press",
+    "Page.keyboard.type",
+  ]);
+  for (const name of ignoring) {
+    validatePublicApiOptions(name, { label: "describe this action" });
+    assert.equal(
+      PUBLIC_API_SCHEMA.find((entry) => entry.name === name).options.label,
+      undefined,
+      `${name} must not also declare label`,
+    );
+  }
+
+  assert.throws(
+    () => validatePublicApiOptions("Page.fill", { labels: "a typo" }),
+    /page\.fill received unknown option: labels/,
+  );
+  assert.throws(
+    () => validatePublicApiOptions("Page.snapshot", { label: "not an action" }),
+    /page\.snapshot received unknown option: label/,
+  );
+});

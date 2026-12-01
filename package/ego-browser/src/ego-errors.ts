@@ -54,7 +54,7 @@ const EGO_ERROR_MESSAGES: Partial<Record<EgoErrorCode, string>> = {
     "This task space is no longer assigned to the agent: its task has ended, either through task.finish() or by the user, so browser commands are paused.",
     "This is a hard stop, not an obstacle to route around — do not retry and do not take ownership back on your own. takeOverTaskSpace() cannot resume an ended task.",
     "Wait until the user explicitly asks you to continue in this space, then claim it and resume:",
-    "  const task = await claimTaskSpace(spaceId)",
+    "  const task = await claimTaskSpace(name)",
     "",
     `Offer the user choices like "Continue" or "Done" if your harness supports it; otherwise tell them: "This task has ended and the space is yours. Reply 'continue' if you want me to resume in it."`,
   ].join("\n"),
@@ -62,7 +62,7 @@ const EGO_ERROR_MESSAGES: Partial<Record<EgoErrorCode, string>> = {
     "Control of this task space is with the user, either through task.handOff() or a takeover in the browser, so browser commands are paused.",
     "This is a hard stop, not an obstacle to route around — do not retry and do not take control back on your own.",
     "Wait until the user explicitly asks you to continue, then take control back and resume:",
-    "  const task = await takeOverTaskSpace(spaceId)",
+    "  const task = await takeOverTaskSpace(name)",
     "",
     `Offer the user choices like "Continue" or "Finish task" if your harness supports it; otherwise tell them: "You now control this task space. Reply 'continue' when ready and I will resume."`,
   ].join("\n"),
@@ -110,7 +110,7 @@ function userPromptGuidance(firstLine: string): string {
   return [
     firstLine,
     "The user now controls this task space. Wait for the user to handle the prompt.",
-    "Resume only after the user confirms, using takeOverTaskSpace(spaceId).",
+    "Resume only after the user confirms, using takeOverTaskSpace(name).",
   ].join("\n");
 }
 
