@@ -8,7 +8,7 @@ import {
 import { invokeEgo } from "./ego-errors.js";
 import {
   ambientAbortSignal,
-  runWithoutAbortSignal,
+  runAsSharedWork,
   throwIfAmbientAborted,
 } from "./plugin-hooks.js";
 
@@ -288,7 +288,7 @@ export class NativeOperationGate {
       // Selection serves the next holder, which may not be cancelled even if
       // the holder releasing the lease (a timed-out plugin) is.
       const ready = Promise.resolve().then(() =>
-        runWithoutAbortSignal(() => this.#services.selectSpace(spaceId)),
+        runAsSharedWork(() => this.#services.selectSpace(spaceId)),
       ) as Promise<void>;
       // Each holder awaits `ready` itself; this only keeps a failed selection
       // from also surfacing as an unhandled rejection.

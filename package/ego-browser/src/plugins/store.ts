@@ -632,7 +632,10 @@ export function snapshotLocalPlugin(dir: string): string {
   const integrity = bundleIntegrity(bundle);
   const root = join(pluginPaths().localSnapshots, bundle.manifest.id);
   const target = join(root, integrity.replace(/^sha256-/, "").slice(0, 16));
-  if (existsSync(join(target, MANIFEST_FILE))) return target;
+  if (existsSync(join(target, MANIFEST_FILE))) {
+    markInstalledDirUsed(target);
+    return target;
+  }
   const staging = `${target}.staging-${process.pid}-${Date.now()}`;
   try {
     writeStaging(staging, bundle);
@@ -641,12 +644,14 @@ export function snapshotLocalPlugin(dir: string): string {
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
-  // Keep a few recent copies; a running process may still import older ones.
+  // Keep a few recent copies, and any copy used within the grace period: a
+  // command in this or another process may still import from it.
   const entries = readdirSync(root)
     .filter((name) => !name.includes(".staging-"))
     .map((name) => ({ name, time: statSync(join(root, name)).mtimeMs }))
     .sort((a, b) => b.time - a.time);
-  for (const { name } of entries.slice(LOCAL_SNAPSHOTS_KEPT)) {
+  for (const { name, time } of entries.slice(LOCAL_SNAPSHOTS_KEPT)) {
+    if (Date.now() - time < PRUNE_GRACE_MS) continue;
     rmSync(join(root, name), { recursive: true, force: true });
   }
   return target;

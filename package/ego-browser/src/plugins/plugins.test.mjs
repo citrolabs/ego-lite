@@ -624,6 +624,48 @@ test("timeout cleanup leaves shared SDK work started by the plugin referenced", 
   assert.equal(globalThis.__sharedTimer.hasRef(), true, "shared work stays");
 });
 
+test("task-space selection made for a plugin runs outside its handle tracking", async (t) => {
+  const box = sandbox(t);
+  const { NativeOperationGate } = await import("../../dist/src/native-gate.js");
+  const { pluginRunContext } = await import("../../dist/src/plugin-hooks.js");
+  const contexts = [];
+  globalThis.__gate = new NativeOperationGate({
+    async selectSpace() {
+      contexts.push(pluginRunContext.getStore());
+    },
+    async ensureSession() {
+      throw new Error("not used");
+    },
+  });
+  t.after(() => delete globalThis.__gate);
+  box.publish("bundled", {
+    id: "selector",
+    version: "1.0.0",
+    body: `export default async () => {
+      await globalThis.__gate.withSpace(3, () => {});
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await runPluginCommand(page, task, "selector/read");
+  assert.deepEqual(contexts, [undefined]);
+});
+
+test("recently used local plugin snapshots are kept", async (t) => {
+  const box = sandbox(t);
+  const local = join(box.home, "local", "edited");
+  const snapshots = join(box.home, "cache", "local", "edited");
+  for (let edit = 0; edit < 5; edit += 1) {
+    writePlugin(local, {
+      id: "edited",
+      version: "1.0.0",
+      body: `export default async () => ({ items: ["${edit}"], version: "1.0.0" });\n`,
+    });
+    await runPluginCommand(page, task, "edited/read");
+  }
+  // Five copies, all used within the grace period: none is removed yet.
+  assert.equal(readdirSync(snapshots).length, 5);
+});
+
 test("SITE_CHANGED fetches a fixed official version and retries once", async (t) => {
   const box = sandbox(t);
   box.publish("bundled", { id: "demo", version: "1.0.0" });
