@@ -1,4 +1,8 @@
-import { onAmbientInputPressed } from "../plugin-hooks.js";
+import {
+  ambientAbortSignal,
+  onAmbientInputPressed,
+  throwIfAmbientAborted,
+} from "../plugin-hooks.js";
 
 export type PageKeyboardServices = {
   cdp(
@@ -186,6 +190,7 @@ export class PageKeyboardController {
   }
 
   async #down(sessionId: string, input: string): Promise<void> {
+    throwIfAmbientAborted();
     const keyName = resolveSmartModifier(input, this.#services.platform);
     const definition = keyDefinitionForString(
       keyName,
@@ -220,6 +225,9 @@ export class PageKeyboardController {
   }
 
   async #up(sessionId: string, input: string): Promise<void> {
+    // A cancelled plugin's key was already released by its cleanup; its own
+    // late key-up must not touch state (or input) the Agent may own by now.
+    if (ambientAbortSignal()?.aborted) return;
     const keyName = resolveSmartModifier(input, this.#services.platform);
     const definition = keyDefinitionForString(
       keyName,

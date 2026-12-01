@@ -15,6 +15,7 @@ import { validatePublicApiOptions } from "../public-api-schema.js";
 import {
   browserCdp,
   heldInputEntries,
+  markInputCleanedUp,
   markInputReleased,
 } from "../browser-runtime.js";
 import { withPage } from "../native-gate.js";
@@ -622,6 +623,7 @@ function releaseHeldInput(signal: AbortSignal): Promise<void> {
 }
 
 async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
+  markInputCleanedUp(signal);
   resetAmbientInput(signal);
   const entries = heldInputEntries(signal);
   if (entries.length === 0) return;

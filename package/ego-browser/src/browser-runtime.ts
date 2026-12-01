@@ -633,6 +633,13 @@ export function heldInputEntries(
   return [...(heldInput.get(signal) ?? [])];
 }
 
+const inputCleanedUp = new WeakSet<AbortSignal>();
+
+/** Cleanup ran for `signal`: drop the cancelled code's late input. */
+export function markInputCleanedUp(signal: AbortSignal): void {
+  inputCleanedUp.add(signal);
+}
+
 /** Forget a held input once its release was sent. */
 export function markInputReleased(signal: AbortSignal, key: string): void {
   heldInput.get(signal)?.delete(key);
@@ -704,6 +711,16 @@ export async function browserCdp(
   timeoutMs = responseTimeoutMs(),
 ) {
   if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
+  // Once a cancelled plugin's held input was released by its cleanup, its own
+  // late releases are dropped: the Agent may have pressed that key since.
+  const ambient = ambientAbortSignal();
+  if (
+    ambient?.aborted &&
+    inputCleanedUp.has(ambient) &&
+    method.startsWith("Input.")
+  ) {
+    return {};
+  }
   // A press is recorded before it is sent; a release clears the record only
   // once it was sent, so a failed release is still retried by the cleanup.
   const released = trackHeldInput(method, params, sessionId);

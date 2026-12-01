@@ -196,7 +196,8 @@ export class NativeOperationGate {
       signal,
     );
     try {
-      await lease.ready;
+      // Selection may stall; a cancelled plugin stops waiting for it too.
+      await untilAmbientAbort(lease.ready);
       // Selecting the space can take a while; a plugin cancelled meanwhile
       // must not start its operation now.
       throwIfAmbientAborted();

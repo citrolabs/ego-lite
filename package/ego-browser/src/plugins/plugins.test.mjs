@@ -1332,6 +1332,56 @@ test("after a timeout the real keyboard controller no longer holds the released 
   assert.equal(down.modifiers, 0, "a plain press sends no Ctrl");
 });
 
+test("a cancelled plugin's late key-up does not undo the Agent's own press", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const { PageKeyboardController } =
+    await import("../../dist/src/driver/page-keyboard.js");
+  const sent = [];
+  const previous = state.cdpOverride;
+  state.cdpOverride = async (method, params) => {
+    sent.push(`${params.type}:${params.key}`);
+    return {};
+  };
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  const keyboard = new PageKeyboardController(
+    {
+      cdp: browserCdp,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      withTemporaryClipboardText: (_content, action) => action(),
+      platform: "linux",
+    },
+    (operation) => operation("S1"),
+  );
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    keyboard = keyboard;
+  }
+  box.publish("bundled", {
+    id: "slowpress",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      await page.keyboard.press("Control", { delay: 200 }).catch(() => {});
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "slowpress/read", {}, { timeout: 30 }),
+    { code: "TIMEOUT" },
+  );
+  // The Agent presses Control itself before the plugin's delay ends.
+  await keyboard.down("Control");
+  sent.length = 0;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(sent, [], "no late key-up from the cancelled plugin");
+  assert.notEqual(keyboard.modifierMask(), 0, "the Agent's Control is held");
+  await keyboard.up("Control");
+});
+
 test("a key-up that failed is sent again by the plugin's cleanup", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");

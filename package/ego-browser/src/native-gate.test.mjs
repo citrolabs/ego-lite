@@ -470,3 +470,27 @@ test("a cancelled plugin's stuck operation stops holding the lease", async () =>
   await assert.rejects(stuck, /plugin timed out/);
   assert.equal(await next, "ran");
 });
+
+test("a cancelled plugin stops waiting for a stalled space selection", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  let selections = 0;
+  const gate = new NativeOperationGate({
+    selectSpace() {
+      selections += 1;
+      // The first selection never finishes.
+      return selections === 1 ? new Promise(() => {}) : undefined;
+    },
+    async ensureSession() {
+      throw new Error("not used");
+    },
+  });
+  const controller = new AbortController();
+  const stalled = runWithAbortSignal(controller.signal, () =>
+    gate.withSpace(1, () => "never"),
+  );
+  while (selections === 0)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.abort(new Error("plugin timed out"));
+  await assert.rejects(stalled, /plugin timed out/);
+  assert.equal(await gate.withSpace(2, () => "ran"), "ran");
+});
