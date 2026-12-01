@@ -20,6 +20,7 @@ import {
   captureTaskSpaceUserBoundary,
   createTaskSpaceHandle,
   initializeTaskSpaceHandle,
+  touchTaskSpaceForRound,
   rollbackCreatedTaskSpace,
 } from "./page-model.js";
 import { installPluginRuntime, pluginHelpers } from "./plugins/api.js";
@@ -88,7 +89,7 @@ export {
 } from "./plugins/api.js";
 
 /**
- * List Agent-owned and user-owned spaces exposed by Ego Lite.
+ * List Agent-owned and user-owned spaces exposed by ego lite.
  * Use the numeric id as the stable locator; display names may be duplicated.
  * @returns {Promise<Array<{taskId:string,id:number,name:string,createdBy?:string,ownership?:string,profileId?:string,profileName?:string,recentTabTitles?:string[]}>>}
  */
@@ -213,7 +214,7 @@ async function createTaskSpaceResolution(
     throw new Error("newTaskSpace returned an invalid task space");
   }
   taskSpaceNumericId(created, "newTaskSpace");
-  // The native create response currently omits ownership on some Ego Lite
+  // The native create response currently omits ownership on some ego lite
   // builds. Creation through this Agent API is itself authoritative.
   const createdByAgent = {
     ...created,
@@ -279,8 +280,8 @@ async function resolveTaskSpace(
       throw buildEgoError(
         {
           error: [
-            `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user (id ${existing.id}).`,
-            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${existing.id}).`,
+            `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user.`,
+            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(nameOrId)}).`,
             "Otherwise use a different task space name.",
           ].join("\n"),
           error_code: "EGO_TASK_SPACE_NAME_IN_USE",
@@ -515,6 +516,7 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
     // Repeatedly ensuring control over an already agent-controlled space is a
     // no-op, not a user interaction boundary. Only delegated spaces can have
     // gained tabs through user activity since the Agent last controlled them.
+    touchTaskSpaceForRound(task);
     if (descriptor.ownership === "agentDelegatedToUser") {
       await captureTaskSpaceUserBoundary(task);
     }

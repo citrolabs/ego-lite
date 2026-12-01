@@ -1272,7 +1272,7 @@ for (const targetType of ["worker", "worklet", "shared_worker"]) {
           request.method === "Target.setAutoAttach" &&
           request.sessionId === mainSessionId,
       );
-      // No catch-all exclude: Ego Lite pauses excluded targets without
+      // No catch-all exclude: ego lite pauses excluded targets without
       // attaching them, which leaves them paused forever.
       assert.deepEqual(autoAttach?.params?.filter, [{}]);
 
@@ -1390,7 +1390,7 @@ test("browserCdp surfaces the owned message and error_code when ensureSession is
       (err) => {
         assert.equal(err.error_code, "EGO_TASK_SPACE_INACTIVE");
         // Owned guidance block, not the native "Task space 10 ..." text.
-        assert.match(err.message, /claimTaskSpace\(spaceId\)/);
+        assert.match(err.message, /claimTaskSpace\(name\)/);
         assert.doesNotMatch(err.message, /\b10\b/);
         return true;
       },
@@ -1423,7 +1423,7 @@ test("browserCdp rejects the in-flight request via onSendCDPMessageError", async
       (err) => {
         assert.equal(err.error_code, "EGO_TASK_SPACE_INACTIVE");
         // Owned guidance block, not the native reconstructed text.
-        assert.match(err.message, /claimTaskSpace\(spaceId\)/);
+        assert.match(err.message, /claimTaskSpace\(name\)/);
         assert.doesNotMatch(err.message, /native reconstructed text/);
         return true;
       },

@@ -11,9 +11,9 @@ import { addPageContextHint } from "./page-context-guard.js";
 import {
   bufferOutput,
   createRoundConsole,
+  finalizeRoundStatus,
   flushSink,
   resetSink,
-  runRoundFinalizers,
 } from "./output-sink.js";
 
 type WritableLike = {
@@ -108,11 +108,13 @@ async function execute(code: string, stdout: WritableLike) {
     await fn(...values);
   } catch (error) {
     // The thrown Error surfaces the hard-stop message on its own, so flush as a thrown
-    // completion (drop the buffer, stay silent) and let it propagate.
+    // completion (drop the buffer, stay silent) and let it propagate. A script that
+    // failed for another reason still reports where its task spaces were left.
+    await finalizeRoundStatus();
     flushSink(stdout, true);
     throw addPageContextHint(error);
   }
-  await runRoundFinalizers();
+  await finalizeRoundStatus();
   flushSink(stdout, false);
 }
 

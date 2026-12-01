@@ -64,7 +64,10 @@ ten named artifacts only after all ten have been built. A build failure leaves
 previous artifacts intact. Older universal ZIP/npm outputs outside the version
 directory are left untouched and are no longer generated.
 
-Packaging requires Node.js, npm, `zip`, and `unzip`. Run this command instead of
+A Skill ships the files Git tracks, with their content on disk, so untracked
+drafts in the Skill directory stay out of the artifacts.
+
+Packaging requires Git, Node.js, npm, `zip`, and `unzip`. Run this command instead of
 `npm pack` in the source directory: the source package mixes every host's entry
 points, while each npm artifact carries only its own.
 

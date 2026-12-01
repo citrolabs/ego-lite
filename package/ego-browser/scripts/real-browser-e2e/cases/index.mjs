@@ -75,16 +75,23 @@ import {
   pagePendingNavigationCase,
   pagePendingNavigationEvaluateScreenshotCase,
   pagePendingNavigationFreshProcessCase,
+  pageRenderBlockedScreenshotCase,
 } from "./page-pending-navigation.mjs";
 import {
   pageDelayedPopupResumeCase,
   pageDelayedPopupScheduleCase,
 } from "./page-delayed-popup.mjs";
 import { runtimeCase } from "./runtime.mjs";
+import { pageParallelLoadCase } from "./page-parallel.mjs";
 import { runtimeRegressionCase } from "./runtime-regression.mjs";
 import { eventIsolationCase } from "./event-isolation.mjs";
 import {
-  pageAdoptionCase,
+  pageAdoptionCompatibilityCase,
+  pageClaimContinuationCase,
+  pageUserTabsProtectedCase,
+  roundStatusFinishCase,
+  roundStatusClaimCase,
+  roundStatusCleanupCase,
   pageActionsAndPopupCase,
   pageBasicOperationsCase,
   pageComplexEvaluateCase,
@@ -132,7 +139,36 @@ export const e2eCases = [
     body: pageLabelHardStopRestoreCase,
   },
   { name: "page inventory and budget", body: pageBudgetCase },
-  { name: "page adoption and release", body: pageAdoptionCase },
+  {
+    name: "page adopt and release compatibility",
+    body: pageAdoptionCompatibilityCase,
+  },
+  {
+    name: "page labels continue after a claim",
+    body: pageClaimContinuationCase,
+  },
+  { name: "finish leaves user Pages open", body: pageUserTabsProtectedCase },
+  {
+    name: "Pages of one space load in parallel",
+    body: pageParallelLoadCase,
+    timeoutMs: 60_000,
+  },
+  {
+    name: "round status: finish keeps a Page",
+    body: roundStatusFinishCase,
+    expectedOutput: ' round status" finished: p2 "ego-lite secondary"]',
+  },
+  {
+    name: "round status: claim continues",
+    body: roundStatusClaimCase,
+    expectedOutput:
+      ' round status" ready: p2 "ego-lite secondary", p3 "ego-lite nav target"]',
+  },
+  {
+    name: "round status: v1 cleanup is not reported",
+    body: roundStatusCleanupCase,
+    forbiddenOutput: ' round status" ',
+  },
   { name: "page basic operations", body: pageBasicOperationsCase },
   { name: "page complex evaluate", body: pageComplexEvaluateCase },
   { name: "page fetch", body: pageFetchCase },
@@ -255,6 +291,11 @@ export const e2eCases = [
   {
     name: "Page pending navigation: evaluate and screenshot",
     body: pagePendingNavigationEvaluateScreenshotCase,
+    timeoutMs: 60_000,
+  },
+  {
+    name: "Page render-blocked screenshot keeps loading",
+    body: pageRenderBlockedScreenshotCase,
     timeoutMs: 60_000,
   },
   {

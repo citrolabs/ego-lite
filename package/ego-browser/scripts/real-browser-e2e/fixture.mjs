@@ -15,12 +15,15 @@ export async function closeFixtureServer(fixtureServer) {
 }
 
 export async function startFixtureServer(taskName) {
+  const slowPageInFlight = new Map();
+  const slowPagePeak = new Map();
   // Source: https://cdn.openai.com/papers/gpt-4-system-card.pdf
   const pdfFixture = await readFile(
     new URL("./fixtures/openai-gpt-4-system-card.pdf", import.meta.url),
   );
   let crossSiteBaseUrl = "";
   const snapshotFrameRequests = new Map();
+  const renderBlockingStylesheets = new Map();
   const fixtureServer = createServer((req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     if (url.pathname === "/healthz") {
@@ -514,9 +517,27 @@ export async function startFixtureServer(taskName) {
       res.end(mediaWorkbenchHtml());
       return;
     }
+    if (url.pathname === "/api/slow-page-peak") {
+      // The most /slow-page requests of one group that were in flight at
+      // once, as the server saw them: the parallel-load cases assert on it.
+      const group = url.searchParams.get("group") || "";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ peak: slowPagePeak.get(group) || 0 }));
+      return;
+    }
     if (url.pathname === "/slow-page") {
       const delayMs = Number(url.searchParams.get("ms") || 250);
+      const group = url.searchParams.get("group");
+      if (group) {
+        const inFlight = (slowPageInFlight.get(group) || 0) + 1;
+        slowPageInFlight.set(group, inFlight);
+        slowPagePeak.set(
+          group,
+          Math.max(slowPagePeak.get(group) || 0, inFlight),
+        );
+      }
       setTimeout(() => {
+        if (group) slowPageInFlight.set(group, slowPageInFlight.get(group) - 1);
         res.writeHead(200, { "content-type": "text/html" });
         res.end(
           "<!doctype html><html><head><title>slow page</title></head>" +
@@ -537,6 +558,63 @@ export async function startFixtureServer(taskName) {
         );
       }, holdMs);
       req.on("close", () => clearTimeout(timer));
+      return;
+    }
+    if (url.pathname === "/render-blocked-page") {
+      // The document commits at once, but a slow stylesheet in <head> keeps
+      // it from rendering a frame until the stylesheet arrives.
+      const delayMs = Number(url.searchParams.get("ms") || 10_000);
+      const key = url.searchParams.get("key") || "default";
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "cache-control": "no-store",
+      });
+      res.end(`<!doctype html>
+        <html>
+          <head>
+            <title>Render-blocked fixture</title>
+            <link rel="stylesheet" href="/render-blocking.css?ms=${delayMs}&key=${encodeURIComponent(key)}">
+          </head>
+          <body><h1 id="render-blocked-marker">render-blocked document</h1></body>
+        </html>`);
+      return;
+    }
+    if (url.pathname === "/render-blocking.css") {
+      const delayMs = Number(url.searchParams.get("ms") || 10_000);
+      const key = url.searchParams.get("key") || "default";
+      const state = { requested: true, served: false, aborted: false };
+      renderBlockingStylesheets.set(key, state);
+      const timer = setTimeout(() => {
+        state.served = true;
+        res.writeHead(200, {
+          "content-type": "text/css",
+          "cache-control": "no-store",
+        });
+        res.end("html, body { background: rgb(22, 163, 74); }");
+      }, delayMs);
+      req.on("close", () => {
+        if (state.served) return;
+        state.aborted = true;
+        clearTimeout(timer);
+      });
+      return;
+    }
+    if (url.pathname === "/render-blocking-state") {
+      const key = url.searchParams.get("key") || "default";
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "cache-control": "no-store",
+      });
+      res.end(
+        JSON.stringify(
+          renderBlockingStylesheets.get(key) || {
+            requested: false,
+            served: false,
+            aborted: false,
+          },
+        ),
+      );
       return;
     }
     if (url.pathname === "/streamed-page") {
@@ -615,7 +693,12 @@ export async function startFixtureServer(taskName) {
     fixtureServer.listen(0, "127.0.0.1", () => resolve());
   });
   const address = fixtureServer.address();
-  crossSiteBaseUrl = `http://localhost:${address.port}`;
+  // Chromium resolves any *.localhost name to loopback, and a subdomain is a
+  // site of its own. Plain "localhost" is not: Chromium puts a cross-site
+  // iframe into the renderer process of an open tab of the same site, whatever
+  // the port, so a developer's own localhost tab would share its process, and
+  // its backend node id counter, with the fixture's iframes.
+  crossSiteBaseUrl = `http://ego-e2e.localhost:${address.port}`;
   return {
     server: fixtureServer,
     baseUrl: `http://127.0.0.1:${address.port}`,

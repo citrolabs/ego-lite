@@ -6,6 +6,12 @@ import {
   resetPageNotices,
   type UnhandledPageNotice,
 } from "./page-discovery.js";
+import {
+  formatRoundStatus,
+  refreshRoundStatus,
+  resetRoundStatus,
+  roundStatusNeedsRefresh,
+} from "./round-status.js";
 
 /**
  * Round output stays buffered until completion because bytes written before a hard
@@ -25,6 +31,8 @@ let buffer: string[] = [];
 let hardStopMessage: string | null = null;
 let flushed = false;
 let lifecycleHooked = false;
+let finalizing = false;
+let hardStopsSuppressed = 0;
 let finalizers: RoundFinalizer[] = [];
 let finalizersRun: Promise<void> | null = null;
 let trailer: string[] = [];
@@ -64,6 +72,7 @@ export function createRoundConsole(
  * the guidance exactly once.
  */
 export function markHardStop(message: string): void {
+  if (hardStopsSuppressed > 0) return;
   if (hardStopMessage === null) {
     hardStopMessage = message;
   }
@@ -81,28 +90,36 @@ export function runRoundFinalizers(): Promise<void> {
   finalizers = [];
   finalizersRun = (async () => {
     if (hardStopMessage !== null) return;
-    for (const finalizer of pending) {
-      // A finalizer only decorates a finished round. An ego call it makes can
-      // hit a space the round just finished or handed off; that must not mark
-      // the round as hard-stopped and discard its output.
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const text = await Promise.race([
-          finalizer(),
-          new Promise<undefined>((resolve) => {
-            timer = setTimeout(resolve, FINALIZER_TIMEOUT_MS, undefined);
-          }),
-        ]);
-        if (text) trailer.push(text.endsWith("\n") ? text : `${text}\n`);
-      } catch {
-        // Finalizers add hints; their failures must not change the round.
-      } finally {
-        clearTimeout(timer);
-        hardStopMessage = null;
+    // A finalizer only decorates a finished round. An ego call it makes can
+    // hit a space the round just finished or handed off; that must not mark
+    // the round as hard-stopped and discard its output.
+    hardStopsSuppressed += 1;
+    try {
+      for (const finalizer of pending) {
+        await runFinalizer(finalizer);
       }
+    } finally {
+      hardStopsSuppressed -= 1;
     }
   })();
   return finalizersRun;
+}
+
+async function runFinalizer(finalizer: RoundFinalizer): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const text = await Promise.race([
+      finalizer(),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(resolve, FINALIZER_TIMEOUT_MS, undefined);
+      }),
+    ]);
+    if (text) trailer.push(text.endsWith("\n") ? text : `${text}\n`);
+  } catch {
+    // Finalizers add hints; their failures must not change the round.
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -130,13 +147,32 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
     }
   } else {
     for (const chunk of buffer) stream.write(chunk);
-    if (pageNotices.length > 0) {
-      stream.write(formatPageNotices(pageNotices));
+    const status = formatRoundStatus(pageNotices);
+    if (status.remainingNotices.length > 0) {
+      stream.write(formatPageNotices(status.remainingNotices));
     }
     if (!thrown) for (const chunk of trailer) stream.write(chunk);
+    if (status.line) stream.write(status.line);
   }
   buffer = [];
   trailer = [];
+}
+
+/**
+ * Re-read the task spaces this round operated before the status line is
+ * printed. The script has already settled, so a space the user took back in
+ * the meantime must not turn its output into a hard stop: errors from this
+ * read only mark that space `unknown`. Never rejects.
+ */
+export async function finalizeRoundStatus(): Promise<void> {
+  if (hardStopMessage !== null) return;
+  hardStopsSuppressed += 1;
+  try {
+    await refreshRoundStatus();
+    await runRoundFinalizers();
+  } finally {
+    hardStopsSuppressed -= 1;
+  }
 }
 
 /** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */
@@ -147,7 +183,9 @@ export function resetSink(): void {
   finalizers = [];
   finalizersRun = null;
   trailer = [];
+  finalizing = false;
   resetPageNotices();
+  resetRoundStatus();
 }
 
 function formatPageNotices(notices: UnhandledPageNotice[]): string {
@@ -188,13 +226,19 @@ export function installLifecycleFlush(
       }
     : stream;
   lifecycle.on("beforeExit", () => {
-    // Finalizers schedule async work; when it settles the event loop drains
-    // again and Node emits beforeExit a second time, which flushes.
-    if (!finalizersRun && finalizers.length > 0 && hardStopMessage === null) {
-      void runRoundFinalizers();
+    if (flushed || finalizing) return;
+    if (
+      hardStopMessage !== null ||
+      (!roundStatusNeedsRefresh() && finalizers.length === 0)
+    ) {
+      flushSink(writer, false);
       return;
     }
-    flushSink(writer, false);
+    // `beforeExit` may schedule more work: the refresh keeps the loop alive,
+    // and the flush runs once it settles. An `exit` in the meantime still
+    // flushes with the last cached status.
+    finalizing = true;
+    void finalizeRoundStatus().then(() => flushSink(writer, false));
   });
   lifecycle.on("exit", () => flushSink(writer, true));
 }
