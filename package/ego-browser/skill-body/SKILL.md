@@ -286,8 +286,9 @@ is shown next to the Agent cursor.
 
 The last line of output lists the open Pages. To open a new URL, **call `goto()`
 on one of your own Pages that you have already used instead of opening a new
-one**, to save precious RAM. Create blank Pages with `await task.newPage()` and
-navigate them only for parallel work, and try to keep at most five open.
+one**, to save precious RAM. For parallel work, you can create blank Pages with
+`await task.newPage()` and navigate them, but try to keep at most five open and
+close them with `page.close()` once used.
 
 `await task.pages()` returns the Pages in the space; `await task.tabs()` lists
 every tab as `{ label?, page, targetId, title, url, active, openedBy }`.

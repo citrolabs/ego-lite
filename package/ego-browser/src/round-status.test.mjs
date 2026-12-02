@@ -129,7 +129,7 @@ test("a ready space with five Pages of the current task suggests reusing one", (
   assert.equal(
     line(),
     '[7 "research" ready: p1 "p1", p2 "Sign in" (user), p3 "kept by an earlier finish()", p4 "p4", p5 "p5", p6 "p6", p7 "p7"' +
-      " | you opened 5 Pages (p1, p4, p5, p6, p7); to save RAM, consider reusing one you have already used with goto()]\n",
+      " | you opened 5 Pages (p1, p4, p5, p6, p7); to save RAM, consider reusing ones you have already used with goto() or closing them with page.close()]\n",
   );
 
   recordRoundSpaceStatus(7, {

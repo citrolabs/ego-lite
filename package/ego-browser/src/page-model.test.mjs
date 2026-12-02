@@ -2038,7 +2038,7 @@ test("the round status suggests reusing a Page once the task has five open", asy
     assert.match(
       await roundStatusLine(),
       new RegExp(
-        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); to save RAM, consider reusing one you have already used with goto\\(\\)\\]$`,
+        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); to save RAM, consider reusing ones you have already used with goto\\(\\) or closing them with page\\.close\\(\\)\\]$`,
       ),
       "the Page kept by finish() and the user's Page are not offered",
     );
