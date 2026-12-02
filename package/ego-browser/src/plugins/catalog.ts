@@ -9,6 +9,7 @@ import {
   pickOfficialVersion,
   readLock,
   resolveInstalled,
+  localIntegrity,
   revocationFor,
   scanLocalPlugins,
   type PluginSource,
@@ -39,10 +40,17 @@ export function knownPlugins(): KnownPlugin[] {
   const out = new Map<string, KnownPlugin>();
 
   for (const plugin of local.plugins) {
+    let integrity: string | undefined;
+    try {
+      integrity = localIntegrity(catalog, plugin.dir);
+    } catch {
+      // Unreadable files fail when the plugin runs; listing still shows it.
+    }
     const revocation = revocationFor(
       catalog,
       plugin.manifest.id,
       plugin.manifest.version,
+      integrity,
     );
     out.set(plugin.manifest.id, {
       id: plugin.manifest.id,

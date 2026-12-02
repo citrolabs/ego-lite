@@ -409,6 +409,19 @@ export function revocationFor(
   );
 }
 
+/**
+ * The integrity of a local plugin directory, computed only when some
+ * revocation targets an integrity hash: hashing reads every file.
+ */
+export function localIntegrity(
+  catalog: OfficialCatalog,
+  dir: string,
+): string | undefined {
+  return catalog.revoked.some((entry) => entry.integrity)
+    ? bundleIntegrity(bundleFromDirectory(dir))
+    : undefined;
+}
+
 export function isRevoked(
   catalog: OfficialCatalog,
   id: string,

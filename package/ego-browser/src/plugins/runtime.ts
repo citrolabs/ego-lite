@@ -32,15 +32,14 @@ import {
 } from "./json-schema.js";
 import {
   apiIncompatibility,
-  bundleIntegrity,
   parseCommandRef,
   type PluginManifest,
 } from "./manifest.js";
 import { notePluginUsed } from "./hints.js";
 import {
-  bundleFromDirectory,
   installedBundleIntact,
   loadOfficialCatalog,
+  localIntegrity,
   officialIndexUnavailable,
   readLock,
   resolveInstalled,
@@ -143,15 +142,11 @@ function resolveSource(id: string): ResolvedPlugin {
   );
   const catalog = loadOfficialCatalog();
   if (local) {
-    // Hash local files only when some revocation targets an integrity hash.
-    const integrity = catalog.revoked.some((entry) => entry.integrity)
-      ? bundleIntegrity(bundleFromDirectory(local.dir))
-      : undefined;
     assertNotRevoked(
       catalog,
       local.manifest.id,
       local.manifest.version,
-      integrity,
+      localIntegrity(catalog, local.dir),
     );
     return local;
   }

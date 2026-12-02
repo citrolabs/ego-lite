@@ -1159,6 +1159,12 @@ test("local plugins load from the local directory first and reload after edits",
   // Maintenance fetches the revocation and leaves the overridden id alone.
   assert.deepEqual(await box.maintain(), []);
   assert.equal(readLock().plugins.demo, undefined);
+  // Listing marks it revoked, as running it fails, so no hint offers it.
+  assert.equal(
+    (await plugins({ query: "demo" })).find((info) => info.id === "demo")
+      ?.revoked,
+    "malicious copy",
+  );
   await assert.rejects(runPluginCommand(page, task, "demo/read"), {
     code: "PLUGIN_REVOKED",
     message: /malicious copy/,
