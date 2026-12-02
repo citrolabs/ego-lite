@@ -1261,6 +1261,14 @@ export async function pageNetworkSessions(
 }
 
 /**
+ * Turning interception off is housekeeping, also run by a cancelled site
+ * plugin's cleanup, which waits at most 3 s (runAmbientCleanups). A shorter
+ * timeout lets the request settle within that budget, so no response timer
+ * outlives the cleanup and keeps the round's process alive.
+ */
+const CHOOSER_DISABLE_TIMEOUT_MS = 2_000;
+
+/**
  * Suppress the operating-system file picker and observe the next chooser in
  * one Page session. The caller owns the short-lived interception and must
  * dispose it after setting files or completing an input action.
@@ -1322,6 +1330,7 @@ export function prepareFileChooser(
         "Page.setInterceptFileChooserDialog",
         { enabled: false },
         sessionId,
+        CHOOSER_DISABLE_TIMEOUT_MS,
       ).catch(() => {});
       if (target.pendingDialog) {
         // Chromium can hold this housekeeping response until the modal dialog
@@ -1359,6 +1368,7 @@ export function prepareFileChooser(
             "Page.setInterceptFileChooserDialog",
             { enabled: false },
             sessionId,
+            CHOOSER_DISABLE_TIMEOUT_MS,
           ).catch(() => {});
         }
       }, timeoutMs);
@@ -1373,6 +1383,7 @@ export function prepareFileChooser(
           "Page.setInterceptFileChooserDialog",
           { enabled: false },
           sessionId,
+          CHOOSER_DISABLE_TIMEOUT_MS,
         ).catch(() => {});
       }
       rejectEvent(error);

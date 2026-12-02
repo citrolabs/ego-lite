@@ -2483,6 +2483,55 @@ test("a site plugin cancelled before the chooser interception is enabled turns i
   }
 });
 
+test("a plugin's chooser cleanup leaves no response timer behind when the browser does not answer", async () => {
+  const { runAmbientCleanups, runWithAbortSignal } =
+    await import("../dist/src/plugin-hooks.js");
+  const previous = globalThis.ego;
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      // The disable is never answered.
+      if (
+        request.method === "Page.setInterceptFileChooserDialog" &&
+        request.params.enabled === false
+      ) {
+        return;
+      }
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-silent-disable" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  const timers = () =>
+    process.getActiveResourcesInfo().filter((kind) => kind === "Timeout")
+      .length;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-silent-disable",
+      flatten: true,
+    });
+    const sessionId = attached.result.sessionId;
+    const controller = new AbortController();
+    const interception = runWithAbortSignal(controller.signal, () =>
+      prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
+    );
+    await interception.ready;
+    controller.abort(new Error("plugin timed out"));
+    const before = timers();
+    await runAmbientCleanups(controller.signal);
+    // The waiter's own timer was cleared; no 15 s response timer remains.
+    assert.ok(timers() < before, "no timer outlives the cleanup");
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 function pageEnableHoldingRuntime(methods) {
   const held = new Map();
   const runtime = {
