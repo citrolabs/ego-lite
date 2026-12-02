@@ -13,6 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { registerRoundFinalizer } from "../output-sink.js";
 import { readMaintenanceState, writeMaintenanceState } from "./maintenance.js";
 import {
+  INDEX_RETRY_MS,
   officialIndexIsStale,
   officialIndexUrl,
   pluginPaths,
@@ -121,7 +122,9 @@ export async function scheduleBackgroundMaintenance(
 ): Promise<boolean> {
   try {
     if (!backgroundMaintenanceEnabled()) return false;
-    if (!requested && !officialIndexIsStale(now)) return false;
+    if (!requested && !officialIndexIsStale(now) && !retryDue(now)) {
+      return false;
+    }
     if (!mayStart(now)) return false;
     const launch = await findLaunch(ego);
     if (!launch) return false;
@@ -139,6 +142,20 @@ export async function scheduleBackgroundMaintenance(
     // Maintenance is an optimisation; a round must never fail because of it.
     return false;
   }
+}
+
+/**
+ * A run whose index fetch or a download failed is retried after the same
+ * cooldown as a failed index fetch, not only when the index expires.
+ */
+function retryDue(now: number): boolean {
+  const { finishedAt, results, error } = readMaintenanceState();
+  const failed =
+    error !== undefined ||
+    (results || []).some((result) => result.status === "failed");
+  return (
+    failed && finishedAt !== undefined && now - finishedAt >= INDEX_RETRY_MS
+  );
 }
 
 function mayStart(now: number): boolean {

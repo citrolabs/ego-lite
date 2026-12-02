@@ -7,7 +7,12 @@ import {
   schemaOptionalArgs,
   schemaResultShape,
 } from "./json-schema.js";
-import { hostMatches, urlHostname, type PluginManifest } from "./manifest.js";
+import {
+  hostMatches,
+  isApiCompatible,
+  urlHostname,
+  type PluginManifest,
+} from "./manifest.js";
 import { pluginPaths, readJsonFile, writeJsonFile } from "./store.js";
 import { knownPlugins } from "./catalog.js";
 import { runtimeInstanceId } from "../page-ledger.js";
@@ -79,9 +84,14 @@ export async function buildRoundHints(
   const seenPath = pluginPaths().hints;
   const seenBefore = pruneSeen(readJsonFile<SeenFile>(seenPath) || {});
   // Only plugins that run now: official ones not downloaded yet are hinted
-  // once background maintenance has installed them.
+  // once background maintenance has installed them, and a plugin built for
+  // another plugin API never runs here.
   const hintable = knownPlugins().filter(
-    (plugin) => plugin.manifest && !plugin.revoked && plugin.installed,
+    (plugin) =>
+      plugin.manifest &&
+      !plugin.revoked &&
+      plugin.installed &&
+      isApiCompatible(plugin.manifest),
   );
   // A space that already saw (or used) every plugin needs no URL lookup.
   const pages = [...touched.values()].filter(({ page, task }) =>

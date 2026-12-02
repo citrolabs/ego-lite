@@ -510,10 +510,12 @@ export function installBundleIf(
   }
   return withStoreLock(() => {
     if (expect !== undefined) {
-      const current = readLock().plugins[id];
+      const lock = readLock();
+      const current = lock.plugins[id];
+      // An automatic first install also yields to a removal made meanwhile.
       const unchanged =
         expect === null
-          ? current === undefined
+          ? current === undefined && !lock.removed?.includes(id)
           : current !== undefined &&
             current.version === expect.version &&
             current.integrity === expect.integrity &&
@@ -690,8 +692,11 @@ export function removeInstalled(id: string): boolean {
     const lock = readLock();
     const existed = Boolean(lock.plugins[id]);
     // Background maintenance installs every official plugin; remember that
-    // the user did not want this one.
-    if (lock.plugins[id]?.source === "official") {
+    // the user did not want this one, also before its first download.
+    const official = lock.plugins[id]
+      ? lock.plugins[id].source === "official"
+      : loadOfficialCatalog().plugins.has(id);
+    if (official) {
       lock.removed = [...new Set([...(lock.removed || []), id])];
     }
     delete lock.plugins[id];

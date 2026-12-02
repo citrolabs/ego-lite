@@ -2144,6 +2144,18 @@ test("hints offer only plugins that are installed", async (t) => {
   const offer = await buildRoundHints(url);
   assert.ok(offer, "the downloaded plugin is hinted");
   assert.match(offer.text, /demo\/read/);
+
+  // A plugin built for another plugin API never runs here, so no hint.
+  writePlugin(join(box.home, "local", "future"), {
+    id: "future",
+    version: "1.0.0",
+    api: 999,
+  });
+  resetHints();
+  notePageTouched(hintPage, hintTask);
+  const again = await buildRoundHints(url);
+  assert.match(again.text, /demo\/read/);
+  assert.doesNotMatch(again.text, /future/);
 });
 
 test("maintenance installs every official plugin the user did not remove", async (t) => {
@@ -2161,6 +2173,21 @@ test("maintenance installs every official plugin the user did not remove", async
   assert.deepEqual(await box.maintain(), [], "a removed plugin stays removed");
   assert.equal(readLock().plugins.alpha, undefined);
   assert.deepEqual(readLock().removed, ["alpha"]);
+
+  // Removing a published plugin before its first download also sticks,
+  // including a download that was already under way.
+  box.publish("remote", { id: "gamma", version: "1.0.0" });
+  assert.equal((await refreshOfficialIndex(1_000)).ok, true);
+  assert.equal(await removePlugin("gamma"), false, "nothing was installed");
+  assert.deepEqual(readLock().removed, ["alpha", "gamma"]);
+  assert.deepEqual(await box.maintain(), []);
+  const pending = join(box.root, "pending-gamma");
+  writePlugin(pending, { id: "gamma", version: "1.0.0" });
+  assert.equal(
+    installBundleIf(bundleFromDirectory(pending), { source: "official" }, null),
+    undefined,
+  );
+  assert.equal(readLock().plugins.gamma, undefined);
 
   // Installing it explicitly brings it back under maintenance.
   await installPlugin("alpha");
@@ -2229,6 +2256,21 @@ test("background maintenance starts only when due, enabled and not already runni
   assert.equal(await schedule(), true, "requested");
   assert.equal(started.length, 2);
   assert.equal(pluginMaintenanceRequested(), false, "the request was served");
+
+  // A failed download is retried after a cooldown, before the index expires.
+  const failed = [{ id: "demo", status: "failed", error: "HTTP 503" }];
+  writeState({
+    startedAt: 1,
+    finishedAt: Date.now() - 60_000,
+    results: failed,
+  });
+  assert.equal(await schedule(), false, "cooling down");
+  writeState({
+    startedAt: 1,
+    finishedAt: Date.now() - 11 * 60_000,
+    results: failed,
+  });
+  assert.equal(await schedule(), true, "retry after a failure");
 });
 
 test("a round's request starts maintenance at once, even if its script then throws", async (t) => {

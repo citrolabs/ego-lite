@@ -73,7 +73,8 @@ in background maintenance (`src/plugins/background.ts` and
 `maintenance.ts`):
 
 - At the end of every round, the SDK starts maintenance when the index is
-  due (24 hours after a successful fetch, 10 minutes after a failed one). A
+  due (24 hours after a successful fetch, 10 minutes after a failed one) or
+  the last run failed to download a plugin (retried after 10 minutes). A
   missing, withdrawn, modified, or `SITE_CHANGED` official plugin starts it
   at once, because a round whose script throws skips its end-of-round work.
   It starts at most one run per minute, and a run counts as in progress for
@@ -100,7 +101,7 @@ Installed official plugins update automatically to the newest version within
 their major version. `pinPlugin(id, version?)` stops that,
 `unpinPlugin(id)` resumes it, `updatePlugin(id?)` updates now (crossing
 major versions), and `rollbackPlugin(id)` returns to the previous version and
-pins it. `removePlugin(id)` on an official plugin records it in `lock.json`
+pins it. `removePlugin(id)` on an official plugin, installed or not yet downloaded, records it in `lock.json`
 `removed`, so maintenance does not install it again; installing it clears that.
 
 ### Third-party plugins
