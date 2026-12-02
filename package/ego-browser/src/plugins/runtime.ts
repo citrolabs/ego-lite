@@ -18,6 +18,7 @@ import { withPage } from "../native-gate.js";
 import {
   pluginRunContext,
   resetAmbientInput,
+  runAmbientCleanups,
   runWithAbortSignal,
   runWithoutAbortSignal,
 } from "../plugin-hooks.js";
@@ -450,6 +451,7 @@ async function executeCommand(
     // process may exit.
     controller.abort(finished());
     await releaseHeldInput(controller.signal);
+    await runAmbientCleanups(controller.signal);
     await Promise.allSettled([...liveness.childCleanups]);
   } catch (error) {
     // After a timeout the plugin's code may still be running; every further
@@ -458,6 +460,9 @@ async function executeCommand(
     // Release keys and buttons the plugin still holds before its timers stop
     // holding the process open; otherwise the process may exit mid-press.
     await releaseHeldInput(controller.signal);
+    // Waiters it armed (file chooser, download) are disposed before the
+    // caller's next wait and before the round may end.
+    await runAmbientCleanups(controller.signal);
     // Nested runs cancelled with this one release their input too; settle
     // only once they have (each cleanup is bounded).
     await Promise.allSettled([...liveness.childCleanups]);

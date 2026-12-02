@@ -1494,6 +1494,38 @@ test("after a timeout the real keyboard controller no longer holds the released 
   assert.equal(down.modifiers, 0, "a plain press sends no Ctrl");
 });
 
+test("a timed-out plugin's armed waiters are disposed before TIMEOUT is reported", async (t) => {
+  const box = sandbox(t);
+  const { onAmbientCleanup } = await import("../../dist/src/plugin-hooks.js");
+  let disposed = false;
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    waitForThing() {
+      // Like waitForFileChooser: a Page-level waiter the plugin armed.
+      onAmbientCleanup(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        disposed = true;
+      });
+      return new Promise(() => {});
+    }
+  }
+  box.publish("remote", {
+    id: "waiter",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      await page.waitForThing();
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await box.maintain();
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "waiter/read", {}, { timeout: 30 }),
+    { code: "TIMEOUT" },
+  );
+  assert.equal(disposed, true, "the waiter was disposed first");
+});
+
 test("a timed-out plugin waiting inside a gated key press frees the Page at once", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");

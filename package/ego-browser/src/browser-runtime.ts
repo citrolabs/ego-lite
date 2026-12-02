@@ -1,5 +1,6 @@
 import {
   ambientAbortSignal,
+  onAmbientCleanup,
   runAsSharedWork,
   throwIfAmbientAborted,
 } from "./plugin-hooks.js";
@@ -1333,6 +1334,11 @@ export function prepareFileChooser(
     },
   };
   target.fileChooserInterception = interception;
+  // A cancelled site plugin must not leave the Page waiting for a chooser.
+  const unregister = onAmbientCleanup(() =>
+    interception.dispose(new Error("the site plugin was cancelled")),
+  );
+  void event.then(unregister, unregister);
   interception.ready = rawCdp(
     "Page.setInterceptFileChooserDialog",
     { enabled: true },

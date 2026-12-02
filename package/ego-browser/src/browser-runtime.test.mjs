@@ -2341,6 +2341,61 @@ test("file chooser interception suppresses the native picker and returns its inp
   }
 });
 
+test("a cancelled site plugin's file chooser waiter is disposed by its cleanup", async () => {
+  const { runAmbientCleanups, runWithAbortSignal } =
+    await import("../dist/src/plugin-hooks.js");
+  const previous = globalThis.ego;
+  const calls = [];
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      calls.push(request);
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-plugin-upload" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-plugin-upload",
+      flatten: true,
+    });
+    const sessionId = attached.result.sessionId;
+    const controller = new AbortController();
+    const interception = runWithAbortSignal(controller.signal, () =>
+      prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
+    );
+    await interception.ready;
+    controller.abort(new Error("plugin timed out"));
+    await runAmbientCleanups(controller.signal);
+
+    await assert.rejects(interception.event, /site plugin was cancelled/);
+    assert(
+      calls.some(
+        (call) =>
+          call.method === "Page.setInterceptFileChooserDialog" &&
+          call.params.enabled === false,
+      ),
+      "interception was turned off",
+    );
+    // The caller can wait for a chooser on the same Page again.
+    const next = prepareFileChooser(sessionId, {
+      timeoutMs: 1_000,
+      cancel: false,
+    });
+    await next.ready;
+    await next.dispose();
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 function pageEnableHoldingRuntime(methods) {
   const held = new Map();
   const runtime = {

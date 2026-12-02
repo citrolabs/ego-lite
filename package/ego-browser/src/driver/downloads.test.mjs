@@ -591,3 +591,26 @@ test("disposing the SDK removes only this process's download files", async () =>
 test.after(async () => {
   await rm(stateDir, { recursive: true, force: true });
 });
+
+test("a cancelled site plugin's download waiter restores the behavior and frees the Page", async () => {
+  const { runAmbientCleanups, runWithAbortSignal } =
+    await import("../../dist/src/plugin-hooks.js");
+  const services = recordingServices();
+  const controller = new AbortController();
+  const interception = runWithAbortSignal(controller.signal, () =>
+    preparePageDownload(services, "target-plugin", { timeoutMs: 60_000 }),
+  );
+  await interception.ready("session-plugin");
+  controller.abort(new Error("plugin timed out"));
+  await runAmbientCleanups(controller.signal);
+
+  await assert.rejects(interception.event, /site plugin was cancelled/);
+  assert.deepEqual(behaviorCalls(services.calls).at(-1), {
+    behavior: "default",
+    sessionId: "session-plugin",
+  });
+  const next = preparePageDownload(services, "target-plugin", {
+    timeoutMs: 1_000,
+  });
+  await next.dispose();
+});

@@ -97,6 +97,60 @@ export function abortableSleep(ms: number): Promise<void> {
   });
 }
 
+type AbortCleanup = () => unknown;
+const abortCleanups = new WeakMap<AbortSignal, Set<AbortCleanup>>();
+const cleanedUp = new WeakSet<AbortSignal>();
+
+/**
+ * Register how to undo browser state that code running under an ambient abort
+ * signal set up and still owns, such as an armed file chooser or download
+ * waiter. When that code ends, the plugin runtime awaits these cleanups
+ * outside the cancelled context, so the caller's next wait does not find the
+ * Page still claimed and the round does not end before the browser is reset.
+ * Returns a function that unregisters the cleanup once the state is released.
+ */
+export function onAmbientCleanup(cleanup: AbortCleanup): () => void {
+  const signal = ambientAbort.getStore();
+  if (!signal) return () => {};
+  // Registered after cleanup already ran: undo it right away.
+  if (cleanedUp.has(signal)) {
+    void runWithoutAbortSignal(() => Promise.resolve().then(cleanup)).catch(
+      () => {},
+    );
+    return () => {};
+  }
+  let cleanups = abortCleanups.get(signal);
+  if (!cleanups) abortCleanups.set(signal, (cleanups = new Set()));
+  cleanups.add(cleanup);
+  return () => {
+    cleanups.delete(cleanup);
+  };
+}
+
+/** Run the cleanups registered under `signal`, each bounded. Never rejects. */
+export async function runAmbientCleanups(
+  signal: AbortSignal,
+  timeoutMs = 3_000,
+): Promise<void> {
+  cleanedUp.add(signal);
+  const cleanups = abortCleanups.get(signal);
+  if (!cleanups) return;
+  abortCleanups.delete(signal);
+  await runWithoutAbortSignal(() =>
+    Promise.allSettled(
+      [...cleanups].map((cleanup) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        return Promise.race([
+          Promise.resolve().then(cleanup),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+          }),
+        ]).finally(() => clearTimeout(timer));
+      }),
+    ),
+  );
+}
+
 const inputResets = new WeakMap<AbortSignal, Set<() => void>>();
 
 /**

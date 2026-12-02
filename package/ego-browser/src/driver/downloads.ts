@@ -9,6 +9,7 @@ import {
 import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { runtimeStateDir } from "../env.js";
+import { onAmbientCleanup } from "../plugin-hooks.js";
 
 type DownloadServices = {
   cdp(
@@ -236,6 +237,12 @@ export function preparePageDownload(
     resolveCompletion({ failure: "download waiter was disposed" });
   };
   activeInterceptions.add(disposeSynchronously);
+  // A cancelled site plugin must not leave the Page waiting for a download or
+  // the shared download behavior changed.
+  const unregister = onAmbientCleanup(() =>
+    interception.dispose(new Error("the site plugin was cancelled")),
+  );
+  void completion.then(unregister);
   const timer = setTimeout(() => {
     if (guid || disposed || settled) return;
     disposed = true;
@@ -253,7 +260,7 @@ export function preparePageDownload(
     })();
   }, timeoutMs);
 
-  return {
+  const interception: DownloadInterception = {
     async ready(sessionId: string) {
       if (disposed || settled) {
         throw new Error("download waiter is no longer active");
@@ -283,6 +290,7 @@ export function preparePageDownload(
       resolveCompletion({ failure: reason.message });
     },
   };
+  return interception;
 }
 
 class PageDownloadArtifact implements DownloadArtifact {
