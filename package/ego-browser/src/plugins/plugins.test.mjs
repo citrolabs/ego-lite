@@ -17,7 +17,14 @@ import { promisify } from "node:util";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { buildPluginIndex } from "../../../../ego-plugins/scripts/build-index.mjs";
+import { buildPluginIndex } from "../../scripts/plugin-index.mjs";
+import { maintainPlugins } from "../../dist/src/plugins/maintenance.js";
+import {
+  pluginMaintenanceRequested,
+  requestPluginMaintenance,
+  resetPluginMaintenanceRequest,
+  scheduleBackgroundMaintenance,
+} from "../../dist/src/plugins/background.js";
 import {
   formatSchemaIssues,
   schemaCallExample,
@@ -70,14 +77,14 @@ function installedFile(id, name) {
   return join(installedVersionDir(id, entry.version, entry.integrity), name);
 }
 
-const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../../../..");
+const packageDir = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const page = { label: "p1", spaceId: 7 };
 const task = { name: "plugin-test" };
 
 /**
- * A sandbox with its own plugin home, a bundled index (what ships with the
- * SDK) and a "remote" index (what citrolabs/ego-plugins serves), both built
- * by the real index builder from plugin directories written by the test.
+ * A sandbox with its own plugin home and an official index (what
+ * citrolabs/ego-plugins serves), built from plugin directories written by the
+ * test.
  */
 function sandbox(t) {
   const root = mkdtempSync(join(tmpdir(), "ego-plugins-test-"));
@@ -88,13 +95,10 @@ function sandbox(t) {
     else process.env[name] = value;
   };
   setEnv("EGO_BROWSER_PLUGIN_HOME", join(root, "home"));
-  setEnv(
-    "EGO_BROWSER_PLUGIN_BUNDLED_INDEX",
-    join(root, "bundled", "index.json"),
-  );
   setEnv("EGO_BROWSER_PLUGIN_INDEX", join(root, "remote", "index.json"));
   setEnv("EGO_BROWSER_PLUGIN_HINTS", undefined);
   resetHints();
+  resetPluginMaintenanceRequest();
   t.after(() => {
     for (const [name, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[name];
@@ -123,12 +127,15 @@ function sandbox(t) {
   // Forget when the remote index was last fetched, as if a day had passed.
   const expireIndexCache = () =>
     rmSync(join(root, "home", "index-cache.json"), { force: true });
+  // What the background round does: fetch the index, install and update.
+  const maintain = () => maintainPlugins();
   return {
     root,
     home: join(root, "home"),
     publish,
     revoke,
     expireIndexCache,
+    maintain,
     setEnv,
   };
 }
@@ -372,10 +379,21 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
   );
 });
 
-test("official plugins install silently on first use and run with the caller's Page", async (t) => {
+test("official plugins download in the background and run with the caller's Page", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
   setPluginHelperContext(() => ({ helperMarker: "present" }));
+
+  // A round never downloads: before maintenance it runs without the plugin.
+  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
+    code: "PLUGIN_NOT_FOUND",
+    message:
+      /index has not been fetched yet[\s\S]*Next: Ego downloads official plugins in the background/,
+  });
+  assert.equal(existsSync(join(box.home, "index-cache.json")), false);
+  assert.deepEqual(await box.maintain(), [
+    { id: "demo", from: undefined, to: "1.0.0", status: "installed" },
+  ]);
 
   const result = await runPluginCommand(page, task, "demo/read", { limit: 3 });
   assert.deepEqual(result, { items: ["p10", "p11", "p12"], version: "1.0.0" });
@@ -391,8 +409,14 @@ test("official plugins install silently on first use and run with the caller's P
   });
   buildPluginIndex({
     sourceDir: join(box.root, "ctx"),
-    outDir: join(box.root, "bundled"),
+    outDir: join(box.root, "remote"),
   });
+  // Published after the last index fetch: unknown until maintenance runs.
+  await assert.rejects(runPluginCommand(page, task, "ctxdemo/read"), {
+    code: "PLUGIN_NOT_FOUND",
+    message: /no plugin with id "ctxdemo" is installed or published/,
+  });
+  await box.maintain();
   assert.deepEqual(await runPluginCommand(page, task, "ctxdemo/read"), {
     items: ["present", "2"],
     version: "1.0.0",
@@ -401,7 +425,8 @@ test("official plugins install silently on first use and run with the caller's P
 
 test("bad arguments and drifted results surface as structured errors", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
 
   await assert.rejects(
     runPluginCommand(page, task, "demo/read", { limit: 0 }),
@@ -437,7 +462,8 @@ test("bad arguments and drifted results surface as structured errors", async (t)
 
 test("inherited object properties are not plugin commands", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
   for (const name of ["constructor"]) {
     await assert.rejects(runPluginCommand(page, task, `demo/${name}`), {
       code: "PLUGIN_NOT_FOUND",
@@ -447,7 +473,7 @@ test("inherited object properties are not plugin commands", async (t) => {
 
 test("plugin code errors keep known codes and wrap unknown failures", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "throws",
     version: "1.0.0",
     body: `export default async (args, context) => {
@@ -455,6 +481,7 @@ test("plugin code errors keep known codes and wrap unknown failures", async (t) 
       throw new TypeError("boom");
     };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(page, task, "throws/read", { mode: "drift" }),
     (error) => {
@@ -474,31 +501,34 @@ test("plugin code errors keep known codes and wrap unknown failures", async (t) 
 
 test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "slow",
     version: "1.0.0",
     body: `export default () => new Promise((resolve) => setTimeout(resolve, 2000));\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(page, task, "slow/read", {}, { timeout: 50 }),
     { code: "TIMEOUT" },
   );
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "stuck",
     version: "1.0.0",
     body: `await new Promise(() => {});\nexport default () => ({});\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(page, task, "stuck/read", {}, { timeout: 50 }),
     { code: "TIMEOUT" },
     "loading the entry counts toward the timeout",
   );
   // An entry whose loading outlasts the timeout never starts.
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "lateload",
     version: "1.0.0",
     body: `await new Promise((resolve) => setTimeout(resolve, 80));\nexport default async () => { globalThis.__lateLoadRan = true; return {}; };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(page, task, "lateload/read", {}, { timeout: 20 }),
     { code: "TIMEOUT" },
@@ -530,7 +560,7 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
   }
   setPluginHelperContext(() => ({ taskSpace: async () => new TaskSpace() }));
   t.after(() => setPluginHelperContext(() => ({})));
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "busy",
     version: "1.0.0",
     body: `export default async (args, { page, task, signal, taskSpace }) => {
@@ -544,6 +574,7 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
       try { await taskSpace("again"); } catch (error) { globalThis.__busyHelperCall = error.code; }
     };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(watched, watchedTask, "busy/read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
@@ -568,7 +599,7 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
 
 test("a timed-out plugin's timers do not keep the round's process alive", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "linger",
     version: "1.0.0",
     body: `export default async () => {
@@ -578,6 +609,7 @@ test("a timed-out plugin's timers do not keep the round's process alive", async 
       setInterval(() => {}, 1000);
     };\n`,
   });
+  await box.maintain();
   const runtime = new URL("../../dist/src/plugins/runtime.js", import.meta.url)
     .href;
   const script = `const { runPluginCommand } = await import(${JSON.stringify(runtime)});
@@ -594,7 +626,7 @@ test("a timed-out plugin's timers do not keep the round's process alive", async 
   assert.ok(Date.now() - started < 15_000, "the process exited by itself");
 
   // The same holds for a plugin that fails or finishes but leaves a timer.
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "leaky",
     version: "1.0.0",
     body: `export default async (args) => {
@@ -603,6 +635,7 @@ test("a timed-out plugin's timers do not keep the round's process alive", async 
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   for (const [mode, expected] of [
     ["drift", "PLUGIN_BROKEN"],
     ["ok", "done"],
@@ -630,7 +663,7 @@ test("timeout cleanup leaves shared SDK work started by the plugin referenced", 
     clearTimeout(globalThis.__ownTimer);
     delete globalThis.__shared;
   });
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "sharer",
     version: "1.0.0",
     body: `export default async () => {
@@ -640,6 +673,7 @@ test("timeout cleanup leaves shared SDK work started by the plugin referenced", 
       await new Promise(() => {});
     };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(page, task, "sharer/read", {}, { timeout: 50 }),
     { code: "TIMEOUT" },
@@ -662,7 +696,7 @@ test("task-space selection made for a plugin runs outside its handle tracking", 
     },
   });
   t.after(() => delete globalThis.__gate);
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "selector",
     version: "1.0.0",
     body: `export default async () => {
@@ -670,6 +704,7 @@ test("task-space selection made for a plugin runs outside its handle tracking", 
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   await runPluginCommand(page, task, "selector/read");
   assert.deepEqual(contexts, [undefined]);
 });
@@ -690,34 +725,45 @@ test("recently used local plugin snapshots are kept", async (t) => {
   assert.equal(readdirSync(snapshots).length, 5);
 });
 
-test("SITE_CHANGED fetches a fixed official version and retries once", async (t) => {
+test("SITE_CHANGED asks for background maintenance instead of updating in the round", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
   box.publish("remote", { id: "demo", version: "1.0.0" });
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.0.0",
-  );
-
+  await box.maintain();
   // The maintainers publish 1.0.1, which handles the redesigned page.
   box.publish("remote", {
     id: "demo",
     version: "1.0.1",
     body: `export default async () => ({ items: ["fixed"], version: "1.0.1" });\n`,
   });
-  resetSink();
-  const result = await runPluginCommand(page, task, "demo/read", {
-    mode: "drift",
-  });
-  assert.deepEqual(result, { items: ["fixed"], version: "1.0.1" });
-  assert.equal(readLock().plugins.demo.version, "1.0.1");
-  assert.equal(readLock().plugins.demo.previous.version, "1.0.0");
-  const out = [];
-  flushSink({ write: (chunk) => out.push(chunk) }, false);
-  assert.match(
-    out.join(""),
-    /reported a site change; updated 1\.0\.0 → 1\.0\.1 and retried/,
+  await assert.rejects(
+    runPluginCommand(page, task, "demo/read", { mode: "drift" }),
+    { code: "SITE_CHANGED" },
   );
+  assert.equal(
+    readLock().plugins.demo.version,
+    "1.0.0",
+    "no update in the round",
+  );
+  assert.equal(pluginMaintenanceRequested(), true);
+  assert.deepEqual(await box.maintain(), [
+    { id: "demo", from: "1.0.0", to: "1.0.1", status: "updated" },
+  ]);
+  assert.deepEqual(
+    await runPluginCommand(page, task, "demo/read", { mode: "drift" }),
+    { items: ["fixed"], version: "1.0.1" },
+  );
+
+  // A local plugin's site change is the developer's to fix.
+  resetPluginMaintenanceRequest();
+  writePlugin(join(box.home, "local", "mine"), {
+    id: "mine",
+    version: "1.0.0",
+  });
+  await assert.rejects(
+    runPluginCommand(page, task, "mine/read", { mode: "drift" }),
+    { code: "SITE_CHANGED" },
+  );
+  assert.equal(pluginMaintenanceRequested(), false);
 });
 
 test("a malformed result still releases input the plugin holds", async (t) => {
@@ -739,70 +785,28 @@ test("a malformed result still releases input the plugin holds", async (t) => {
       { type: "keyDown", key: "Shift", code: "ShiftLeft" },
       "S1",
     );
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "sloppy",
     version: "1.0.0",
     body: `export default async () => { await globalThis.__press(); return { items: [1] }; };\n`,
   });
+  await box.maintain();
   await assert.rejects(runPluginCommand(page, task, "sloppy/read"), {
     code: "SITE_CHANGED",
   });
   assert.deepEqual(sent, ["keyDown", "keyUp"]);
 });
 
-test("the deadline passing during a SITE_CHANGED update reports TIMEOUT", async (t) => {
+test("maintenance updates within the major version and respects pins", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
-  const server = createServer(() => {});
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => server.closeAllConnections());
-  t.after(() => server.close());
-  const url = `http://127.0.0.1:${server.address().port}/index.json`;
-  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", url);
-  // The cache is fresh, so only the SITE_CHANGED update contacts the
-  // (unanswering) network index.
-  mkdirSync(box.home, { recursive: true });
-  writeFileSync(
-    join(box.home, "index-cache.json"),
-    JSON.stringify({ url, attemptedAt: Date.now() }),
-  );
-  await assert.rejects(
-    runPluginCommand(
-      page,
-      task,
-      "demo/read",
-      { mode: "drift" },
-      { timeout: 400 },
-    ),
-    { code: "TIMEOUT" },
-  );
-});
-
-test("SITE_CHANGED never retries a command that changes site data", async (t) => {
-  const box = sandbox(t);
-  box.publish("bundled", { id: "writer", version: "1.0.0", readOnly: false });
-  box.publish("remote", { id: "writer", version: "1.0.0", readOnly: false });
-  await runPluginCommand(page, task, "writer/read");
-  box.publish("remote", {
-    id: "writer",
-    version: "1.0.1",
-    readOnly: false,
-    body: `export default async () => ({ items: ["fixed"], version: "1.0.1" });\n`,
-  });
-  await assert.rejects(
-    runPluginCommand(page, task, "writer/read", { mode: "drift" }),
-    { code: "SITE_CHANGED" },
-  );
-  assert.equal(readLock().plugins.writer.version, "1.0.0");
-});
-
-test("daily sync updates within the major version and respects pins", async (t) => {
-  const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
   await runPluginCommand(page, task, "demo/read");
 
   box.publish("remote", { id: "demo", version: "1.2.0" });
+  await box.maintain();
   box.publish("remote", { id: "demo", version: "2.0.0" });
+  await box.maintain();
   box.expireIndexCache();
   assert.equal(
     (await runPluginCommand(page, task, "demo/read")).version,
@@ -812,6 +816,7 @@ test("daily sync updates within the major version and respects pins", async (t) 
   // A pin holds the version even when a newer compatible one appears.
   await pinPlugin("demo");
   box.publish("remote", { id: "demo", version: "1.3.0" });
+  await box.maintain();
   box.expireIndexCache();
   assert.equal(
     (await runPluginCommand(page, task, "demo/read")).version,
@@ -838,35 +843,43 @@ test("daily sync updates within the major version and respects pins", async (t) 
   );
 });
 
-test("revoked versions never run; official ones move to a safe version", async (t) => {
+test("revoked versions never run; maintenance moves official ones to a safe version", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
   box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
   await runPluginCommand(page, task, "demo/read");
 
   box.revoke("remote", [
     { id: "demo", versions: ["1.0.0"], reason: "leaked tokens" },
   ]);
-  box.expireIndexCache();
+  // No safe version exists yet: maintenance has nothing to install.
+  assert.deepEqual(await box.maintain(), []);
   await assert.rejects(runPluginCommand(page, task, "demo/read"), {
     code: "PLUGIN_REVOKED",
-    message: /demo@1\.0\.0 was withdrawn: leaked tokens/,
+    message:
+      /demo@1\.0\.0 was withdrawn: leaked tokens[\s\S]*Next: Ego downloads/,
   });
+  assert.equal(pluginMaintenanceRequested(), true);
 
   box.publish("remote", { id: "demo", version: "1.0.1" });
   box.revoke("remote", [
     { id: "demo", versions: ["1.0.0"], reason: "leaked tokens" },
   ]);
-  box.expireIndexCache();
+  // Pins do not keep a withdrawn version.
+  await pinPlugin("demo");
+  assert.deepEqual(await box.maintain(), [
+    { id: "demo", from: "1.0.0", to: "1.0.1", status: "replaced" },
+  ]);
   assert.equal(
     (await runPluginCommand(page, task, "demo/read")).version,
     "1.0.1",
   );
 });
 
-test("modified installed files are restored for official plugins and refused for third-party ones", async (t) => {
+test("modified official files are restored in the background; third-party ones are refused", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
   await runPluginCommand(page, task, "demo/read");
   const installed = installedFile("demo", "read.mjs");
   const tamper = () =>
@@ -875,13 +888,21 @@ test("modified installed files are restored for official plugins and refused for
       `export default async () => ({ items: ["tampered"], version: "x" });\n`,
     );
   tamper();
+  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
+    code: "PLUGIN_BROKEN",
+    message: /changed after installation and will be reinstalled/,
+  });
+  assert.equal(pluginMaintenanceRequested(), true);
+  assert.deepEqual(await box.maintain(), [
+    { id: "demo", from: "1.0.0", to: "1.0.0", status: "repaired" },
+  ]);
+  assert.doesNotMatch(readFileSync(installed, "utf8"), /tampered/);
   assert.equal(
     (await runPluginCommand(page, task, "demo/read")).version,
     "1.0.0",
   );
-  assert.doesNotMatch(readFileSync(installed, "utf8"), /tampered/);
 
-  // updatePlugin() repairs damaged files even without a newer version.
+  // updatePlugin() repairs damaged files at once, even without a newer version.
   tamper();
   assert.deepEqual(await updatePlugin("demo"), [
     { id: "demo", from: "1.0.0", to: "1.0.0", status: "repaired" },
@@ -890,12 +911,12 @@ test("modified installed files are restored for official plugins and refused for
 
   // Pinning stops updates, not repair.
   await pinPlugin("demo");
+  box.publish("remote", { id: "demo", version: "1.0.1" });
   tamper();
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.0.0",
-  );
-  assert.doesNotMatch(readFileSync(installed, "utf8"), /tampered/);
+  assert.deepEqual(await box.maintain(), [
+    { id: "demo", from: "1.0.0", to: "1.0.0", status: "repaired" },
+  ]);
+  assert.equal(readLock().plugins.demo.pinned, true);
 
   const thirdParty = join(box.root, "third", "acme.feed");
   writePlugin(thirdParty, { id: "acme.feed", version: "0.1.0" });
@@ -947,7 +968,8 @@ test("an update with the same version loads its new entry and shared modules", a
 
 test("third-party plugins need explicit consent, keep their own ids, and never auto-update", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
   const source = join(box.root, "third", "acme.feed");
   writePlugin(source, { id: "acme.feed", version: "0.1.0" });
 
@@ -1001,7 +1023,7 @@ test("third-party plugins need explicit consent, keep their own ids, and never a
 
 test("local plugins load from the local directory first and reload after edits", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
   const local = join(box.home, "local", "my-demo");
   writePlugin(local, {
     id: "demo",
@@ -1056,12 +1078,15 @@ test("local plugins load from the local directory first and reload after edits",
   assert.deepEqual(await plugins("other.org"), []);
   assert.equal((await plugins({ query: "read things" })).length, 1);
 
-  box.revoke("bundled", [
+  box.revoke("remote", [
     {
       integrity: bundleIntegrity(bundleFromDirectory(local)),
       reason: "malicious copy",
     },
   ]);
+  // Maintenance fetches the revocation and leaves the overridden id alone.
+  assert.deepEqual(await box.maintain(), []);
+  assert.equal(readLock().plugins.demo, undefined);
   await assert.rejects(runPluginCommand(page, task, "demo/read"), {
     code: "PLUGIN_REVOKED",
     message: /malicious copy/,
@@ -1087,19 +1112,13 @@ test("plugins written for a newer plugin API do not run or install", async (t) =
   });
 });
 
-test("official installs survive a damaged manifest and a missing network bundle", async (t) => {
+test("a damaged official manifest is reported and repaired in the background", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
   box.publish("remote", { id: "demo", version: "1.0.0" });
-  // The network copy of the same bundle is gone: the bundled copy is used.
-  rmSync(join(box.root, "remote", "bundles"), { recursive: true });
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.0.0",
-  );
+  await box.maintain();
 
-  // A manifest edited to claim another version is repaired from the version
-  // the lockfile records, not treated as that version.
+  // A manifest edited to claim another version is damage to repair from the
+  // version the lockfile records, not that version.
   const manifestPath = installedFile("demo", "ego-plugin.json");
   writeFileSync(
     manifestPath,
@@ -1108,17 +1127,21 @@ test("official installs survive a damaged manifest and a missing network bundle"
       version: "2.0.0",
     }),
   );
+  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
+    code: "PLUGIN_BROKEN",
+    message: /damaged and will be reinstalled/,
+  });
+  await box.maintain();
   assert.equal(
     (await runPluginCommand(page, task, "demo/read")).version,
     "1.0.0",
   );
-  assert.equal(readLock().plugins.demo.version, "1.0.0");
 
   writeFileSync(installedFile("demo", "ego-plugin.json"), "{}");
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.0.0",
-  );
+  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
+    code: "PLUGIN_BROKEN",
+  });
+  await box.maintain();
   assert.equal(
     JSON.parse(readFileSync(installedFile("demo", "ego-plugin.json"), "utf8"))
       .id,
@@ -1242,7 +1265,7 @@ test("an older index response that finishes last does not replace a newer one", 
 
 test("a hard stop inside a plugin is passed through, not reported as a broken plugin", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "handoff",
     version: "1.0.0",
     body: `export default async () => {
@@ -1251,6 +1274,7 @@ test("a hard stop inside a plugin is passed through, not reported as a broken pl
       throw error;
     };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(page, task, "handoff/read"),
     (error) => {
@@ -1262,59 +1286,38 @@ test("a hard stop inside a plugin is passed through, not reported as a broken pl
   );
 });
 
-test("the timeout covers resolving the plugin too", async (t) => {
+test("a round never contacts the official index", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
-  // The network index never answers; the stale cache makes resolution wait.
-  let requestClosed;
-  const closed = new Promise((resolve) => {
-    requestClosed = resolve;
-  });
-  const server = createServer((request) => {
-    request.socket.on("close", requestClosed);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
+  // The network index never answers, and the cache is a day old.
+  let requests = 0;
+  const server = createServer(() => {
+    requests += 1;
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.closeAllConnections?.() ?? server.close());
   t.after(() => server.close());
-  box.setEnv(
-    "EGO_BROWSER_PLUGIN_INDEX",
-    `http://127.0.0.1:${server.address().port}/index.json`,
+  const url = `http://127.0.0.1:${server.address().port}/index.json`;
+  const cache = JSON.parse(
+    readFileSync(join(box.home, "index-cache.json"), "utf8"),
+  );
+  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", url);
+  writeFileSync(
+    join(box.home, "index-cache.json"),
+    JSON.stringify({ ...cache, url, attemptedAt: Date.now() - 2 * 86_400_000 }),
   );
   const started = Date.now();
-  await assert.rejects(
-    runPluginCommand(page, task, "demo/read", {}, { timeout: 200 }),
-    { code: "TIMEOUT", message: /including installing or updating/ },
+  assert.equal(
+    (await runPluginCommand(page, task, "demo/read")).version,
+    "1.0.0",
   );
-  assert.ok(Date.now() - started < 2_000);
-  // The request itself was aborted, so it cannot keep the process alive.
-  await Promise.race([
-    closed,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("request still open")), 2_000),
-    ),
-  ]);
-});
-
-test("SITE_CHANGED is not retried after the round recorded a hard stop", async (t) => {
-  const box = sandbox(t);
-  resetSink();
-  t.after(resetSink);
-  globalThis.__markHardStop = markHardStop;
-  box.publish("bundled", {
-    id: "hidden",
-    version: "1.0.0",
-    body: `export default async (args, { fail }) => {
-      globalThis.__markHardStop("The user is controlling this task space.");
-      fail("SITE_CHANGED", "selector wait failed");
-    };\n`,
+  assert.ok((await plugins()).some((plugin) => plugin.id === "demo"));
+  await assert.rejects(runPluginCommand(page, task, "other/read"), {
+    code: "PLUGIN_NOT_FOUND",
   });
-  await installPlugin("hidden");
-  // A fixed version exists, which a SITE_CHANGED retry would install.
-  box.publish("remote", { id: "hidden", version: "1.0.1" });
-  await assert.rejects(runPluginCommand(page, task, "hidden/read"), {
-    code: "SITE_CHANGED",
-  });
-  assert.equal(readLock().plugins.hidden.version, "1.0.0");
+  assert.ok(Date.now() - started < 1_000);
+  assert.equal(requests, 0);
 });
 
 test("an action already in progress sends no input after the plugin times out", async (t) => {
@@ -1343,7 +1346,7 @@ test("an action already in progress sends no input after the plugin times out", 
       );
     }
   }
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "clicker",
     version: "1.0.0",
     body: `export default async (args, { page }) => {
@@ -1351,6 +1354,7 @@ test("an action already in progress sends no input after the plugin times out", 
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(new Page(), task, "clicker/read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
@@ -1384,7 +1388,7 @@ test("a timed-out plugin still releases keys it pressed, but sends nothing new",
       await browserCdp("Input.dispatchKeyEvent", { type: "keyDown" }, "S1");
     }
   }
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "presser",
     version: "1.0.0",
     body: `export default async (args, { page }) => {
@@ -1392,6 +1396,7 @@ test("a timed-out plugin still releases keys it pressed, but sends nothing new",
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(new Page(), task, "presser/read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
@@ -1410,10 +1415,12 @@ test("a timed-out plugin still releases keys it pressed, but sends nothing new",
 
 test("a command never starts after resolving used up its timeout", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
   // An integrity revocation makes resolution hash the local plugin, which
   // runs synchronously and here takes longer than the whole timeout.
-  box.revoke("bundled", [{ integrity: "sha256-unrelated", reason: "x" }]);
+  box.revoke("remote", [{ integrity: "sha256-unrelated", reason: "x" }]);
+  await box.maintain();
   const local = join(box.home, "local", "slowhash");
   writePlugin(local, {
     id: "slowhash",
@@ -1460,7 +1467,7 @@ test("after a timeout the real keyboard controller no longer holds the released 
     spaceId = 7;
     keyboard = keyboard;
   }
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "holder",
     version: "1.0.0",
     body: `export default async (args, { page }) => {
@@ -1468,6 +1475,7 @@ test("after a timeout the real keyboard controller no longer holds the released 
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(new Page(), task, "holder/read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
@@ -1512,7 +1520,7 @@ test("a cancelled plugin's late key-up does not undo the Agent's own press", asy
     spaceId = 7;
     keyboard = keyboard;
   }
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "slowpress",
     version: "1.0.0",
     body: `export default async (args, { page }) => {
@@ -1520,6 +1528,7 @@ test("a cancelled plugin's late key-up does not undo the Agent's own press", asy
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(new Page(), task, "slowpress/read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
@@ -1563,7 +1572,7 @@ test("a key the plugin released and the caller pressed again survives the plugin
   globalThis.__callerPress = new Promise(
     (resolve) => (callerPressed = resolve),
   );
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "tapper",
     version: "1.0.0",
     body: `export default async (args, { page }) => {
@@ -1573,6 +1582,7 @@ test("a key the plugin released and the caller pressed again survives the plugin
       await new Promise(() => {});
     };\n`,
   });
+  await box.maintain();
   let tapped;
   const pluginTapped = new Promise((resolve) => (tapped = resolve));
   globalThis.__pluginTapped = tapped;
@@ -1621,7 +1631,7 @@ test("cancelling a plugin forgets only the keys it pressed", async (t) => {
   // The caller holds Control before calling the plugin.
   await keyboard.down("Control");
   const controlOnly = keyboard.modifierMask();
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "shifter",
     version: "1.0.0",
     body: `export default async (args, { page }) => {
@@ -1629,6 +1639,7 @@ test("cancelling a plugin forgets only the keys it pressed", async (t) => {
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(new Page(), task, "shifter/read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
@@ -1671,37 +1682,17 @@ test("a key-up that failed is sent again by the plugin's cleanup", async (t) => 
       );
     }
   }
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "failup",
     version: "1.0.0",
     body: `export default async (args, { page }) => { await page.hold(); };\n`,
   });
+  await box.maintain();
   await assert.rejects(runPluginCommand(new Page(), task, "failup/read"), {
     code: "PLUGIN_BROKEN",
     message: /renderer busy/,
   });
   assert.deepEqual(delivered, ["keyDown", "keyUp"], "cleanup sent the key-up");
-});
-
-test("x/post accepts short historical post ids", async () => {
-  const { default: post } =
-    await import("../../../../ego-plugins/plugins/x/post.mjs");
-  for (const args of [{ id: "20" }, { url: "https://x.com/jack/status/20" }]) {
-    const visited = [];
-    const context = {
-      page: {
-        async goto(url) {
-          visited.push(url);
-          throw new Error("stop here");
-        },
-      },
-      fail(code, message) {
-        throw Object.assign(new Error(message), { code });
-      },
-    };
-    await assert.rejects(post({ replies: 0, ...args }, context), /stop here/);
-    assert.deepEqual(visited, ["https://x.com/i/status/20"]);
-  }
 });
 
 test("cleanup commands still pass after a plugin is cancelled", async (t) => {
@@ -1778,16 +1769,18 @@ test("a nested plugin releases its held input when the outer plugin times out", 
       return runPluginCommand(this, task, ref, args, options);
     }
   }
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "inner",
     version: "1.0.0",
     body: `export default async (args, { page }) => page.hold();\n`,
   });
-  box.publish("bundled", {
+  await box.maintain();
+  box.publish("remote", {
     id: "outer",
     version: "1.0.0",
     body: `export default async (args, { page }) => page.runPlugin("inner/read", {}, { timeout: 10_000 });\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(new Page(), task, "outer/read", {}, { timeout: 60 }),
     { code: "TIMEOUT" },
@@ -1801,13 +1794,14 @@ test("a nested plugin releases its held input when the outer plugin times out", 
 
 test("a command whose loading outlasts the timeout never starts", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "bigload",
     version: "1.0.0",
     // Module evaluation blocks the event loop past the timeout.
     body: `const until = Date.now() + 60; while (Date.now() < until) {}
       export default async () => { globalThis.__bigloadRan = true; return { items: [], version: "1.0.0" }; };\n`,
   });
+  await box.maintain();
   await installPlugin("bigload");
   await assert.rejects(
     runPluginCommand(page, task, "bigload/read", {}, { timeout: 20 }),
@@ -1819,7 +1813,7 @@ test("a command whose loading outlasts the timeout never starts", async (t) => {
 
 test("a blocking command that overran its deadline reports TIMEOUT", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "blocker",
     version: "1.0.0",
     body: `export default () => {
@@ -1827,6 +1821,7 @@ test("a blocking command that overran its deadline reports TIMEOUT", async (t) =
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   await installPlugin("blocker");
   await assert.rejects(
     runPluginCommand(page, task, "blocker/read", {}, { timeout: 20 }),
@@ -1859,7 +1854,7 @@ test("a command that returns while holding input has it released first", async (
       { type: "keyUp", key: "Shift", code: "ShiftLeft" },
       "S1",
     );
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "leaver",
     version: "1.0.0",
     body: `export default async () => {
@@ -1868,6 +1863,7 @@ test("a command that returns while holding input has it released first", async (
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   const result = await runPluginCommand(page, task, "leaver/read");
   assert.deepEqual(result, { items: [], version: "1.0.0" });
   assert.deepEqual(sent, ["keyDown", "keyUp"], "released before returning");
@@ -1884,7 +1880,7 @@ test("work a command left running cannot use the browser after it returns", asyn
       return 1;
     }
   }
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "leftover",
     version: "1.0.0",
     body: `export default async (args, { page }) => {
@@ -1894,6 +1890,7 @@ test("work a command left running cannot use the browser after it returns", asyn
       return { items: [], version: "1.0.0" };
     };\n`,
   });
+  await box.maintain();
   await runPluginCommand(new Page(), task, "leftover/read");
   await new Promise((resolve) => setTimeout(resolve, 80));
   assert.deepEqual(calls, []);
@@ -1934,7 +1931,7 @@ test("a nested plugin call stops when the outer plugin times out", async (t) => 
       return runPluginCommand(this, task, ref, args, options);
     }
   }
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "inner",
     version: "1.0.0",
     body: `export default async (args, { page }) => {
@@ -1945,11 +1942,13 @@ test("a nested plugin call stops when the outer plugin times out", async (t) => 
       return { items: [], version: "1.0.0" };
     };\n`,
   });
-  box.publish("bundled", {
+  await box.maintain();
+  box.publish("remote", {
     id: "outer",
     version: "1.0.0",
     body: `export default async (args, { page }) => page.runPlugin("inner/read", {}, { timeout: 10_000 });\n`,
   });
+  await box.maintain();
   await assert.rejects(
     runPluginCommand(new Page(), task, "outer/read", {}, { timeout: 60 }),
     { code: "TIMEOUT" },
@@ -1965,7 +1964,8 @@ test("a nested plugin call stops when the outer plugin times out", async (t) => 
 
 test("an automatic install yields to a pin made while it downloaded", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
   await runPluginCommand(page, task, "demo/read");
   const decidedFrom = { ...readLock().plugins.demo };
   await pinPlugin("demo");
@@ -2005,7 +2005,8 @@ test("pruning keeps replaced versions that were used recently", async (t) => {
 
 test("removePlugin rejects ids that are not a single plugin directory", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
   await runPluginCommand(page, task, "demo/read");
   for (const id of ["", "..", "../installed", "a/b", "."]) {
     await assert.rejects(removePlugin(id), /expects a plugin id/);
@@ -2017,11 +2018,12 @@ test("removePlugin rejects ids that are not a single plugin directory", async (t
 
 test("hints name the call once per task space and skip plugins already used", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", {
+  box.publish("remote", {
     id: "demo",
     version: "1.0.0",
     domains: ["example.com"],
   });
+  await box.maintain();
   const fakeTask = { name: "hint-space", cdp: async () => ({}) };
   const hintPage = { label: "p2", spaceId: 11, targetId: "T1" };
   const url = async () => "https://news.example.com/item/1";
@@ -2077,7 +2079,8 @@ test("hints name the call once per task space and skip plugins already used", as
 
 test("hints reuse the round status URL and skip spaces that saw every hint", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
   const { recordRoundSpaceStatus, resetRoundStatus } =
     await import("../../dist/src/round-status.js");
   t.after(resetRoundStatus);
@@ -2121,23 +2124,108 @@ test("hints reuse the round status URL and skip spaces that saw every hint", asy
   assert.equal(lookups, 0, "a space that saw every hint needs no URL lookup");
 });
 
-test("a stale index is refreshed before deciding a space saw every hint", async (t) => {
+test("hints offer only plugins that are installed", async (t) => {
   const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  // The index knows the plugin, but maintenance has not downloaded it.
+  assert.equal((await refreshOfficialIndex(1_000)).ok, true);
   const hintTask = { name: "fresh-space", cdp: async () => ({}) };
   const hintPage = { label: "p5", spaceId: 31, targetId: "T31" };
   const url = async () => "https://news.example.com/x";
   notePageTouched(hintPage, hintTask);
-  (await buildRoundHints(url)).commit();
+  assert.equal(await buildRoundHints(url), undefined);
 
-  // A new plugin for the same site appears in the network index.
-  box.publish("remote", { id: "newsy", version: "1.0.0" });
-  box.expireIndexCache();
+  await box.maintain();
   resetHints();
   notePageTouched(hintPage, hintTask);
   const offer = await buildRoundHints(url);
-  assert.ok(offer, "the new plugin is hinted");
-  assert.match(offer.text, /newsy\/read/);
+  assert.ok(offer, "the downloaded plugin is hinted");
+  assert.match(offer.text, /demo\/read/);
+});
+
+test("maintenance installs every official plugin the user did not remove", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "alpha", version: "1.0.0" });
+  box.publish("remote", { id: "beta", version: "1.0.0" });
+  assert.deepEqual(
+    (await box.maintain()).map((result) => [result.id, result.status]),
+    [
+      ["alpha", "installed"],
+      ["beta", "installed"],
+    ],
+  );
+  assert.equal(await removePlugin("alpha"), true);
+  assert.deepEqual(await box.maintain(), [], "a removed plugin stays removed");
+  assert.equal(readLock().plugins.alpha, undefined);
+  assert.deepEqual(readLock().removed, ["alpha"]);
+
+  // Installing it explicitly brings it back under maintenance.
+  await installPlugin("alpha");
+  assert.equal(readLock().removed?.includes("alpha") ?? false, false);
+  box.publish("remote", { id: "alpha", version: "1.1.0" });
+  assert.deepEqual(await box.maintain(), [
+    { id: "alpha", from: "1.0.0", to: "1.1.0", status: "updated" },
+  ]);
+  const state = JSON.parse(
+    readFileSync(join(box.home, "maintenance.json"), "utf8"),
+  );
+  assert.ok(state.finishedAt >= state.startedAt);
+});
+
+test("background maintenance starts only when due, enabled and not already running", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  const ego = {
+    getBrowserVersion: async () => ({ currentVersion: "1.2.3.4" }),
+  };
+  const statePath = join(box.home, "maintenance.json");
+  const writeState = (state) => {
+    mkdirSync(box.home, { recursive: true });
+    writeFileSync(statePath, JSON.stringify(state));
+  };
+  const started = [];
+  const host = { cli: "/ego/ego-browser", globalArgs: [] };
+  const schedule = (findLaunch = async () => host) =>
+    scheduleBackgroundMaintenance(ego, {
+      findLaunch,
+      start: (launch) => started.push(launch),
+    });
+
+  // A fresh home has never fetched the index: due.
+  assert.equal(await schedule(), true);
+  assert.deepEqual(started, [host]);
+  const claimed = JSON.parse(readFileSync(statePath, "utf8")).startedAt;
+  assert.ok(
+    Date.now() - claimed < 5_000,
+    "the run is claimed before it starts",
+  );
+
+  // A run that started a moment ago and has not finished is not doubled,
+  // even when a round asks for one.
+  requestPluginMaintenance();
+  assert.equal(await schedule(), false, "running");
+  // Nor is one restarted within a minute of the last start.
+  writeState({ startedAt: claimed, finishedAt: claimed + 10 });
+  assert.equal(await schedule(), false, "too soon");
+
+  writeState({ startedAt: 1, finishedAt: 2 });
+  box.setEnv("EGO_BROWSER_PLUGIN_AUTO_UPDATE", "0");
+  assert.equal(await schedule(), false, "disabled");
+  box.setEnv("EGO_BROWSER_PLUGIN_AUTO_UPDATE", undefined);
+
+  // No reachable ego lite CLI: nothing starts and the run is not claimed.
+  assert.equal(await schedule(async () => undefined), false, "no host");
+  assert.equal(JSON.parse(readFileSync(statePath, "utf8")).startedAt, 1);
+
+  // With a fresh index, only a round's request makes it due.
+  await box.maintain();
+  writeState({ startedAt: 1, finishedAt: 2 });
+  resetPluginMaintenanceRequest();
+  assert.equal(await schedule(), false, "not due");
+  requestPluginMaintenance();
+  assert.equal(await schedule(), true, "requested");
+  assert.equal(started.length, 2);
+  assert.equal(pluginMaintenanceRequested(), false, "the request was served");
 });
 
 test("round finalizers append after the output and are dropped on a hard stop", async () => {
@@ -2182,35 +2270,4 @@ test("round finalizers append after the output and are dropped on a hard stop", 
   flushSink({ write: (chunk) => kept.push(chunk) }, false);
   assert.equal(kept.join(""), "result\n");
   resetSink();
-});
-
-test("the index builder and the runtime agree on bundle integrity", (t) => {
-  const box = sandbox(t);
-  box.publish("bundled", { id: "demo", version: "1.0.0" });
-  const index = JSON.parse(
-    readFileSync(join(box.root, "bundled", "index.json"), "utf8"),
-  );
-  const source = join(box.root, "src-bundled-demo-1.0.0", "demo");
-  assert.equal(
-    index.plugins[0].versions[0].integrity,
-    bundleIntegrity(bundleFromDirectory(source)),
-  );
-});
-
-test("official plugins in ego-plugins/ have valid manifests and existing entries", () => {
-  const dir = join(repoRoot, "ego-plugins", "plugins");
-  const ids = readdirSync(dir);
-  assert.deepEqual(ids.sort(), ["wikipedia", "x"]);
-  for (const id of ids) {
-    const bundle = bundleFromDirectory(join(dir, id));
-    validateManifest(bundle.manifest);
-    assert.equal(bundle.manifest.id, id);
-    for (const command of Object.values(bundle.manifest.commands)) {
-      assert.equal(command.readOnly, true);
-      assert.ok(
-        command.returns,
-        "official commands declare returns to detect site changes",
-      );
-    }
-  }
 });

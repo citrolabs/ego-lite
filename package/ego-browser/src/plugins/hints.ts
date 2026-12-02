@@ -8,13 +8,7 @@ import {
   schemaResultShape,
 } from "./json-schema.js";
 import { hostMatches, urlHostname, type PluginManifest } from "./manifest.js";
-import {
-  officialIndexIsStale,
-  pluginPaths,
-  readJsonFile,
-  refreshOfficialIndex,
-  writeJsonFile,
-} from "./store.js";
+import { pluginPaths, readJsonFile, writeJsonFile } from "./store.js";
 import { knownPlugins } from "./catalog.js";
 import { runtimeInstanceId } from "../page-ledger.js";
 import { roundStatusPageUrl } from "../round-status.js";
@@ -43,7 +37,6 @@ const MAX_PAGES = 5;
 const MAX_COMMANDS = 3;
 const SEEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SEEN_MAX_ENTRIES = 1000;
-const INDEX_REFRESH_MS = 3_000;
 
 const touched = new Map<string, { page: PageLike; task: TaskLike }>();
 const usedThisRound = new Set<string>();
@@ -83,13 +76,12 @@ export async function buildRoundHints(
   ) => Promise<string | undefined> = targetUrl,
 ): Promise<RoundFinalizerResult | undefined> {
   if (!hintsEnabled() || touched.size === 0) return undefined;
-  // Refresh a stale index first (at most once a day): a newly published
-  // plugin must be considered even where every cached one was already shown.
-  if (officialIndexIsStale()) await refreshOfficialIndex(INDEX_REFRESH_MS);
   const seenPath = pluginPaths().hints;
   const seenBefore = pruneSeen(readJsonFile<SeenFile>(seenPath) || {});
+  // Only plugins that run now: official ones not downloaded yet are hinted
+  // once background maintenance has installed them.
   const hintable = knownPlugins().filter(
-    (plugin) => plugin.manifest && !plugin.revoked,
+    (plugin) => plugin.manifest && !plugin.revoked && plugin.installed,
   );
   // A space that already saw (or used) every plugin needs no URL lookup.
   const pages = [...touched.values()].filter(({ page, task }) =>
@@ -107,16 +99,13 @@ export async function buildRoundHints(
   }
   if (located.length === 0) return undefined;
 
-  const plugins = knownPlugins();
+  const plugins = hintable;
   const seen = seenBefore;
   const now = Date.now();
   const blocks: string[] = [];
   for (const { page, task, host } of located) {
-    const matches = plugins.filter(
-      (plugin) =>
-        plugin.manifest &&
-        hostMatches(host, plugin.manifest.domains) &&
-        !plugin.revoked,
+    const matches = plugins.filter((plugin) =>
+      hostMatches(host, plugin.manifest!.domains),
     );
     const fresh = matches.filter((plugin) => {
       const key = seenKey(page.spaceId, task.name, plugin.id);

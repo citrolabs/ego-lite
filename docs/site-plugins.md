@@ -34,7 +34,7 @@ Every failure is a `PluginError` with a `code` and a `Next:` line:
 | Code                    | Meaning                                                                                           |
 | ----------------------- | ------------------------------------------------------------------------------------------------- |
 | `INVALID_ARGS`          | Arguments do not match the manifest; the message lists them.                                      |
-| `PLUGIN_NOT_FOUND`      | Unknown plugin id or command.                                                                     |
+| `PLUGIN_NOT_FOUND`      | Unknown plugin id or command, or an official plugin not downloaded yet.                           |
 | `NOT_LOGGED_IN`         | The site needs the user to sign in.                                                               |
 | `RATE_LIMITED`          | The site is throttling.                                                                           |
 | `NOT_FOUND`             | The requested item does not exist.                                                                |
@@ -44,35 +44,63 @@ Every failure is a `PluginError` with a `code` and a `Next:` line:
 | `PLUGIN_BROKEN`         | The plugin threw unexpectedly or its installed files were modified.                               |
 | `PLUGIN_INSTALL_FAILED` | Download, verification, or consent failed.                                                        |
 
-On `SITE_CHANGED` from an official plugin, the runtime refreshes the official
-index immediately, installs a newer version within the same major version if
-one exists, and retries once. Otherwise the Agent falls back to snapshots and
-its own code.
+A round never downloads. When an official plugin is missing, withdrawn,
+modified, or reports `SITE_CHANGED`, the error tells the Agent to fall back to
+snapshots and its own code for this task, and the round's end starts
+background maintenance, which installs a fix for later rounds.
 
 ## Sources and precedence
 
-| Source                  | Location                                                  | Updates                            |
-| ----------------------- | --------------------------------------------------------- | ---------------------------------- |
-| Local                   | `~/.ego-browser/plugins/local/<dir>/`                     | Loaded as-is, reloaded when edited |
-| Installed               | `~/.ego-browser/plugins/installed/<id>/<version>+<hash>/` | See below                          |
-| Official, not installed | Official index                                            | Installed silently on first use    |
+| Source                  | Location                                                  | Updates                             |
+| ----------------------- | --------------------------------------------------------- | ----------------------------------- |
+| Local                   | `~/.ego-browser/plugins/local/<dir>/`                     | Loaded as-is, reloaded when edited  |
+| Installed               | `~/.ego-browser/plugins/installed/<id>/<version>+<hash>/` | See below                           |
+| Official, not installed | Official index                                            | Installed by background maintenance |
 
-A plugin id resolves to the local copy first, then the installed version, then
-the official index. A third-party plugin cannot use an official id.
+A plugin id resolves to the local copy first, then the installed version. A
+third-party plugin cannot use an official id.
 
 ### Official plugins
 
-The official index is the bundled baseline shipped with the SDK
-(`dist/out/official-plugins/`, built from [`ego-plugins/`](../ego-plugins))
-merged with the network copy from `citrolabs/ego-plugins`. The runtime
-fetches the network copy at most once every 24 hours, when a plugin is used or
-a hint is computed; a failure falls back to the cache and the bundled baseline.
+Official plugins are developed and released in
+[`citrolabs/ego-plugins`](https://github.com/citrolabs/ego-plugins): merging
+into its `main` publishes `dist/index.json` and the bundles, with no SDK
+release. The SDK ships no copy of them.
+
+Agent rounds never fetch the index or a bundle, so a fresh install runs as
+if there were no plugins until the first download finishes. Downloads happen
+in background maintenance (`src/plugins/background.ts` and
+`maintenance.ts`):
+
+- At the end of a round, the SDK starts maintenance when the index is due
+  (24 hours after a successful fetch, 10 minutes after a failed one) or the
+  round asked for it (a missing, withdrawn, modified, or `SITE_CHANGED`
+  official plugin). It starts at most one run per minute, and a run counts as
+  in progress for up to 10 minutes.
+- ego lite discards a script's timers when the script ends, so maintenance
+  cannot run inside the round. The SDK starts the ego lite CLI detached
+  (`ego-browser nodejs`) with a script that calls the `runPluginMaintenance()`
+  helper; ego lite runs it as a separate round with the SDK it resolves for
+  any command (normally its bundled one, not a `--sdk-path` the Agent's round
+  used). Agents can call the same helper to refresh plugins now. The CLI is
+  the one next to the running Node helper, connected to the same browser
+  instance; when none is found, nothing starts, since the CLI would otherwise
+  launch the browser.
+- Maintenance fetches the index, installs every official plugin the user did
+  not remove, updates unpinned ones within their major version, replaces
+  withdrawn versions, and reinstalls modified files. It records its last run
+  in `maintenance.json` and its output in `maintenance.log`.
+
+`EGO_BROWSER_PLUGIN_AUTO_UPDATE=0` turns background maintenance off.
+`installPlugin` and `updatePlugin` still download synchronously, because the
+Agent asked for them.
 
 Installed official plugins update automatically to the newest version within
 their major version. `pinPlugin(id, version?)` stops that,
 `unpinPlugin(id)` resumes it, `updatePlugin(id?)` updates now (crossing
 major versions), and `rollbackPlugin(id)` returns to the previous version and
-pins it.
+pins it. `removePlugin(id)` on an official plugin records it in `lock.json`
+`removed`, so maintenance does not install it again; installing it clears that.
 
 ### Third-party plugins
 
@@ -93,8 +121,8 @@ permission prompt. Safety comes from the source:
 - Official plugins are reviewed in `citrolabs/ego-plugins` and released after
   a human approval.
 - Every installed version records an integrity hash in `lock.json`. The
-  runtime re-hashes installed files before each run; a modified official
-  plugin is reinstalled, a modified third-party plugin refuses to run.
+  runtime re-hashes installed files before each run; a modified plugin
+  refuses to run, and background maintenance reinstalls an official one.
 - `revoked.json` in the official index withdraws versions by id, version, or
   integrity hash. It applies to official, third-party, and local plugins.
   Index and bundle signing are planned.
@@ -106,13 +134,16 @@ permission prompt. Safety comes from the source:
   package.json                     {"type":"module"} for .js entries
   installed/<id>/<version>+<hash>/ active and previous versions
   local/<dir>/                     local plugins
-  lock.json                        active version, source, origin, integrity, pin
+  lock.json                        active version, source, origin, integrity, pin, removed
   index-cache.json                 last network index and fetch time
+  maintenance.json                 last background maintenance run
+  maintenance.log                  its output
+  maintenance-job.js               the script it runs
   hints-seen.json                  hints already shown per task space
 ```
 
-`EGO_BROWSER_PLUGIN_INDEX` overrides the network index URL (`off` disables
-it); `EGO_BROWSER_PLUGIN_BUNDLED_INDEX` overrides the bundled index path.
+`EGO_BROWSER_PLUGIN_INDEX` overrides the network index URL or path (`off`
+disables it).
 
 ## Manifest
 
@@ -141,5 +172,6 @@ it); `EGO_BROWSER_PLUGIN_BUNDLED_INDEX` overrides the bundled index path.
 can open. `args` and `returns` use a JSON Schema subset: `type`, `enum`,
 `const`, `default`, `properties`, `required`, `additionalProperties`,
 `items`, `minItems`, `maxItems`, `minimum`, `maximum`, `minLength`,
-`maxLength`, `pattern`, and `anyOf`. See [`ego-plugins/README.md`](../ego-plugins/README.md)
-for authoring guidance.
+`maxLength`, `pattern`, and `anyOf`. See the
+[`citrolabs/ego-plugins` README](https://github.com/citrolabs/ego-plugins#readme)
+for authoring and release guidance.

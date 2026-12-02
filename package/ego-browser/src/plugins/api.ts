@@ -6,22 +6,17 @@ import {
   type PluginInfo,
 } from "./catalog.js";
 import { PluginError } from "./errors.js";
+import { maintainPlugins, type MaintenanceResult } from "./maintenance.js";
 import { notePageTouched } from "./hints.js";
-import {
-  apiIncompatibility,
-  bundleIntegrity,
-  compareVersions,
-} from "./manifest.js";
+import { apiIncompatibility, compareVersions } from "./manifest.js";
 import {
   bundleFromOrigin,
   downloadOfficialBundle,
   installBundle,
   installFailure,
+  installedBundleIntact,
   installedVersionDir,
-  readInstalledBundle,
-  type LockEntry,
   loadOfficialCatalog,
-  officialIndexIsStale,
   parseThirdPartyOrigin,
   pickOfficialVersion,
   readLock,
@@ -56,16 +51,15 @@ export function installPluginRuntime(
 }
 
 /**
- * List site plugins: installed, local, and official ones that install on
- * first use. Pass a URL or hostname to see the plugins for that site, or
- * { query } to search.
+ * List site plugins: installed, local, and official ones still downloading
+ * in the background (installed: false). Pass a URL or hostname to see the
+ * plugins for that site, or { query } to search.
  * @param {string|{query?:string,url?:string}} [filter] URL, hostname, or search options.
  * @returns {Promise<Array<object>>} Plugins with their commands and call signatures.
  */
 export async function plugins(
   filter?: string | { query?: string; url?: string },
 ): Promise<PluginInfo[]> {
-  if (officialIndexIsStale()) await refreshOfficialIndex(5_000);
   return filterPlugins(knownPlugins(), filter).map(describePlugin);
 }
 
@@ -349,8 +343,9 @@ export async function unpinPlugin(id: string): Promise<PluginInfo> {
 }
 
 /**
- * Remove an installed plugin. Official plugins reinstall on their next use;
- * local plugins are removed by deleting their directory.
+ * Remove an installed plugin. A removed official plugin is not downloaded
+ * again until installPlugin(id); local plugins are removed by deleting their
+ * directory.
  * @param {string} id Plugin id.
  * @returns {Promise<boolean>} Whether anything was removed.
  */
@@ -402,6 +397,17 @@ export async function rollbackPlugin(id: string): Promise<PluginInfo> {
   return infoFor(id);
 }
 
+/**
+ * Download and update official plugins now: install the ones the user did not
+ * remove, update unpinned ones within their major version, replace withdrawn
+ * versions, and reinstall modified files. Ego runs this in a background round
+ * on its own; call it only when the user asks to refresh plugins.
+ * Returns one entry per plugin it changed or failed to change.
+ */
+export async function runPluginMaintenance(): Promise<MaintenanceResult[]> {
+  return maintainPlugins();
+}
+
 function infoFor(id: string): PluginInfo {
   const known = knownPlugins().find((plugin) => plugin.id === id);
   if (known) return describePlugin(known);
@@ -428,17 +434,5 @@ export const pluginHelpers = {
   unpinPlugin,
   removePlugin,
   rollbackPlugin,
+  runPluginMaintenance,
 };
-
-/** True when the installed files still hash to the recorded integrity. */
-function installedBundleIntact(id: string, entry: LockEntry): boolean {
-  try {
-    return (
-      bundleIntegrity(
-        readInstalledBundle(id, entry.version, entry.integrity),
-      ) === entry.integrity
-    );
-  } catch {
-    return false;
-  }
-}

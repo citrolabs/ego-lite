@@ -101,7 +101,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     name: "plugins",
     signature: "await plugins(urlOrHost? | { query?, url? })",
     summary:
-      "List site plugins (local, installed, and official ones that install on first use) with their page.runPlugin calls, arguments, and result shapes.",
+      "List site plugins (local, installed, and official ones still downloading in the background) with their page.runPlugin calls, arguments, and result shapes.",
   },
   {
     name: "installPlugin",
@@ -132,10 +132,16 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     summary: "Return a plugin to its previous version and pin it there.",
   },
   {
+    name: "runPluginMaintenance",
+    signature: "await runPluginMaintenance()",
+    summary:
+      "Download and update official plugins now. Ego runs this in the background on its own; call it only when the user asks to refresh plugins.",
+  },
+  {
     name: "removePlugin",
     signature: "await removePlugin(id)",
     summary:
-      "Remove an installed plugin; an official one reinstalls on its next use.",
+      "Remove an installed plugin; background maintenance does not reinstall an official one until you install it again.",
   },
   {
     name: "TaskSpace.spaceId",

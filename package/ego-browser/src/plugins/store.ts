@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import {
   existsSync,
@@ -17,7 +16,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { bundledPluginIndexPath, pluginHomeDir } from "../env.js";
+import { pluginHomeDir } from "../env.js";
 import { PluginError } from "./errors.js";
 import {
   assertPluginId,
@@ -48,6 +47,11 @@ import {
 export const DEFAULT_OFFICIAL_INDEX_URL =
   "https://raw.githubusercontent.com/citrolabs/ego-plugins/main/dist/index.json";
 export const INDEX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/**
+ * The SDK ships no copy of the official plugins, so a failed fetch is retried
+ * sooner than a successful one is refreshed: the index may be all there is.
+ */
+export const INDEX_RETRY_MS = 10 * 60 * 1000;
 const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
 
 export type PluginSource = "official" | "third-party" | "local";
@@ -80,7 +84,7 @@ export type PluginIndex = {
   revoked?: Revocation[];
 };
 
-/** Official index after merging the bundled baseline with the network copy. */
+/** The cached official index with every bundle URL resolved. */
 export type CatalogPlugin = Omit<IndexPlugin, "versions"> & {
   versions: ResolvedIndexVersion[];
 };
@@ -90,11 +94,7 @@ export type OfficialCatalog = {
   revoked: Revocation[];
 };
 
-type ResolvedIndexVersion = IndexVersion & {
-  bundleUrl: string;
-  /** Other copies of the same bundle, such as the one shipped with the SDK. */
-  fallbackBundleUrls?: string[];
-};
+type ResolvedIndexVersion = IndexVersion & { bundleUrl: string };
 
 export type LockEntry = {
   version: string;
@@ -106,7 +106,12 @@ export type LockEntry = {
   installedAt: string;
 };
 
-export type Lockfile = { format: 1; plugins: Record<string, LockEntry> };
+export type Lockfile = {
+  format: 1;
+  plugins: Record<string, LockEntry>;
+  /** Official plugins the user removed; background maintenance skips them. */
+  removed?: string[];
+};
 
 type IndexCache = {
   url?: string;
@@ -126,6 +131,7 @@ export function pluginPaths(home = pluginHomeDir()) {
     lock: join(home, "lock.json"),
     indexCache: join(home, "index-cache.json"),
     hints: join(home, "hints-seen.json"),
+    maintenance: join(home, "maintenance.json"),
     localSnapshots: join(home, "cache", "local"),
   };
 }
@@ -230,7 +236,7 @@ export function withStoreLock<T>(fn: () => T): T {
 // ---------------------------------------------------------------------------
 // Official index
 
-function officialIndexUrl(): string | undefined {
+export function officialIndexUrl(): string | undefined {
   const configured = process.env.EGO_BROWSER_PLUGIN_INDEX;
   if (configured === undefined || configured === "") {
     return DEFAULT_OFFICIAL_INDEX_URL;
@@ -245,18 +251,36 @@ function readIndexCache(): IndexCache {
   return readJsonFile<IndexCache>(pluginPaths().indexCache) || {};
 }
 
-/** True when the network index was not attempted in the last 24 hours. */
+/**
+ * True when the official index is due: 24 hours after a successful fetch, or
+ * 10 minutes after a failed one.
+ */
 export function officialIndexIsStale(now = Date.now()): boolean {
   if (!officialIndexUrl()) return false;
   const cache = readIndexCache();
-  if (cache.url !== officialIndexUrl()) return true;
-  return !cache.attemptedAt || now - cache.attemptedAt > INDEX_MAX_AGE_MS;
+  if (cache.url !== officialIndexUrl() || !cache.attemptedAt) return true;
+  const maxAge = cache.error ? INDEX_RETRY_MS : INDEX_MAX_AGE_MS;
+  return now - cache.attemptedAt > maxAge;
+}
+
+/**
+ * Why no official index is available, when none was ever fetched; used to
+ * tell "not published" apart from "could not be checked".
+ */
+export function officialIndexUnavailable(): string | undefined {
+  const url = officialIndexUrl();
+  if (!url) return "the official plugin index is disabled";
+  const cache = readIndexCache();
+  if (cache.url === url && cache.index) return undefined;
+  return cache.url === url && cache.error
+    ? `the official plugin index could not be fetched (${cache.error})`
+    : "the official plugin index has not been fetched yet";
 }
 
 /**
  * Fetch the network index and cache it. Failures are recorded and swallowed:
- * the bundled baseline and the previous cache keep working offline, and the
- * attempt timestamp stops every round from retrying a dead network.
+ * the previous cache keeps working offline, and the attempt timestamp keeps
+ * every round from retrying a dead network.
  */
 export async function refreshOfficialIndex(
   timeoutMs: number,
@@ -304,65 +328,24 @@ export async function refreshOfficialIndex(
   }
 }
 
-/** Merge the bundled official index with the cached network index. */
+/** The official index from the last successful fetch. */
 export function loadOfficialCatalog(): OfficialCatalog {
   const catalog: OfficialCatalog = { plugins: new Map(), revoked: [] };
-  const sources: Array<{ index: PluginIndex; base: string }> = [];
-  const bundledPath = bundledPluginIndexPath();
-  const bundled = readJsonFile<unknown>(bundledPath);
-  if (bundled) {
-    try {
-      sources.push({
-        index: parseIndex(bundled, bundledPath),
-        base: pathToFileURL(bundledPath).href,
-      });
-    } catch {
-      // A broken bundled index must not take the remote copy down with it.
-    }
-  }
   const cache = readIndexCache();
-  if (cache.index && cache.url && cache.url === officialIndexUrl()) {
-    sources.push({ index: cache.index, base: toUrl(cache.url) });
+  if (!cache.index || !cache.url || cache.url !== officialIndexUrl()) {
+    return catalog;
   }
-  for (const { index, base } of sources) {
-    for (const plugin of index.plugins) {
-      const existing = catalog.plugins.get(plugin.id);
-      const versions: ResolvedIndexVersion[] = plugin.versions.map(
-        (version) => ({
-          ...version,
-          bundleUrl: new URL(version.bundle, base).href,
-        }),
-      );
-      if (!existing) {
-        catalog.plugins.set(plugin.id, { ...plugin, versions });
-        continue;
-      }
-      // A later source (the network index) wins for metadata and for a
-      // version both sources list.
-      const byVersion = new Map(
-        existing.versions.map((version) => [version.version, version]),
-      );
-      for (const version of versions) {
-        const earlier = byVersion.get(version.version);
-        if (earlier && earlier.integrity === version.integrity) {
-          // Same bundle: keep the earlier (bundled) copy as an offline fallback.
-          version.fallbackBundleUrls = [
-            earlier.bundleUrl,
-            ...(earlier.fallbackBundleUrls || []),
-          ];
-        }
-        byVersion.set(version.version, version);
-      }
-      catalog.plugins.set(plugin.id, {
-        ...existing,
-        ...plugin,
-        versions: [...byVersion.values()].sort((a, b) =>
-          compareVersions(b.version, a.version),
-        ),
-      });
-    }
-    catalog.revoked.push(...(index.revoked || []));
+  const base = toUrl(cache.url);
+  for (const plugin of cache.index.plugins) {
+    catalog.plugins.set(plugin.id, {
+      ...plugin,
+      versions: plugin.versions.map((version) => ({
+        ...version,
+        bundleUrl: new URL(version.bundle, base).href,
+      })),
+    });
   }
+  catalog.revoked.push(...(cache.index.revoked || []));
   return catalog;
 }
 
@@ -435,24 +418,14 @@ export async function downloadOfficialBundle(
   version: ResolvedIndexVersion,
   timeoutMs: number,
 ): Promise<PluginBundle> {
-  let lastError: unknown;
-  for (const url of [
-    version.bundleUrl,
-    ...(version.fallbackBundleUrls || []),
-  ]) {
-    try {
-      const bundle = parseBundle(await readUrlText(url, timeoutMs), url);
-      if (bundleIntegrity(bundle) !== version.integrity) {
-        throw new Error(
-          `${url} does not match the integrity recorded in the official index`,
-        );
-      }
-      return bundle;
-    } catch (error) {
-      lastError = error;
-    }
+  const url = version.bundleUrl;
+  const bundle = parseBundle(await readUrlText(url, timeoutMs), url);
+  if (bundleIntegrity(bundle) !== version.integrity) {
+    throw new Error(
+      `${url} does not match the integrity recorded in the official index`,
+    );
   }
-  throw lastError;
+  return bundle;
 }
 
 // ---------------------------------------------------------------------------
@@ -585,6 +558,7 @@ export function installBundleIf(
     if (!entry.origin) delete entry.origin;
     if (!entry.previous) delete entry.previous;
     lock.plugins[id] = entry;
+    if (lock.removed) lock.removed = lock.removed.filter((name) => name !== id);
     writeLock(lock);
     pruneVersions(id, [
       installedDirName(version, integrity),
@@ -715,6 +689,11 @@ export function removeInstalled(id: string): boolean {
   return withStoreLock(() => {
     const lock = readLock();
     const existed = Boolean(lock.plugins[id]);
+    // Background maintenance installs every official plugin; remember that
+    // the user did not want this one.
+    if (lock.plugins[id]?.source === "official") {
+      lock.removed = [...new Set([...(lock.removed || []), id])];
+    }
     delete lock.plugins[id];
     writeLock(lock);
     rmSync(dir, { recursive: true, force: true });
@@ -957,27 +936,11 @@ export async function bundleFromOrigin(
 
 // ---------------------------------------------------------------------------
 
-const networkCancellation = new AsyncLocalStorage<AbortSignal>();
-
-/**
- * Run `fn` so that the plugin store's network requests (index refresh,
- * bundle downloads) started inside it abort when `signal` does.
- */
-export function withNetworkCancellation<T>(
-  signal: AbortSignal,
-  fn: () => Promise<T>,
-): Promise<T> {
-  return networkCancellation.run(signal, fn);
-}
-
 async function readUrlText(url: string, timeoutMs: number): Promise<string> {
   if (url.startsWith("file:")) return readFileSync(fileURLToPath(url), "utf8");
   if (isAbsolute(url)) return readFileSync(url, "utf8");
-  const cancelled = networkCancellation.getStore();
   const response = await fetch(url, {
-    signal: cancelled
-      ? AbortSignal.any([AbortSignal.timeout(timeoutMs), cancelled])
-      : AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(timeoutMs),
     headers: { accept: "application/json" },
   });
   if (!response.ok) {
@@ -998,4 +961,20 @@ export function installFailure(id: string, error: unknown): PluginError {
     `could not install ${id}: ${(error as Error)?.message || String(error)}`,
     { plugin: id, cause: error },
   );
+}
+
+/** True when an installed version's files still hash to its integrity. */
+export function installedBundleIntact(
+  id: string,
+  entry: Pick<LockEntry, "version" | "integrity">,
+): boolean {
+  try {
+    return (
+      bundleIntegrity(
+        readInstalledBundle(id, entry.version, entry.integrity),
+      ) === entry.integrity
+    );
+  } catch {
+    return false;
+  }
 }

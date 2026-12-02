@@ -42,20 +42,6 @@ export function pluginHomeDir() {
   );
 }
 
-/**
- * Index of the official plugins shipped with this SDK build. It is the
- * offline baseline; the remote official index can only add newer versions.
- */
-export function bundledPluginIndexPath() {
-  if (process.env.EGO_BROWSER_PLUGIN_BUNDLED_INDEX) {
-    return resolvePath(process.env.EGO_BROWSER_PLUGIN_BUNDLED_INDEX);
-  }
-  const bundled = resolve(SRC_DIR, "official-plugins", "index.json");
-  if (existsSync(bundled)) return bundled;
-  // Per-file build (dist/src/...) used by tests: the bundle sits in dist/out.
-  return resolve(REPO_ROOT, "out", "official-plugins", "index.json");
-}
-
 function resolvePath(path) {
   if (path.startsWith("~")) {
     return resolve(

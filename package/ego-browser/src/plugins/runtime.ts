@@ -6,11 +6,7 @@ import {
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import {
-  bufferOutput,
-  createRoundConsole,
-  hardStopRecorded,
-} from "../output-sink.js";
+import { createRoundConsole } from "../output-sink.js";
 import { validatePublicApiOptions } from "../public-api-schema.js";
 import {
   browserCdp,
@@ -36,36 +32,27 @@ import {
 import {
   apiIncompatibility,
   bundleIntegrity,
-  compareVersions,
   parseCommandRef,
   type PluginManifest,
 } from "./manifest.js";
 import { notePluginUsed } from "./hints.js";
 import {
   bundleFromDirectory,
-  downloadOfficialBundle,
-  installBundleIf,
-  installFailure,
+  installedBundleIntact,
   loadOfficialCatalog,
-  officialIndexIsStale,
-  pickOfficialVersion,
-  readInstalledBundle,
+  officialIndexUnavailable,
   readLock,
-  refreshOfficialIndex,
   resolveInstalled,
   markInstalledDirUsed,
   snapshotLocalPlugin,
-  withNetworkCancellation,
   revocationFor,
   scanLocalPlugins,
   type OfficialCatalog,
   type ResolvedPlugin,
 } from "./store.js";
+import { requestPluginMaintenance } from "./background.js";
 
 export const DEFAULT_PLUGIN_TIMEOUT_MS = 120_000;
-const AUTO_INDEX_REFRESH_MS = 5_000;
-const SITE_CHANGED_REFRESH_MS = 10_000;
-const INSTALL_TIMEOUT_MS = 15_000;
 
 type PageLike = { label: string; spaceId: number };
 type TaskLike = { name?: string };
@@ -81,10 +68,10 @@ export function setPluginHelperContext(factory: HelperContextFactory): void {
 export type RunPluginOptions = { timeout?: number };
 
 /**
- * `page.runPlugin(ref, args, options)`. Resolves the plugin (installing or
- * updating an official one silently), validates args, runs it with the same
- * helpers an Agent script has, validates the result, and on SITE_CHANGED
- * checks once for a fixed official version before giving up.
+ * `page.runPlugin(ref, args, options)`. Runs an installed or local plugin
+ * with the same helpers an Agent script has, validating its args and result.
+ * Nothing is downloaded here: missing, outdated or damaged official plugins
+ * are handled by background maintenance, which this call asks for.
  */
 export async function runPluginCommand(
   page: PageLike,
@@ -95,103 +82,30 @@ export async function runPluginCommand(
 ): Promise<unknown> {
   const { id, command } = parseCommandRef(ref);
   const timeoutMs = readTimeout(options);
-  // One deadline for the whole call: resolving (index refresh, download),
-  // running, and a SITE_CHANGED update and retry.
   const deadline = Date.now() + timeoutMs;
-  const remaining = () => deadline - Date.now();
-  const timedOut = () =>
-    new PluginError(
-      "TIMEOUT",
-      `did not finish within ${timeoutMs} ms (including installing or updating it)`,
-      { plugin: `${id}/${command}` },
-    );
-  let plugin = await withinDeadline(
-    () => resolveForRun(id),
-    remaining,
-    timedOut,
-  );
+  const plugin = resolveForRun(id);
   notePluginUsed(page.spaceId, task.name, id);
   // Synchronous work (scanning, hashing, waiting for the store lock) can use
-  // up the deadline before its timer fires; never start a command late.
-  if (remaining() <= 0) throw timedOut();
+  // up the deadline; never start a command late.
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    throw new PluginError("TIMEOUT", `did not finish within ${timeoutMs} ms`, {
+      plugin: `${id}/${command}`,
+    });
+  }
   try {
-    return await executeCommand(
-      plugin,
-      command,
-      args,
-      page,
-      task,
-      Math.max(1, remaining()),
-    );
+    return await executeCommand(plugin, command, args, page, task, remaining);
   } catch (error) {
     if (
-      !(error instanceof PluginError) ||
-      error.code !== "SITE_CHANGED" ||
-      // A plugin that hid a hard stop behind SITE_CHANGED must not be retried.
-      hardStopRecorded() ||
-      plugin.source !== "official" ||
-      plugin.lock?.pinned ||
-      // A command that changes site data may have done so before its result
-      // failed validation; running it again could repeat the change.
-      !Object.hasOwn(plugin.manifest.commands, command) ||
-      plugin.manifest.commands[command].readOnly !== true
+      error instanceof PluginError &&
+      error.code === "SITE_CHANGED" &&
+      plugin.source === "official"
     ) {
-      throw error;
+      // A fixed version may be published already; fetch it in the background
+      // for a later round.
+      requestPluginMaintenance();
     }
-    const updated = await withinDeadline(
-      () => updateOfficialAfterSiteChange(plugin),
-      remaining,
-      timedOut,
-    ).catch((updateError) => {
-      // The call's deadline passing is reported as such; any other update
-      // failure keeps the original SITE_CHANGED.
-      if (
-        updateError instanceof PluginError &&
-        updateError.code === "TIMEOUT"
-      ) {
-        throw updateError;
-      }
-      return undefined;
-    });
-    if (!updated) throw error;
-    if (remaining() <= 0) throw timedOut();
-    plugin = updated;
-    return executeCommand(
-      plugin,
-      command,
-      args,
-      page,
-      task,
-      Math.max(1, remaining()),
-    );
-  }
-}
-
-/** Reject with `timedOut()` once the call's deadline passes. */
-async function withinDeadline<T>(
-  work: () => Promise<T>,
-  remaining: () => number,
-  timedOut: () => Error,
-): Promise<T> {
-  if (remaining() <= 0) throw timedOut();
-  // Network requests started by `work` abort at the deadline, so none keeps
-  // the round's process alive after the caller saw TIMEOUT.
-  const controller = new AbortController();
-  const running = withNetworkCancellation(controller.signal, work);
-  running.catch(() => {});
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      running,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          controller.abort();
-          reject(timedOut());
-        }, remaining());
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
+    throw error;
   }
 }
 
@@ -204,10 +118,10 @@ function readTimeout(options: unknown): number {
 // ---------------------------------------------------------------------------
 // Resolution
 
-export async function resolveForRun(id: string): Promise<ResolvedPlugin> {
-  const plugin = await resolveSource(id);
-  // Official versions are filtered by API when picked; local and third-party
-  // plugins are only checked here.
+export function resolveForRun(id: string): ResolvedPlugin {
+  const plugin = resolveSource(id);
+  // Official versions are filtered by API when installed; local and
+  // third-party plugins are only checked here.
   const incompatible = apiIncompatibility(plugin.manifest);
   if (incompatible) {
     throw new PluginError("PLUGIN_BROKEN", incompatible, {
@@ -219,11 +133,13 @@ export async function resolveForRun(id: string): Promise<ResolvedPlugin> {
   return plugin;
 }
 
-async function resolveSource(id: string): Promise<ResolvedPlugin> {
+const BACKGROUND_NEXT_STEP =
+  "Ego downloads official plugins in the background; fall back to page.snapshot() and hand-written page code for this task, and use the plugin in a later round.";
+
+function resolveSource(id: string): ResolvedPlugin {
   const local = scanLocalPlugins().plugins.find(
     (plugin) => plugin.manifest.id === id,
   );
-  if (officialIndexIsStale()) await refreshOfficialIndex(AUTO_INDEX_REFRESH_MS);
   const catalog = loadOfficialCatalog();
   if (local) {
     // Hash local files only when some revocation targets an integrity hash.
@@ -243,7 +159,24 @@ async function resolveSource(id: string): Promise<ResolvedPlugin> {
   try {
     installed = resolveInstalled(id);
   } catch (error) {
-    installed = await repairDamagedInstall(catalog, id, error);
+    const detail = (error as Error)?.message || String(error);
+    if (readLock().plugins[id]?.source === "official") {
+      requestPluginMaintenance();
+      throw new PluginError(
+        "PLUGIN_BROKEN",
+        `the installed files of ${id} are damaged and will be reinstalled: ${detail}`,
+        { plugin: id, nextStep: BACKGROUND_NEXT_STEP, cause: error },
+      );
+    }
+    throw new PluginError(
+      "PLUGIN_BROKEN",
+      `the installed files of ${id} are damaged: ${detail}`,
+      {
+        plugin: id,
+        nextStep: `Reinstall it: removePlugin(${JSON.stringify(id)}), then installPlugin(source, { allowThirdParty: true }) if the user still wants it.`,
+        cause: error,
+      },
+    );
   }
   if (installed?.source === "third-party") {
     if (catalog.plugins.has(id)) {
@@ -262,167 +195,55 @@ async function resolveSource(id: string): Promise<ResolvedPlugin> {
     assertIntact(installed);
     return installed;
   }
-  if (installed?.source === "official") {
-    return ensureOfficialCurrent(catalog, installed);
-  }
+  if (installed) return checkOfficial(catalog, installed);
 
-  const latest = pickOfficialVersion(catalog, id);
-  if (!latest) {
+  const known = catalog.plugins.has(id);
+  const unavailable = officialIndexUnavailable();
+  if (known || unavailable) {
+    requestPluginMaintenance();
     throw new PluginError(
       "PLUGIN_NOT_FOUND",
-      catalog.plugins.has(id)
-        ? `no version of ${id} runs on this ego-browser; update Ego Lite`
-        : `no plugin with id ${JSON.stringify(id)} is installed or published`,
-      { plugin: id },
+      known
+        ? `official plugin ${id} is not downloaded yet`
+        : `no plugin ${JSON.stringify(id)} is installed, and ${unavailable}`,
+      { plugin: id, nextStep: BACKGROUND_NEXT_STEP },
     );
   }
-  try {
-    // Another round may install it meanwhile; its installation then stands.
-    installBundleIf(
-      await downloadOfficialBundle(latest, INSTALL_TIMEOUT_MS),
-      { source: "official" },
-      null,
-    );
-  } catch (error) {
-    throw installFailure(id, error);
-  }
-  return resolveInstalled(id)!;
+  throw new PluginError(
+    "PLUGIN_NOT_FOUND",
+    `no plugin with id ${JSON.stringify(id)} is installed or published`,
+    { plugin: id },
+  );
 }
 
 /**
- * The lockfile names an installation whose manifest is missing or invalid.
- * An official plugin is reinstalled from the index (the same version when it
- * is still published, otherwise the newest within its major version); a
- * third-party one cannot be repaired without its origin's consent.
+ * An installed official plugin runs as long as it is intact and not
+ * withdrawn; updates, replacements and repairs happen in the background.
  */
-async function repairDamagedInstall(
-  catalog: OfficialCatalog,
-  id: string,
-  cause: unknown,
-): Promise<ResolvedPlugin> {
-  const entry = readLock().plugins[id];
-  const detail = (cause as Error)?.message || String(cause);
-  if (entry?.source !== "official") {
-    throw new PluginError(
-      "PLUGIN_BROKEN",
-      `the installed files of ${id} are damaged: ${detail}`,
-      {
-        plugin: id,
-        nextStep: `Reinstall it: removePlugin(${JSON.stringify(id)}), then installPlugin(source, { allowThirdParty: true }) if the user still wants it.`,
-        cause,
-      },
-    );
-  }
-  const version =
-    pickOfficialVersion(catalog, id, { exact: entry.version }) ||
-    pickOfficialVersion(catalog, id, { sameMajorAs: entry.version });
-  if (!version) {
-    throw new PluginError(
-      "PLUGIN_BROKEN",
-      `the installed files of ${id} are damaged and no replacement is published: ${detail}`,
-      { plugin: id, cause },
-    );
-  }
-  try {
-    installBundleIf(
-      await downloadOfficialBundle(version, INSTALL_TIMEOUT_MS),
-      { source: "official" },
-      entry,
-    );
-  } catch (error) {
-    throw installFailure(id, error);
-  }
-  return resolveInstalled(id)!;
-}
-
-async function ensureOfficialCurrent(
+function checkOfficial(
   catalog: OfficialCatalog,
   installed: ResolvedPlugin,
-  depth = 0,
-): Promise<ResolvedPlugin> {
+): ResolvedPlugin {
   const id = installed.manifest.id;
-  if (depth > 2) {
-    throw new PluginError(
-      "PLUGIN_INSTALL_FAILED",
-      `${id} kept changing while it was being updated`,
-      { plugin: id, nextStep: "Retry the call." },
-    );
-  }
   const version = installed.manifest.version;
   const revocation = revocationFor(catalog, id, version, installed.integrity);
-  const pinned = Boolean(installed.lock?.pinned);
-  const intact = isIntact(installed);
-  // Pinning stops updates, not repair: modified files of a pinned version are
-  // restored from that exact version.
-  const replacement =
-    revocation || !pinned
-      ? pickOfficialVersion(catalog, id, { sameMajorAs: version })
-      : intact
-        ? undefined
-        : pickOfficialVersion(catalog, id, { exact: version });
-  if (
-    replacement &&
-    (revocation || !intact || compareVersions(replacement.version, version) > 0)
-  ) {
-    try {
-      const applied = installBundleIf(
-        await downloadOfficialBundle(replacement, INSTALL_TIMEOUT_MS),
-        { source: "official" },
-        installed.lock,
-      );
-      if (!applied) {
-        // A pin, rollback or update by another round won the race; decide
-        // again from what it installed.
-        return ensureOfficialCurrent(catalog, resolveInstalled(id)!, depth + 1);
-      }
-      if (replacement.version !== version) {
-        bufferOutput(
-          `[ego-browser:plugins] Updated ${id} ${version} → ${replacement.version}.\n`,
-        );
-      }
-      return resolveInstalled(id)!;
-    } catch (error) {
-      if (revocation || !intact) throw installFailure(id, error);
-      // An update that fails to download leaves the working version in use.
-    }
-  }
   if (revocation) {
+    requestPluginMaintenance();
     throw new PluginError(
       "PLUGIN_REVOKED",
       `${id}@${version} was withdrawn: ${revocation.reason || "no reason given"}`,
-      { plugin: id },
+      { plugin: id, nextStep: BACKGROUND_NEXT_STEP },
     );
   }
-  if (!intact) assertIntact(installed);
+  if (!isIntact(installed)) {
+    requestPluginMaintenance();
+    throw new PluginError(
+      "PLUGIN_BROKEN",
+      `installed files of ${id}@${version} changed after installation and will be reinstalled (${installed.dir}). To edit a plugin, copy it into the local plugins directory instead`,
+      { plugin: id, nextStep: BACKGROUND_NEXT_STEP },
+    );
+  }
   return installed;
-}
-
-async function updateOfficialAfterSiteChange(
-  plugin: ResolvedPlugin,
-): Promise<ResolvedPlugin | undefined> {
-  await refreshOfficialIndex(SITE_CHANGED_REFRESH_MS);
-  const catalog = loadOfficialCatalog();
-  const next = pickOfficialVersion(catalog, plugin.manifest.id, {
-    sameMajorAs: plugin.manifest.version,
-  });
-  if (!next || compareVersions(next.version, plugin.manifest.version) <= 0) {
-    return undefined;
-  }
-  try {
-    const applied = installBundleIf(
-      await downloadOfficialBundle(next, INSTALL_TIMEOUT_MS),
-      { source: "official" },
-      plugin.lock,
-    );
-    // A pin or rollback made meanwhile stands; do not retry over it.
-    if (!applied) return undefined;
-  } catch {
-    return undefined;
-  }
-  bufferOutput(
-    `[ego-browser:plugins] ${plugin.manifest.id} reported a site change; updated ${plugin.manifest.version} → ${next.version} and retried.\n`,
-  );
-  return resolveInstalled(plugin.manifest.id);
 }
 
 function assertNotRevoked(
@@ -443,19 +264,10 @@ function assertNotRevoked(
 
 function isIntact(plugin: ResolvedPlugin): boolean {
   if (!plugin.integrity) return true;
-  try {
-    return (
-      bundleIntegrity(
-        readInstalledBundle(
-          plugin.manifest.id,
-          plugin.manifest.version,
-          plugin.integrity,
-        ),
-      ) === plugin.integrity
-    );
-  } catch {
-    return false;
-  }
+  return installedBundleIntact(plugin.manifest.id, {
+    version: plugin.manifest.version,
+    integrity: plugin.integrity,
+  });
 }
 
 function assertIntact(plugin: ResolvedPlugin): void {

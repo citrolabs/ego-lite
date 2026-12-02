@@ -17,6 +17,10 @@ export function resetSdkEnvironmentSource() {
     "EGO_BROWSER_PAGE_BUDGET",
     // Set by the cases that shorten the CDP response timeout.
     "EGO_BROWSER_RESPONSE_TIMEOUT_MS",
+    // Set by every case (auto update) and the site plugin cases.
+    "EGO_BROWSER_PLUGIN_AUTO_UPDATE",
+    "EGO_BROWSER_PLUGIN_HOME",
+    "EGO_BROWSER_PLUGIN_INDEX",
   ];
   return `
     const names = ${JSON.stringify(names)};
@@ -37,6 +41,8 @@ export function egoSource(body, context) {
     environmentScreenshotPath,
     metadataPath,
     keepTaskSpace,
+    pluginHome,
+    pluginIndexPath,
   } = context;
   return `
     const { readFile, readdir, stat, writeFile } = await import("node:fs/promises");
@@ -52,6 +58,15 @@ export function egoSource(body, context) {
     const environmentScreenshotPath = ${JSON.stringify(environmentScreenshotPath)};
     const metadataPath = ${JSON.stringify(metadataPath)};
     const keepTaskSpace = ${JSON.stringify(keepTaskSpace)};
+    const pluginHome = ${JSON.stringify(pluginHome)};
+
+    // Only the site plugin cases call this, so the other cases keep the
+    // default plugin setup. The values stay in the shared process until the
+    // runner's final reset; the plugin cases run last for that reason.
+    function usePluginFixtures() {
+      process.env.EGO_BROWSER_PLUGIN_HOME = pluginHome;
+      process.env.EGO_BROWSER_PLUGIN_INDEX = ${JSON.stringify(pluginIndexPath)};
+    }
 
     // Budget for a Page action that has to wheel-scroll its target into view
     // first. While the browser window is covered (for example by the terminal
@@ -67,6 +82,10 @@ export function egoSource(body, context) {
     // removes them after the last case (see resetSdkEnvironmentSource).
     process.env.EGO_BROWSER_STATE_DIR = join(tempDir, "runtime-state");
     process.env.EGO_BROWSER_PAGE_BUDGET = "3";
+    // A round's end may start plugin maintenance in a background round; the
+    // suite turns that off except in the case that tests it, so it never
+    // works on the user's plugin directory.
+    process.env.EGO_BROWSER_PLUGIN_AUTO_UPDATE = "0";
 
     // Ledger files are scoped by browser instance (this isolated state
     // directory belongs to the one ego lite instance under test) and
