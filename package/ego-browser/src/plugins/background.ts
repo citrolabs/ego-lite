@@ -152,10 +152,15 @@ export async function scheduleBackgroundMaintenance(
 
 /**
  * A run whose index fetch or a download failed is retried after the same
- * cooldown as a failed index fetch, not only when the index expires.
+ * cooldown as a failed index fetch, not only when the index expires. So is
+ * a run that never finished (the browser quit, or the CLI did not start)
+ * once it is presumed dead: it may have refreshed the index first.
  */
 function retryDue(now: number): boolean {
-  const { finishedAt, results, error } = readMaintenanceState();
+  const { startedAt = 0, finishedAt, results, error } = readMaintenanceState();
+  if (startedAt > (finishedAt ?? 0) && now - startedAt >= RUN_EXPIRES_MS) {
+    return true;
+  }
   const failed =
     error !== undefined ||
     (results || []).some((result) => result.status === "failed");

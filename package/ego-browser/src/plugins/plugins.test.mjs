@@ -2457,6 +2457,13 @@ test("background maintenance starts only when due, enabled and not already runni
   });
   assert.equal(await schedule(), true, "retry after a failure");
 
+  // A run that started and never finished is retried once presumed dead,
+  // though it refreshed the index before it stopped.
+  writeState({ startedAt: Date.now() - 5 * 60_000, finishedAt: 2 });
+  assert.equal(await schedule(), false, "may still be running");
+  writeState({ startedAt: Date.now() - 11 * 60_000, finishedAt: 2 });
+  assert.equal(await schedule(), true, "retry an interrupted run");
+
   // Another process holds the store: defer at once instead of waiting.
   writeState({ startedAt: 1, finishedAt: 2 });
   requestPluginMaintenance();
@@ -2464,7 +2471,7 @@ test("background maintenance starts only when due, enabled and not already runni
   const before = Date.now();
   assert.equal(await schedule(), false, "store busy");
   assert.ok(Date.now() - before < 1_000, "did not wait for the lock");
-  assert.equal(started.length, 3);
+  assert.equal(started.length, 4);
 });
 
 test("a round's request starts maintenance at once, even if its script then throws", async (t) => {
