@@ -373,7 +373,10 @@ test("a press by another caller takes the input over from a plugin's cleanup", a
           : undefined;
       queueMicrotask(() => {
         runtime.onCDPMessage(
-          JSON.stringify({ id: request.id, ...(error ? { error } : { result }) }),
+          JSON.stringify({
+            id: request.id,
+            ...(error ? { error } : { result }),
+          }),
         );
       });
     },
