@@ -255,6 +255,16 @@ test("string lengths count characters, not UTF-16 units", () => {
   assert.equal(validateJsonSchema(schema, "😀😀😀").issues.length, 1);
 });
 
+test("removing an official plugin before the index was ever fetched sticks", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  // A fresh home: no index fetched, nothing installed.
+  assert.equal(await removePlugin("demo"), false);
+  assert.deepEqual(readLock().removed, ["demo"]);
+  assert.deepEqual(await box.maintain(), [], "maintenance leaves it out");
+  assert.equal(readLock().plugins.demo, undefined);
+});
+
 test("a third-party plugin cannot replace an installed official one, even with the index off", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });

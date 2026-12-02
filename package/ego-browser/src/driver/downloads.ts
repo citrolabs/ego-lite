@@ -153,16 +153,23 @@ export function preparePageDownload(
       )
       .catch(() => {});
   };
-  const finish = async (result: DownloadCompletion) => {
-    if (settled) return;
+  // The teardown in progress (finish, dispose or the start timeout). A later
+  // dispose() awaits it, so a caller that disposes knows the Page is free and
+  // the download behavior restored once its call returns.
+  let teardown: Promise<void> | undefined;
+  const finish = (result: DownloadCompletion): Promise<void> => {
+    if (settled) return teardown ?? Promise.resolve();
     settled = true;
     clearTimeout(timer);
     if (filePollTimer) clearTimeout(filePollTimer);
     unsubscribe();
     activeInterceptions.delete(disposeSynchronously);
-    await restoreBehavior();
-    activeDownloadTargets.delete(targetId);
-    resolveCompletion(result);
+    teardown = (async () => {
+      await restoreBehavior();
+      activeDownloadTargets.delete(targetId);
+      resolveCompletion(result);
+    })();
+    return teardown;
   };
   // Chromium writes `<guid>.crdownload` and renames it to `<guid>` once the
   // download completes, so the final name appearing is the completion signal
@@ -236,7 +243,8 @@ export function preparePageDownload(
     if (filePollTimer) clearTimeout(filePollTimer);
     unsubscribe();
     activeDownloadTargets.delete(targetId);
-    void restoreBehavior();
+    teardown = restoreBehavior();
+    void teardown.catch(() => {});
     rejectEvent(new Error("download waiter was disposed"));
     resolveCompletion({ failure: "download waiter was disposed" });
   };
@@ -252,7 +260,7 @@ export function preparePageDownload(
     disposed = true;
     unsubscribe();
     activeInterceptions.delete(disposeSynchronously);
-    void (async () => {
+    teardown = (async () => {
       await restoreBehavior();
       activeDownloadTargets.delete(targetId);
       rejectEvent(
@@ -281,17 +289,20 @@ export function preparePageDownload(
       );
     },
     event,
-    async dispose(reason = new Error("download waiter was disposed")) {
-      if (disposed || settled) return;
+    dispose(reason = new Error("download waiter was disposed")) {
+      if (disposed || settled) return teardown ?? Promise.resolve();
       disposed = true;
       clearTimeout(timer);
       if (filePollTimer) clearTimeout(filePollTimer);
       unsubscribe();
       activeInterceptions.delete(disposeSynchronously);
-      await restoreBehavior();
-      activeDownloadTargets.delete(targetId);
-      rejectEvent(reason);
-      resolveCompletion({ failure: reason.message });
+      teardown = (async () => {
+        await restoreBehavior();
+        activeDownloadTargets.delete(targetId);
+        rejectEvent(reason);
+        resolveCompletion({ failure: reason.message });
+      })();
+      return teardown;
     },
   };
   return interception;

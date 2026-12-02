@@ -650,3 +650,31 @@ test("a download waiter disposed inside a cancelled plugin still restores the be
     sessionId: "session-setup",
   });
 });
+
+test("a plugin's cleanup waits for a disposal already in progress", async () => {
+  const { runAmbientCleanups, runWithAbortSignal } =
+    await import("../../dist/src/plugin-hooks.js");
+  const services = recordingServices();
+  const cdp = services.cdp;
+  // Restoring the behavior takes a moment.
+  services.cdp = async (method, params, sessionId) => {
+    if (params?.behavior === "default") {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return cdp(method, params, sessionId);
+  };
+  const controller = new AbortController();
+  const interception = runWithAbortSignal(controller.signal, () =>
+    preparePageDownload(services, "target-disposing", { timeoutMs: 60_000 }),
+  );
+  await interception.ready("session-disposing");
+  // A failed setup disposes first and does not wait.
+  void interception.dispose(new Error("setup failed"));
+  controller.abort(new Error("plugin timed out"));
+  await runAmbientCleanups(controller.signal);
+  // The Page is free as soon as the cleanup returns.
+  const next = preparePageDownload(services, "target-disposing", {
+    timeoutMs: 1_000,
+  });
+  await next.dispose();
+});

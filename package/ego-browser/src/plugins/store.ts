@@ -693,9 +693,12 @@ export function removeInstalled(id: string): boolean {
     const existed = Boolean(lock.plugins[id]);
     // Background maintenance installs every official plugin; remember that
     // the user did not want this one, also before its first download.
+    // Without a fetched index the id cannot be checked; record the intent,
+    // which only ever keeps maintenance from installing that id.
     const official = lock.plugins[id]
       ? lock.plugins[id].source === "official"
-      : loadOfficialCatalog().plugins.has(id);
+      : Boolean(officialIndexUnavailable()) ||
+        loadOfficialCatalog().plugins.has(id);
     if (official) {
       lock.removed = [...new Set([...(lock.removed || []), id])];
     }
