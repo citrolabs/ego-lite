@@ -568,16 +568,76 @@ export function setGateSpaceProvider(provider: () => number | undefined) {
   gateSpaceProvider = provider;
 }
 const heldInput = new WeakMap<AbortSignal, Map<string, HeldInput>>();
+/**
+ * The cleanup records that hold each pressed key, button or touch now. A press
+ * by anyone else (the Agent, another plugin) takes it over, so a plugin's
+ * cleanup never releases input the new owner still holds.
+ */
+const pressOwners = new Map<string, Map<string, HeldInput>>();
+
+function pressKey(
+  method: string,
+  params: any,
+  sessionId?: string,
+): string | undefined {
+  const type = params?.type;
+  if (
+    method === "Input.dispatchKeyEvent" &&
+    (type === "keyDown" || type === "rawKeyDown")
+  ) {
+    return `key:${sessionId}:${params.code || params.key}`;
+  }
+  if (method === "Input.dispatchMouseEvent" && type === "mousePressed") {
+    return `mouse:${sessionId}:${params.button}`;
+  }
+  if (method === "Input.dispatchTouchEvent" && type === "touchStart") {
+    return `touch:${sessionId}`;
+  }
+  return undefined;
+}
+
+function releaseKey(
+  method: string,
+  params: any,
+  sessionId?: string,
+): string | undefined {
+  const type = params?.type;
+  if (method === "Input.dispatchKeyEvent" && type === "keyUp") {
+    return `key:${sessionId}:${params.code || params.key}`;
+  }
+  if (method === "Input.dispatchMouseEvent" && type === "mouseReleased") {
+    return `mouse:${sessionId}:${params.button}`;
+  }
+  if (
+    method === "Input.dispatchTouchEvent" &&
+    (type === "touchEnd" || type === "touchCancel")
+  ) {
+    return `touch:${sessionId}`;
+  }
+  return undefined;
+}
 
 function trackHeldInput(
   method: string,
   params: any,
   sessionId?: string,
 ): (() => void) | undefined {
+  if (!method.startsWith("Input.")) return undefined;
   const signal = ambientAbortSignal();
-  if (!signal || !method.startsWith("Input.")) return undefined;
+  const pressed = pressKey(method, params, sessionId);
+  if (pressed) {
+    const previous = pressOwners.get(pressed);
+    const mine = signal ? heldInput.get(signal) : undefined;
+    if (previous && previous !== mine) previous.delete(pressed);
+    pressOwners.delete(pressed);
+  } else {
+    const released = releaseKey(method, params, sessionId);
+    if (released) pressOwners.delete(released);
+  }
+  if (!signal) return undefined;
   let held = heldInput.get(signal);
   if (!held) heldInput.set(signal, (held = new Map()));
+  if (pressed) pressOwners.set(pressed, held);
   const owner = () => ({
     targetId: sessionId ? sessionTargets.get(sessionId) : undefined,
     spaceId: gateSpaceProvider(),
@@ -637,19 +697,11 @@ function trackHeldInput(
  */
 function forgetHeldPress(method: string, params: any, sessionId?: string) {
   const signal = ambientAbortSignal();
+  const pressed = pressKey(method, params, sessionId);
+  if (!pressed) return;
   const held = signal && heldInput.get(signal);
-  if (!held) return;
-  const type = params?.type;
-  if (
-    method === "Input.dispatchKeyEvent" &&
-    (type === "keyDown" || type === "rawKeyDown")
-  ) {
-    held.delete(`key:${sessionId}:${params.code || params.key}`);
-  } else if (method === "Input.dispatchMouseEvent" && type === "mousePressed") {
-    held.delete(`mouse:${sessionId}:${params.button}`);
-  } else if (method === "Input.dispatchTouchEvent" && type === "touchStart") {
-    held.delete(`touch:${sessionId}`);
-  }
+  if (pressOwners.get(pressed) === held) pressOwners.delete(pressed);
+  held?.delete(pressed);
 }
 
 /** Input still held by code that ran under `signal`, keyed for release. */

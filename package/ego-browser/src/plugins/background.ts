@@ -129,11 +129,17 @@ export async function scheduleBackgroundMaintenance(
     const launch = await findLaunch(ego);
     if (!launch) return false;
     // Claim the run under the store lock: rounds ending together start one.
-    const claimed = withStoreLock(() => {
-      if (!mayStart(now)) return false;
-      writeMaintenanceState({ ...readMaintenanceState(), startedAt: now });
-      return true;
-    });
+    // Never wait for it: waiting blocks the event loop, and so the round's
+    // output. A busy store (another process installing) defers maintenance
+    // to a later round.
+    const claimed = withStoreLock(
+      () => {
+        if (!mayStart(now)) return false;
+        writeMaintenanceState({ ...readMaintenanceState(), startedAt: now });
+        return true;
+      },
+      { waitMs: 0 },
+    );
     if (!claimed) return false;
     start(launch);
     requested = false;

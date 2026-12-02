@@ -2423,6 +2423,15 @@ test("background maintenance starts only when due, enabled and not already runni
     results: failed,
   });
   assert.equal(await schedule(), true, "retry after a failure");
+
+  // Another process holds the store: defer at once instead of waiting.
+  writeState({ startedAt: 1, finishedAt: 2 });
+  requestPluginMaintenance();
+  mkdirSync(join(box.home, "lock.json.lock"));
+  const before = Date.now();
+  assert.equal(await schedule(), false, "store busy");
+  assert.ok(Date.now() - before < 1_000, "did not wait for the lock");
+  assert.equal(started.length, 3);
 });
 
 test("a round's request starts maintenance at once, even if its script then throws", async (t) => {

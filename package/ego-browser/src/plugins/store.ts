@@ -188,9 +188,13 @@ let storeLockDepth = 0;
  * processes cannot interleave lockfile read-modify-writes or install and
  * prune the same plugin directory at once. `fn` must be synchronous: the
  * lock is a directory and a crashed holder is only cleared after it is
- * STORE_LOCK_STALE_MS old. Reentrant within one process.
+ * STORE_LOCK_STALE_MS old. Reentrant within one process. Waiting blocks
+ * the event loop; `waitMs: 0` fails at once when another process holds it.
  */
-export function withStoreLock<T>(fn: () => T): T {
+export function withStoreLock<T>(
+  fn: () => T,
+  { waitMs = STORE_LOCK_WAIT_MS }: { waitMs?: number } = {},
+): T {
   if (storeLockDepth > 0) {
     storeLockDepth += 1;
     try {
@@ -201,7 +205,7 @@ export function withStoreLock<T>(fn: () => T): T {
   }
   ensureHome();
   const path = `${pluginPaths().lock}.lock`;
-  const deadline = Date.now() + STORE_LOCK_WAIT_MS;
+  const deadline = Date.now() + waitMs;
   for (;;) {
     try {
       mkdirSync(path);
@@ -216,7 +220,7 @@ export function withStoreLock<T>(fn: () => T): T {
       } catch {
         continue;
       }
-      if (Date.now() > deadline) {
+      if (Date.now() >= deadline) {
         throw new Error(
           `the plugin store is locked by another ego-browser process (${path})`,
         );

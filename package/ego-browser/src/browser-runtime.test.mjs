@@ -350,6 +350,57 @@ test("input a plugin presses again after session loss is tracked on the fresh se
   }
 });
 
+test("a press by another caller takes the input over from a plugin's cleanup", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  const { heldInputEntries } = await import("../dist/src/browser-runtime.js");
+  const previous = globalThis.ego;
+  const runtime = {
+    async listTabs() {
+      return { tabs: [{ targetId: "page-owner", active: true }] };
+    },
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      let result = {};
+      if (request.method === "Target.getTargets") {
+        result = { targetInfos: [{ targetId: "page-owner", type: "page" }] };
+      } else if (request.method === "Target.attachToTarget") {
+        result = { sessionId: "s-owner" };
+      }
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    invalidateSession();
+    const shift = { type: "keyDown", key: "Shift", code: "ShiftLeft" };
+    const plugin = new AbortController();
+    await runWithAbortSignal(plugin.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    assert.equal(heldInputEntries(plugin.signal).length, 1);
+    // The Agent presses Shift itself: the plugin's cleanup must not lift it.
+    await browserCdp("Input.dispatchKeyEvent", shift);
+    assert.deepEqual(heldInputEntries(plugin.signal), []);
+
+    // Same for another plugin's press.
+    await runWithAbortSignal(plugin.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    const other = new AbortController();
+    await runWithAbortSignal(other.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    assert.deepEqual(heldInputEntries(plugin.signal), []);
+    assert.equal(heldInputEntries(other.signal).length, 1);
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 test("network tracking is continuous and does not consume Page events", async () => {
   const previous = globalThis.ego;
   const methods = [];
