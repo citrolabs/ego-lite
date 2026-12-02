@@ -3,6 +3,7 @@ import { dirname, isAbsolute } from "node:path";
 
 import {
   notifyPageTouched,
+  onAmbientCleanup,
   onAmbientInputPressed,
   pluginRunner,
 } from "./plugin-hooks.js";
@@ -2453,6 +2454,7 @@ class Page {
         if (settled) return;
         settled = true;
         unsubscribe();
+        unregister();
         if (timer) clearTimeout(timer);
         operation();
       };
@@ -2469,6 +2471,11 @@ class Page {
         });
       };
       const unsubscribe = subscribeUnhandledPageNotices(onNotice);
+      // A cancelled site plugin's waiter must not take (and mark observed) a
+      // popup the caller opens later.
+      const unregister = onAmbientCleanup(() =>
+        finish(() => reject(new Error("the site plugin was cancelled"))),
+      );
       timer = setTimeout(() => {
         finish(() =>
           reject(

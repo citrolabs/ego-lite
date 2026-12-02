@@ -420,8 +420,14 @@ async function executeCommand(
         );
       }),
     ]);
+    // Validated inside the protected block: a malformed result gets the same
+    // cancellation and held-input cleanup as a thrown error.
+    const checked = command.returns
+      ? validateJsonSchema(command.returns, result)
+      : undefined;
     // A command that blocked the event loop past its deadline (synchronous
-    // work) settles before the timer could fire: still report TIMEOUT.
+    // work, or validating a huge result) settles before the timer could
+    // fire: still report TIMEOUT.
     if (Date.now() >= startedBy) {
       throw new PluginError(
         "TIMEOUT",
@@ -429,17 +435,12 @@ async function executeCommand(
         { plugin: ref },
       );
     }
-    // Validated inside the protected block: a malformed result gets the same
-    // cancellation and held-input cleanup as a thrown error.
-    if (command.returns) {
-      const checked = validateJsonSchema(command.returns, result);
-      if (checked.issues.length > 0) {
-        throw new PluginError(
-          "SITE_CHANGED",
-          `the result no longer matches the declared ${schemaResultShape(command.returns)} shape (${formatSchemaIssues(checked.issues)})`,
-          { plugin: ref, details: { issues: checked.issues } },
-        );
-      }
+    if (command.returns && checked && checked.issues.length > 0) {
+      throw new PluginError(
+        "SITE_CHANGED",
+        `the result no longer matches the declared ${schemaResultShape(command.returns)} shape (${formatSchemaIssues(checked.issues)})`,
+        { plugin: ref, details: { issues: checked.issues } },
+      );
     }
     // A command that returned is over: work it left behind (timers, nested
     // runs) must not act on the browser while the caller continues. Its

@@ -2017,6 +2017,30 @@ test("a blocking command that overran its deadline reports TIMEOUT", async (t) =
   );
 });
 
+test("validating a result past the deadline reports TIMEOUT", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", {
+    id: "huge",
+    version: "1.0.0",
+    // Returns at once; only checking the result against the schema is slow.
+    body: `const items = Array.from({ length: 400_000 }, (_, i) => "x" + i);
+      export default () => ({ items, version: "1.0.0" });\n`,
+  });
+  await box.maintain();
+  await installPlugin("huge");
+  // Warm the module so its loading does not count against the timeout.
+  await runPluginCommand(page, task, "huge/read", {}, { timeout: 30_000 });
+  const started = Date.now();
+  await assert.rejects(
+    runPluginCommand(page, task, "huge/read", {}, { timeout: 5 }),
+    (error) => {
+      // Only meaningful when validation itself outlasted the timeout.
+      if (Date.now() - started < 5) return true;
+      return error.code === "TIMEOUT";
+    },
+  );
+});
+
 test("a command that returns while holding input has it released first", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
