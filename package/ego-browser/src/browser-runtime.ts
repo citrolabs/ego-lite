@@ -624,69 +624,63 @@ function trackHeldInput(
 ): (() => void) | undefined {
   if (!method.startsWith("Input.")) return undefined;
   const signal = ambientAbortSignal();
-  const pressed = pressKey(method, params, sessionId);
-  if (pressed) {
-    const previous = pressOwners.get(pressed);
+  const released = releaseKey(method, params, sessionId);
+  if (released) {
+    // Whoever releases it, the input is no longer held: once the release
+    // was sent, drop the cleanup record of the caller that pressed it. A
+    // failed release keeps the record, so cleanup still retries it.
+    const owner = pressOwners.get(released);
     const mine = signal ? heldInput.get(signal) : undefined;
-    if (previous && previous !== mine) previous.delete(pressed);
-    pressOwners.delete(pressed);
-  } else {
-    const released = releaseKey(method, params, sessionId);
-    if (released) pressOwners.delete(released);
+    return () => {
+      mine?.delete(released);
+      if (pressOwners.get(released) !== owner) return;
+      owner?.delete(released);
+      pressOwners.delete(released);
+    };
   }
+  const pressed = pressKey(method, params, sessionId);
+  if (!pressed) return undefined;
+  const previous = pressOwners.get(pressed);
+  const mine = signal ? heldInput.get(signal) : undefined;
+  if (previous && previous !== mine) previous.delete(pressed);
+  pressOwners.delete(pressed);
   if (!signal) return undefined;
-  let held = heldInput.get(signal);
+  let held = mine;
   if (!held) heldInput.set(signal, (held = new Map()));
-  if (pressed) pressOwners.set(pressed, held);
-  const owner = () => ({
+  pressOwners.set(pressed, held);
+  const target = {
+    method,
+    sessionId,
     targetId: sessionId ? sessionTargets.get(sessionId) : undefined,
     spaceId: gateSpaceProvider(),
-  });
-  const type = params?.type;
+  };
   if (method === "Input.dispatchKeyEvent") {
-    const key = `key:${sessionId}:${params.code || params.key}`;
-    if (type === "keyDown" || type === "rawKeyDown") {
-      held.set(key, {
-        method,
-        sessionId,
-        ...owner(),
-        params: {
-          type: "keyUp",
-          key: params.key,
-          code: params.code,
-          windowsVirtualKeyCode: params.windowsVirtualKeyCode,
-          nativeVirtualKeyCode: params.nativeVirtualKeyCode,
-        },
-      });
-    } else if (type === "keyUp") return () => held.delete(key);
+    held.set(pressed, {
+      ...target,
+      params: {
+        type: "keyUp",
+        key: params.key,
+        code: params.code,
+        windowsVirtualKeyCode: params.windowsVirtualKeyCode,
+        nativeVirtualKeyCode: params.nativeVirtualKeyCode,
+      },
+    });
   } else if (method === "Input.dispatchMouseEvent") {
-    const key = `mouse:${sessionId}:${params.button}`;
-    if (type === "mousePressed") {
-      held.set(key, {
-        method,
-        sessionId,
-        ...owner(),
-        params: {
-          type: "mouseReleased",
-          x: params.x,
-          y: params.y,
-          button: params.button,
-          clickCount: params.clickCount ?? 1,
-        },
-      });
-    } else if (type === "mouseReleased") return () => held.delete(key);
-  } else if (method === "Input.dispatchTouchEvent") {
-    const key = `touch:${sessionId}`;
-    if (type === "touchStart") {
-      held.set(key, {
-        method,
-        sessionId,
-        ...owner(),
-        params: { type: "touchCancel", touchPoints: [] },
-      });
-    } else if (type === "touchEnd" || type === "touchCancel") {
-      return () => held.delete(key);
-    }
+    held.set(pressed, {
+      ...target,
+      params: {
+        type: "mouseReleased",
+        x: params.x,
+        y: params.y,
+        button: params.button,
+        clickCount: params.clickCount ?? 1,
+      },
+    });
+  } else {
+    held.set(pressed, {
+      ...target,
+      params: { type: "touchCancel", touchPoints: [] },
+    });
   }
   return undefined;
 }

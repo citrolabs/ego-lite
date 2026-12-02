@@ -354,6 +354,7 @@ test("a press by another caller takes the input over from a plugin's cleanup", a
   const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
   const { heldInputEntries } = await import("../dist/src/browser-runtime.js");
   const previous = globalThis.ego;
+  let failKeyUp = false;
   const runtime = {
     async listTabs() {
       return { tabs: [{ targetId: "page-owner", active: true }] };
@@ -366,8 +367,14 @@ test("a press by another caller takes the input over from a plugin's cleanup", a
       } else if (request.method === "Target.attachToTarget") {
         result = { sessionId: "s-owner" };
       }
+      const error =
+        failKeyUp && request.params?.type === "keyUp"
+          ? { message: "keyUp failed" }
+          : undefined;
       queueMicrotask(() => {
-        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+        runtime.onCDPMessage(
+          JSON.stringify({ id: request.id, ...(error ? { error } : { result }) }),
+        );
       });
     },
   };
@@ -394,6 +401,28 @@ test("a press by another caller takes the input over from a plugin's cleanup", a
     );
     assert.deepEqual(heldInputEntries(plugin.signal), []);
     assert.equal(heldInputEntries(other.signal).length, 1);
+
+    // The Agent releases a plugin's press and presses again: the plugin's
+    // cleanup must not lift the new press either.
+    const third = new AbortController();
+    await runWithAbortSignal(third.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    await browserCdp("Input.dispatchKeyEvent", { ...shift, type: "keyUp" });
+    assert.deepEqual(heldInputEntries(third.signal), [], "released");
+    await browserCdp("Input.dispatchKeyEvent", shift);
+    assert.deepEqual(heldInputEntries(third.signal), []);
+
+    // A release that fails leaves the press for the plugin's cleanup.
+    const fourth = new AbortController();
+    await runWithAbortSignal(fourth.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    failKeyUp = true;
+    await assert.rejects(
+      browserCdp("Input.dispatchKeyEvent", { ...shift, type: "keyUp" }),
+    );
+    assert.equal(heldInputEntries(fourth.signal).length, 1, "still held");
   } finally {
     invalidateSession();
     if (previous === undefined) delete globalThis.ego;
