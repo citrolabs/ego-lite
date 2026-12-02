@@ -128,13 +128,15 @@ function visit(
     });
   }
   if (typeof value === "string") {
-    if (schema.minLength !== undefined && value.length < schema.minLength) {
+    // JSON Schema counts characters (code points), not UTF-16 units.
+    const length = [...value].length;
+    if (schema.minLength !== undefined && length < schema.minLength) {
       issues.push({
         path,
         message: `must be at least ${schema.minLength} characters`,
       });
     }
-    if (schema.maxLength !== undefined && value.length > schema.maxLength) {
+    if (schema.maxLength !== undefined && length > schema.maxLength) {
       issues.push({
         path,
         message: `must be at most ${schema.maxLength} characters`,

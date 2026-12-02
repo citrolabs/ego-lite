@@ -169,6 +169,18 @@ export async function installPlugin(
     );
   }
   const existing = readLock().plugins[id];
+  // Checked against the lockfile too: with the official index off or not
+  // fetched yet, the catalog check above cannot see an installed official.
+  if (existing?.source === "official") {
+    throw new PluginError(
+      "PLUGIN_INSTALL_FAILED",
+      `third-party plugin ${id} uses the id of an installed official plugin`,
+      {
+        plugin: id,
+        nextStep: `Use the official ${id} plugin, or give the third-party plugin another id.`,
+      },
+    );
+  }
   if (
     existing &&
     existing.source === "third-party" &&

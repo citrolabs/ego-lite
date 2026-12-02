@@ -248,6 +248,28 @@ test("JSON Schema subset validates, fills defaults and describes shapes", () => 
   );
 });
 
+test("string lengths count characters, not UTF-16 units", () => {
+  const schema = { type: "string", minLength: 2, maxLength: 2 };
+  assert.deepEqual(validateJsonSchema(schema, "😀😀").issues, []);
+  assert.equal(validateJsonSchema(schema, "😀").issues.length, 1);
+  assert.equal(validateJsonSchema(schema, "😀😀😀").issues.length, 1);
+});
+
+test("a third-party plugin cannot replace an installed official one, even with the index off", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
+  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", "off");
+  const impostor = join(box.root, "third", "demo");
+  writePlugin(impostor, { id: "demo", version: "9.0.0" });
+  await assert.rejects(installPlugin(impostor, { allowThirdParty: true }), {
+    code: "PLUGIN_INSTALL_FAILED",
+    message: /installed official plugin/,
+  });
+  assert.equal(readLock().plugins.demo.source, "official");
+  assert.equal(readLock().plugins.demo.version, "1.0.0");
+});
+
 test("anyOf keeps sibling keywords and required defaults only count when applied", () => {
   assert.deepEqual(
     validateJsonSchema({ enum: [{ a: 1, b: [1, 2] }] }, { b: [1, 2], a: 1 })
