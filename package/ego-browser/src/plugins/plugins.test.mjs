@@ -846,6 +846,43 @@ test("maintenance updates within the major version and respects pins", async (t)
   );
 });
 
+test("bundles over the size limit are refused at download, at the limit they run", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  const bundlePath = join(box.root, "remote", "bundles", "demo-1.0.0.json");
+  const original = JSON.parse(readFileSync(bundlePath, "utf8"));
+  const limit = 2 * 1024 * 1024;
+  const used = Object.values(original.files).reduce(
+    (sum, content) => sum + Buffer.byteLength(content, "utf8"),
+    0,
+  );
+  // Republish the same version padded to `bytes` in all.
+  const publishPadded = (bytes) => {
+    const bundle = {
+      ...original,
+      files: { ...original.files, "pad.txt": "x".repeat(bytes - used) },
+    };
+    writeFileSync(bundlePath, JSON.stringify(bundle));
+    const indexPath = join(box.root, "remote", "index.json");
+    const index = JSON.parse(readFileSync(indexPath, "utf8"));
+    index.plugins[0].versions[0].integrity = bundleIntegrity(bundle);
+    writeFileSync(indexPath, JSON.stringify(index));
+  };
+
+  publishPadded(limit + 1);
+  const [refused] = await box.maintain();
+  assert.equal(refused.status, "failed");
+  assert.match(refused.error, /larger than 2097152 bytes/);
+  assert.equal(readLock().plugins.demo, undefined);
+
+  publishPadded(limit);
+  assert.equal((await box.maintain())[0].status, "installed");
+  assert.equal(
+    (await runPluginCommand(page, task, "demo/read")).version,
+    "1.0.0",
+  );
+});
+
 test("revoked versions never run; maintenance moves official ones to a safe version", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });

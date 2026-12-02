@@ -863,6 +863,15 @@ function parseBundle(text: string, source: string): PluginBundle {
       );
     }
   }
+  // The same limit bundleFromDirectory() applies when the installed copy is
+  // verified: a larger bundle would install and then never run.
+  let total = 0;
+  for (const content of Object.values(bundle.files)) {
+    total += Buffer.byteLength(content, "utf8");
+  }
+  if (total > MAX_BUNDLE_BYTES) {
+    throw new Error(`${source} is larger than ${MAX_BUNDLE_BYTES} bytes`);
+  }
   for (const [name, command] of Object.entries(bundle.manifest.commands)) {
     if (typeof bundle.files[command.entry] !== "string") {
       throw new Error(
