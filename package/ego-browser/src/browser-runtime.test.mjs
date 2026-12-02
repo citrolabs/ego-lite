@@ -294,6 +294,62 @@ test("frame session discovery fails fast when the page session is lost", async (
   }
 });
 
+test("input a plugin presses again after session loss is tracked on the fresh session", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  const { heldInputEntries } = await import("../dist/src/browser-runtime.js");
+  const previous = globalThis.ego;
+  let attachments = 0;
+  const runtime = {
+    async listTabs() {
+      return { tabs: [{ targetId: "page-input", active: true }] };
+    },
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      let result = {};
+      let error;
+      if (request.method === "Target.getTargets") {
+        result = { targetInfos: [{ targetId: "page-input", type: "page" }] };
+      } else if (request.method === "Target.attachToTarget") {
+        attachments += 1;
+        result = { sessionId: `s${attachments}` };
+      } else if (
+        request.method === "Input.dispatchKeyEvent" &&
+        request.sessionId === "s1"
+      ) {
+        error = { message: "Session with given id not found" };
+      }
+      queueMicrotask(() => {
+        runtime.onCDPMessage(
+          JSON.stringify({
+            id: request.id,
+            ...(error ? { error } : { result }),
+          }),
+        );
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    invalidateSession();
+    const controller = new AbortController();
+    await runWithAbortSignal(controller.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        key: "Shift",
+        code: "ShiftLeft",
+      }),
+    );
+    const held = heldInputEntries(controller.signal);
+    assert.equal(held.length, 1, "one press is held");
+    assert.equal(held[0][1].sessionId, "s2", "on the fresh session");
+    assert.equal(held[0][1].targetId, "page-input");
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 test("network tracking is continuous and does not consume Page events", async () => {
   const previous = globalThis.ego;
   const methods = [];

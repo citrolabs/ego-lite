@@ -631,6 +631,27 @@ function trackHeldInput(
   return undefined;
 }
 
+/**
+ * Forget a press recorded against `sessionId`, when the command is about to
+ * be sent again on another session after the first was lost.
+ */
+function forgetHeldPress(method: string, params: any, sessionId?: string) {
+  const signal = ambientAbortSignal();
+  const held = signal && heldInput.get(signal);
+  if (!held) return;
+  const type = params?.type;
+  if (
+    method === "Input.dispatchKeyEvent" &&
+    (type === "keyDown" || type === "rawKeyDown")
+  ) {
+    held.delete(`key:${sessionId}:${params.code || params.key}`);
+  } else if (method === "Input.dispatchMouseEvent" && type === "mousePressed") {
+    held.delete(`mouse:${sessionId}:${params.button}`);
+  } else if (method === "Input.dispatchTouchEvent" && type === "touchStart") {
+    held.delete(`touch:${sessionId}`);
+  }
+}
+
 /** Input still held by code that ran under `signal`, keyed for release. */
 export function heldInputEntries(
   signal: AbortSignal,
@@ -794,8 +815,14 @@ async function sendBrowserCdp(
         : defaultTargetId;
       if (lostTargetId) clearTargetSession(lostTargetId);
       const fresh = await ensureSession(lostTargetId);
+      // The input is re-sent on the fresh session: track it there, or
+      // cleanup would try to release it on the dead one.
+      forgetHeldPress(method, params, effective);
+      const releasedFresh = trackHeldInput(method, params, fresh);
       const response = await rawCdp(method, params, fresh, timeoutMs);
       recordCommandState(method, params, fresh, response);
+      released?.();
+      releasedFresh?.();
       return response;
     }
     throw error;
