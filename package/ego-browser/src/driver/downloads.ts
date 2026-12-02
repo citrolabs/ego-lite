@@ -9,7 +9,7 @@ import {
 import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { runtimeStateDir } from "../env.js";
-import { onAmbientCleanup } from "../plugin-hooks.js";
+import { onAmbientCleanup, runWithoutAbortSignal } from "../plugin-hooks.js";
 
 type DownloadServices = {
   cdp(
@@ -112,7 +112,11 @@ export function preparePageDownload(
   // Decide synchronously whether this waiter was the last one, and send the
   // reset in the same tick, so a `ready()` that follows in this process always
   // sends its setting after the reset.
-  const restoreBehavior = async () => {
+  // Runs outside a cancelled site plugin's context: the restore is
+  // housekeeping for every task space, and its bookkeeping is cleared here,
+  // so a rejected reset could not be retried later.
+  const restoreBehavior = () => runWithoutAbortSignal(restoreBehaviorNow);
+  const restoreBehaviorNow = async () => {
     const sessions = [...configuredSessions];
     configuredSessions.clear();
     if (!releaseSharedBehavior(token)) return;

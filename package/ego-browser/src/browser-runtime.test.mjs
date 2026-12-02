@@ -2428,6 +2428,61 @@ test("a cancelled site plugin's file chooser waiter is disposed by its cleanup",
   }
 });
 
+test("a site plugin cancelled before the chooser interception is enabled turns it off", async () => {
+  const { runAmbientCleanups, runWithAbortSignal } =
+    await import("../dist/src/plugin-hooks.js");
+  const previous = globalThis.ego;
+  const calls = [];
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      calls.push(request);
+      // The enable is held: its response never arrives.
+      if (
+        request.method === "Page.setInterceptFileChooserDialog" &&
+        request.params.enabled === true
+      ) {
+        return;
+      }
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-enable-held" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-enable-held",
+      flatten: true,
+    });
+    const sessionId = attached.result.sessionId;
+    const controller = new AbortController();
+    const interception = runWithAbortSignal(controller.signal, () =>
+      prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
+    );
+    void interception.ready.catch(() => {});
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort(new Error("plugin timed out"));
+    await interception.ready.catch(() => {});
+    await runAmbientCleanups(controller.signal);
+    assert(
+      calls.some(
+        (call) =>
+          call.method === "Page.setInterceptFileChooserDialog" &&
+          call.params.enabled === false,
+      ),
+      "interception was turned off",
+    );
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 function pageEnableHoldingRuntime(methods) {
   const held = new Map();
   const runtime = {

@@ -614,3 +614,39 @@ test("a cancelled site plugin's download waiter restores the behavior and frees 
   });
   await next.dispose();
 });
+
+test("a download waiter disposed inside a cancelled plugin still restores the behavior", async () => {
+  const { ambientAbortSignal, runAmbientCleanups, runWithAbortSignal } =
+    await import("../../dist/src/plugin-hooks.js");
+  const calls = [];
+  const listeners = new Map();
+  const services = {
+    calls,
+    listeners,
+    // Like rawCdp(): a cancelled plugin's commands are refused.
+    async cdp(method, params, sessionId) {
+      if (ambientAbortSignal()?.aborted) throw ambientAbortSignal().reason;
+      calls.push({ method, params, sessionId });
+      return {};
+    },
+    subscribePageEvents(targetId, listener) {
+      listeners.set(targetId, listener);
+      return () => listeners.delete(targetId);
+    },
+  };
+  const controller = new AbortController();
+  await runWithAbortSignal(controller.signal, async () => {
+    const interception = preparePageDownload(services, "target-setup", {
+      timeoutMs: 60_000,
+    });
+    await interception.ready("session-setup");
+    controller.abort(new Error("plugin timed out"));
+    // The plugin's own failure path disposes inside the cancelled context.
+    await interception.dispose(new Error("plugin timed out"));
+  });
+  await runAmbientCleanups(controller.signal);
+  assert.deepEqual(behaviorCalls(calls).at(-1), {
+    behavior: "default",
+    sessionId: "session-setup",
+  });
+});

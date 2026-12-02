@@ -1366,6 +1366,14 @@ export function prepareFileChooser(
     .catch((error) => {
       if (target.fileChooserInterception === interception) {
         target.fileChooserInterception = null;
+        // The enable may have reached the browser although its response did
+        // not (a cancelled site plugin abandons it): turn interception off,
+        // or the native file picker stays suppressed.
+        void rawCdp(
+          "Page.setInterceptFileChooserDialog",
+          { enabled: false },
+          sessionId,
+        ).catch(() => {});
       }
       rejectEvent(error);
       throw error;
