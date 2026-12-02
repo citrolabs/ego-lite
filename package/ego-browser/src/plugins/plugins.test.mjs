@@ -153,6 +153,7 @@ function writePlugin(
     returns,
     api = 1,
     readOnly = true,
+    entry = "read.mjs",
   },
 ) {
   mkdirSync(dir, { recursive: true });
@@ -166,7 +167,7 @@ function writePlugin(
       domains,
       commands: {
         read: {
-          entry: "read.mjs",
+          entry,
           description: "Read things.",
           readOnly,
           args: {
@@ -1091,6 +1092,32 @@ test("third-party plugins need explicit consent, keep their own ids, and never a
   await assert.rejects(runPluginCommand(page, task, "acme.feed/read"), {
     code: "PLUGIN_NOT_FOUND",
   });
+});
+
+test("a command entry written as ./file runs locally and installs", async (t) => {
+  const box = sandbox(t);
+  const body = `export default async () => ({ items: ["dot"], version: "1.0.0" });\n`;
+  writePlugin(join(box.home, "local", "dot"), {
+    id: "dot",
+    version: "1.0.0",
+    entry: "./read.mjs",
+    body,
+  });
+  assert.deepEqual((await runPluginCommand(page, task, "dot/read")).items, [
+    "dot",
+  ]);
+  const source = join(box.root, "third", "acme.dot");
+  writePlugin(source, {
+    id: "acme.dot",
+    version: "1.0.0",
+    entry: "./read.mjs",
+    body,
+  });
+  await installPlugin(source, { allowThirdParty: true });
+  assert.deepEqual(
+    (await runPluginCommand(page, task, "acme.dot/read")).items,
+    ["dot"],
+  );
 });
 
 test("local plugins load from the local directory first and reload after edits", async (t) => {

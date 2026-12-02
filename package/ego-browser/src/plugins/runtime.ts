@@ -32,6 +32,7 @@ import {
 } from "./json-schema.js";
 import {
   apiIncompatibility,
+  entryFile,
   parseCommandRef,
   type PluginManifest,
 } from "./manifest.js";
@@ -696,7 +697,7 @@ async function loadEntry(
 ): Promise<EntryFunction> {
   const { manifest } = plugin;
   const ref = `${manifest.id}/${commandName}`;
-  const entry = manifest.commands[commandName].entry;
+  const entry = entryFile(manifest.commands[commandName].entry);
   const path = join(plugin.dir, entry);
   let href = pathToFileURL(path).href;
   if (plugin.source === "local") {

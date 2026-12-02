@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 
 import type { JsonSchema } from "./json-schema.js";
 
@@ -43,6 +44,14 @@ const COMMAND_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
 
 /** Throw a readable error unless `value` is a usable plugin manifest. */
+/**
+ * A command entry as a bundle file name: "./x.mjs", "lib\\x.mjs" and
+ * "lib//x.mjs" name the files "x.mjs" and "lib/x.mjs".
+ */
+export function entryFile(entry: string): string {
+  return posix.normalize(entry.replace(/\\/g, "/"));
+}
+
 export function validateManifest(
   value: unknown,
   source = MANIFEST_FILE,

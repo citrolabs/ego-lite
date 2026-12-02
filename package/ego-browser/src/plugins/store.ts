@@ -23,6 +23,7 @@ import {
   MANIFEST_FILE,
   bundleIntegrity,
   compareVersions,
+  entryFile,
   isApiCompatible,
   majorOf,
   validateManifest,
@@ -858,7 +859,7 @@ export function bundleFromDirectory(dir: string): PluginBundle {
   };
   walk(dir);
   for (const [name, command] of Object.entries(manifest.commands)) {
-    if (files[command.entry] === undefined) {
+    if (files[entryFile(command.entry)] === undefined) {
       throw new Error(
         `${manifestPath}: command ${name} entry ${command.entry} does not exist`,
       );
@@ -893,7 +894,7 @@ function parseBundle(text: string, source: string): PluginBundle {
     throw new Error(`${source} is larger than ${MAX_BUNDLE_BYTES} bytes`);
   }
   for (const [name, command] of Object.entries(bundle.manifest.commands)) {
-    if (typeof bundle.files[command.entry] !== "string") {
+    if (typeof bundle.files[entryFile(command.entry)] !== "string") {
       throw new Error(
         `${source}: command ${name} entry ${command.entry} is missing`,
       );
