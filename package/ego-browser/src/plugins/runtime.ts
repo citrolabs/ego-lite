@@ -51,7 +51,7 @@ import {
   type OfficialCatalog,
   type ResolvedPlugin,
 } from "./store.js";
-import { requestPluginMaintenance } from "./background.js";
+import { maintenanceLaunched, requestPluginMaintenance } from "./background.js";
 
 export const DEFAULT_PLUGIN_TIMEOUT_MS = 120_000;
 
@@ -84,28 +84,37 @@ export async function runPluginCommand(
   const { id, command } = parseCommandRef(ref);
   const timeoutMs = readTimeout(options);
   const deadline = Date.now() + timeoutMs;
-  const plugin = resolveForRun(id);
-  notePluginUsed(page.spaceId, task.name, id);
-  // Synchronous work (scanning, hashing, waiting for the store lock) can use
-  // up the deadline; never start a command late.
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) {
-    throw new PluginError("TIMEOUT", `did not finish within ${timeoutMs} ms`, {
-      plugin: `${id}/${command}`,
-    });
-  }
   try {
-    return await executeCommand(plugin, command, args, page, task, remaining);
-  } catch (error) {
-    if (
-      error instanceof PluginError &&
-      error.code === "SITE_CHANGED" &&
-      plugin.source === "official"
-    ) {
-      // A fixed version may be published already; fetch it in the background
-      // for a later round.
-      requestPluginMaintenance();
+    const plugin = resolveForRun(id);
+    notePluginUsed(page.spaceId, task.name, id);
+    // Synchronous work (scanning, hashing, waiting for the store lock) can
+    // use up the deadline; never start a command late.
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new PluginError(
+        "TIMEOUT",
+        `did not finish within ${timeoutMs} ms`,
+        { plugin: `${id}/${command}` },
+      );
     }
+    try {
+      return await executeCommand(plugin, command, args, page, task, remaining);
+    } catch (error) {
+      if (
+        error instanceof PluginError &&
+        error.code === "SITE_CHANGED" &&
+        plugin.source === "official"
+      ) {
+        // A fixed version may be published already; fetch it in the
+        // background for a later round.
+        requestPluginMaintenance();
+      }
+      throw error;
+    }
+  } catch (error) {
+    // The Agent's script may not catch this error, and a round that throws
+    // can end (and lose its context) before a requested launch starts.
+    await maintenanceLaunched();
     throw error;
   }
 }

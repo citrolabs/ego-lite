@@ -42,6 +42,7 @@ const SERVER_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 
 let requested = false;
 let runtime: BrowserVersionRuntime | undefined;
+let launching: Promise<unknown> = Promise.resolve();
 let launchOverrides: {
   findLaunch?: typeof hostLaunch;
   start?: typeof startDetached;
@@ -74,10 +75,20 @@ export function installBackgroundMaintenance(
  * Start maintenance now even if the index is fresh, for example after a
  * plugin reported SITE_CHANGED or a missing plugin. It starts at once rather
  * than at the round's end: a round whose script throws skips its finalizers.
+ * Await maintenanceLaunched() before throwing, so the round does not end
+ * while the launch is still being prepared.
  */
 export function requestPluginMaintenance(): void {
   requested = true;
-  if (runtime) void scheduleBackgroundMaintenance(runtime);
+  if (runtime) launching = scheduleBackgroundMaintenance(runtime);
+}
+
+/**
+ * Settles once a requested launch has started or been skipped. Bounded by
+ * the host lookup (VERSION_PROBE_MS, the `ps` timeout); never rejects.
+ */
+export function maintenanceLaunched(): Promise<unknown> {
+  return launching;
 }
 
 export function pluginMaintenanceRequested(): boolean {
@@ -88,6 +99,7 @@ export function pluginMaintenanceRequested(): boolean {
 export function resetPluginMaintenanceRequest(): void {
   requested = false;
   runtime = undefined;
+  launching = Promise.resolve();
 }
 
 export function backgroundMaintenanceEnabled(): boolean {

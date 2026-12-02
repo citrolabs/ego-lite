@@ -2521,6 +2521,43 @@ test("a round's request starts maintenance at once, even if its script then thro
   resetSink();
 });
 
+test("a plugin error is thrown only after the requested launch started", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  // Listed in the official index, but not downloaded yet.
+  assert.equal((await refreshOfficialIndex(1_000)).ok, true);
+  writeFileSync(
+    join(box.home, "maintenance.json"),
+    JSON.stringify({ startedAt: 1, finishedAt: 2 }),
+  );
+  const started = [];
+  backgroundTesting.setLaunch({
+    // Like Windows, where finding the CLI awaits getBrowserVersion().
+    findLaunch: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { cli: "/ego/ego-browser", globalArgs: [] };
+    },
+    start: (launch) => started.push(launch),
+  });
+  t.after(() => {
+    backgroundTesting.setLaunch();
+    resetPluginMaintenanceRequest();
+  });
+  resetSink();
+  installBackgroundMaintenance({});
+  // Not downloaded yet: the error asks for maintenance, and an Agent script
+  // that does not catch it ends the round right after.
+  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
+    code: "PLUGIN_NOT_FOUND",
+  });
+  assert.equal(
+    started.length,
+    1,
+    "launched before the error reached the script",
+  );
+  resetSink();
+});
+
 test("the direct CLI also starts due maintenance at the end of a round", async (t) => {
   sandbox(t);
   const started = [];
