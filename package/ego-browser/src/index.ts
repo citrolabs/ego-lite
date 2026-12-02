@@ -14,12 +14,11 @@ import {
   createRoundConsole,
   installLifecycleFlush,
   resetSink,
-  registerRoundFinalizer,
 } from "./output-sink.js";
 import { runMain } from "./run.js";
 import { installStaleEgoBrowserGuard } from "./skill-migration.js";
 import { emitUpdateNotice } from "./update-notice.js";
-import { scheduleBackgroundMaintenance } from "./plugins/background.js";
+import { installBackgroundMaintenance } from "./plugins/background.js";
 import { installPageContextGuard } from "./page-context-guard.js";
 import { disposeDownloadArtifacts } from "./driver/downloads.js";
 
@@ -117,14 +116,10 @@ export function installEgoSdk(
     // calls execute(), so reset the per-run sink and flush it on process teardown.
     resetSink();
     installLifecycleFlush(process.stdout);
-    if (target.ego && typeof target.ego === "object") {
-      const ego = target.ego;
-      // Official plugins download in a background round, never in this one.
-      registerRoundFinalizer(async () => {
-        await scheduleBackgroundMaintenance(ego);
-        return undefined;
-      });
-    }
+    // Official plugins download in a background round, never in this one.
+    installBackgroundMaintenance(
+      target.ego && typeof target.ego === "object" ? target.ego : undefined,
+    );
   }
   if (target.ego && typeof target.ego === "object") {
     void emitUpdateNotice(target.ego, (line) => {

@@ -19,7 +19,10 @@ import { fileURLToPath } from "node:url";
 
 import { buildPluginIndex } from "../../scripts/plugin-index.mjs";
 import { maintainPlugins } from "../../dist/src/plugins/maintenance.js";
+import { runMain } from "../../dist/src/run.js";
 import {
+  __testing as backgroundTesting,
+  installBackgroundMaintenance,
   pluginMaintenanceRequested,
   requestPluginMaintenance,
   resetPluginMaintenanceRequest,
@@ -2226,6 +2229,73 @@ test("background maintenance starts only when due, enabled and not already runni
   assert.equal(await schedule(), true, "requested");
   assert.equal(started.length, 2);
   assert.equal(pluginMaintenanceRequested(), false, "the request was served");
+});
+
+test("a round's request starts maintenance at once, even if its script then throws", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
+  writeFileSync(
+    join(box.home, "maintenance.json"),
+    JSON.stringify({ startedAt: 1, finishedAt: 2 }),
+  );
+  const started = [];
+  backgroundTesting.setLaunch({
+    findLaunch: async () => ({ cli: "/ego/ego-browser", globalArgs: [] }),
+    start: (launch) => started.push(launch),
+  });
+  t.after(() => backgroundTesting.setLaunch());
+  resetSink();
+  installBackgroundMaintenance({});
+  // A thrown round never runs its finalizers, so the request cannot wait.
+  requestPluginMaintenance();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started.length, 1);
+  resetSink();
+});
+
+test("the direct CLI also starts due maintenance at the end of a round", async (t) => {
+  sandbox(t);
+  const started = [];
+  backgroundTesting.setLaunch({
+    findLaunch: async () => ({ cli: "/ego/ego-browser", globalArgs: [] }),
+    start: (launch) => started.push(launch),
+  });
+  const previous = globalThis.ego;
+  globalThis.ego = {};
+  t.after(() => {
+    backgroundTesting.setLaunch();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+    resetPluginMaintenanceRequest();
+  });
+  const out = { write() {} };
+  // A fresh home has never fetched the official index, so it is due.
+  assert.equal(
+    await runMain({ argv: [], stdinText: "1;", stdout: out, stderr: out }),
+    0,
+  );
+  assert.equal(started.length, 1);
+});
+
+test("updatePlugin replaces a withdrawn version even with a lower one", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  box.publish("remote", { id: "demo", version: "1.0.1" });
+  await box.maintain();
+  assert.equal(readLock().plugins.demo.version, "1.0.1");
+  box.revoke("remote", [{ id: "demo", versions: ["1.0.1"], reason: "bad" }]);
+  assert.deepEqual(await updatePlugin("demo"), [
+    { id: "demo", from: "1.0.1", to: "1.0.0", status: "replaced" },
+  ]);
+  box.revoke("remote", [{ id: "demo", versions: "*", reason: "gone" }]);
+  assert.deepEqual(await updatePlugin("demo"), [
+    {
+      id: "demo",
+      from: "1.0.0",
+      status: "withdrawn; no replacement is published",
+    },
+  ]);
 });
 
 test("round finalizers append after the output and are dropped on a hard stop", async () => {

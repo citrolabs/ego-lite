@@ -10,6 +10,7 @@ import {
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { registerRoundFinalizer } from "../output-sink.js";
 import { readMaintenanceState, writeMaintenanceState } from "./maintenance.js";
 import {
   officialIndexIsStale,
@@ -39,13 +40,43 @@ const VERSION_PROBE_MS = 500;
 const SERVER_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 
 let requested = false;
+let runtime: BrowserVersionRuntime | undefined;
+let launchOverrides: {
+  findLaunch?: typeof hostLaunch;
+  start?: typeof startDetached;
+} = {};
+
+/** Tests replace the host CLI lookup and the detached start. */
+export const __testing = {
+  setLaunch(overrides: typeof launchOverrides = {}): void {
+    launchOverrides = overrides;
+  },
+};
 
 /**
- * Ask for maintenance at the end of this round even if the index is fresh,
- * for example after a plugin reported SITE_CHANGED or a missing plugin.
+ * Check for due maintenance at the end of every round, and let
+ * requestPluginMaintenance() start it at once. Call after the round's output
+ * sink was reset, from both startup paths.
+ */
+export function installBackgroundMaintenance(
+  ego: BrowserVersionRuntime | undefined,
+): void {
+  runtime = ego;
+  if (!ego) return;
+  registerRoundFinalizer(async () => {
+    await scheduleBackgroundMaintenance(ego);
+    return undefined;
+  });
+}
+
+/**
+ * Start maintenance now even if the index is fresh, for example after a
+ * plugin reported SITE_CHANGED or a missing plugin. It starts at once rather
+ * than at the round's end: a round whose script throws skips its finalizers.
  */
 export function requestPluginMaintenance(): void {
   requested = true;
+  if (runtime) void scheduleBackgroundMaintenance(runtime);
 }
 
 export function pluginMaintenanceRequested(): boolean {
@@ -55,6 +86,7 @@ export function pluginMaintenanceRequested(): boolean {
 /** Forget this round's request. Real rounds get a fresh module; tests reuse one. */
 export function resetPluginMaintenanceRequest(): void {
   requested = false;
+  runtime = undefined;
 }
 
 export function backgroundMaintenanceEnabled(): boolean {
@@ -77,8 +109,8 @@ export async function scheduleBackgroundMaintenance(
   ego: BrowserVersionRuntime | undefined,
   {
     now = Date.now(),
-    findLaunch = hostLaunch,
-    start = startDetached,
+    findLaunch = launchOverrides.findLaunch ?? hostLaunch,
+    start = launchOverrides.start ?? startDetached,
   }: {
     now?: number;
     findLaunch?: (

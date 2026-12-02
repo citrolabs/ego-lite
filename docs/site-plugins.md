@@ -72,11 +72,12 @@ if there were no plugins until the first download finishes. Downloads happen
 in background maintenance (`src/plugins/background.ts` and
 `maintenance.ts`):
 
-- At the end of a round, the SDK starts maintenance when the index is due
-  (24 hours after a successful fetch, 10 minutes after a failed one) or the
-  round asked for it (a missing, withdrawn, modified, or `SITE_CHANGED`
-  official plugin). It starts at most one run per minute, and a run counts as
-  in progress for up to 10 minutes.
+- At the end of every round, the SDK starts maintenance when the index is
+  due (24 hours after a successful fetch, 10 minutes after a failed one). A
+  missing, withdrawn, modified, or `SITE_CHANGED` official plugin starts it
+  at once, because a round whose script throws skips its end-of-round work.
+  It starts at most one run per minute, and a run counts as in progress for
+  up to 10 minutes.
 - ego lite discards a script's timers when the script ends, so maintenance
   cannot run inside the round. The SDK starts the ego lite CLI detached
   (`ego-browser nodejs`) with a script that calls the `runPluginMaintenance()`

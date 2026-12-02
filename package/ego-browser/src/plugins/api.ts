@@ -23,6 +23,7 @@ import {
   refreshOfficialIndex,
   removeInstalled,
   resolveInstalled,
+  revocationFor,
   scanLocalPlugins,
   withStoreLock,
   writeLock,
@@ -222,6 +223,10 @@ export async function updatePlugin(id?: string) {
         // Damaged files (missing, edited) are repaired even without a newer
         // version: from the same version when it is still published.
         const broken = !installedBundleIntact(pluginId, entry);
+        // A withdrawn version is replaced even by a lower one.
+        const revoked = Boolean(
+          revocationFor(catalog, pluginId, entry.version, entry.integrity),
+        );
         const latest =
           broken &&
           (!newest || compareVersions(newest.version, entry.version) <= 0)
@@ -231,12 +236,17 @@ export async function updatePlugin(id?: string) {
             : newest;
         if (
           !latest ||
-          (!broken && compareVersions(latest.version, entry.version) <= 0)
+          (!broken &&
+            !revoked &&
+            compareVersions(latest.version, entry.version) <= 0)
         ) {
           results.push({
             id: pluginId,
             from: entry.version,
-            status: "up to date",
+            status:
+              revoked && !latest
+                ? "withdrawn; no replacement is published"
+                : "up to date",
           });
           continue;
         }
@@ -251,7 +261,11 @@ export async function updatePlugin(id?: string) {
           id: pluginId,
           from: entry.version,
           to: latest.version,
-          status: latest.version === entry.version ? "repaired" : "updated",
+          status: revoked
+            ? "replaced"
+            : latest.version === entry.version
+              ? "repaired"
+              : "updated",
         });
       } else {
         if (!entry.origin) {
