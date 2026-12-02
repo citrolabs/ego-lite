@@ -2390,6 +2390,38 @@ test("a cancelled site plugin's file chooser waiter is disposed by its cleanup",
     });
     await next.ready;
     await next.dispose();
+
+    // Cancelled after the chooser opened but before setFiles() disposed it.
+    calls.length = 0;
+    const opened = new AbortController();
+    const received = runWithAbortSignal(opened.signal, () =>
+      prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
+    );
+    await received.ready;
+    runtime.onCDPMessage(
+      JSON.stringify({
+        sessionId,
+        method: "Page.fileChooserOpened",
+        params: { backendNodeId: 7, frameId: "frame", mode: "selectSingle" },
+      }),
+    );
+    assert.equal((await received.event).backendNodeId, 7);
+    opened.abort(new Error("plugin timed out"));
+    await runAmbientCleanups(opened.signal);
+    assert(
+      calls.some(
+        (call) =>
+          call.method === "Page.setInterceptFileChooserDialog" &&
+          call.params.enabled === false,
+      ),
+      "interception was turned off after the chooser opened",
+    );
+    const again = prepareFileChooser(sessionId, {
+      timeoutMs: 1_000,
+      cancel: false,
+    });
+    await again.ready;
+    await again.dispose();
   } finally {
     if (previous === undefined) delete globalThis.ego;
     else globalThis.ego = previous;

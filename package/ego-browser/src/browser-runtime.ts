@@ -1334,11 +1334,13 @@ export function prepareFileChooser(
     },
   };
   target.fileChooserInterception = interception;
-  // A cancelled site plugin must not leave the Page waiting for a chooser.
-  const unregister = onAmbientCleanup(() =>
+  // A cancelled site plugin must not leave the Page intercepting choosers,
+  // also after the chooser opened and before setFiles() disposed it. The
+  // cleanup stays registered until the plugin ends: dispose() is a no-op once
+  // this interception is no longer the Page's.
+  onAmbientCleanup(() =>
     interception.dispose(new Error("the site plugin was cancelled")),
   );
-  void event.then(unregister, unregister);
   interception.ready = rawCdp(
     "Page.setInterceptFileChooserDialog",
     { enabled: true },
