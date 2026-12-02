@@ -74,6 +74,29 @@ export function throwIfAmbientAborted(): void {
   if (signal?.aborted) throw signal.reason;
 }
 
+/**
+ * Wait `ms` milliseconds, or reject at once when the code running now belongs
+ * to a site plugin that is cancelled meanwhile. Operations hold the native
+ * gate while they wait (a key held with { delay }, a settle pause), so a
+ * plain timer would keep the caller's next Page action queued after TIMEOUT.
+ */
+export function abortableSleep(ms: number): Promise<void> {
+  const signal = ambientAbort.getStore();
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 const inputResets = new WeakMap<AbortSignal, Set<() => void>>();
 
 /**

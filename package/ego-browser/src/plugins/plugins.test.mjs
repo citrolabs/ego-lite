@@ -1494,6 +1494,57 @@ test("after a timeout the real keyboard controller no longer holds the released 
   assert.equal(down.modifiers, 0, "a plain press sends no Ctrl");
 });
 
+test("a timed-out plugin waiting inside a gated key press frees the Page at once", async (t) => {
+  const box = sandbox(t);
+  const { state } = await import("../../dist/src/state.js");
+  const { browserCdp } = await import("../../dist/src/browser-runtime.js");
+  const { NativeOperationGate } = await import("../../dist/src/native-gate.js");
+  const { PageKeyboardController } =
+    await import("../../dist/src/driver/page-keyboard.js");
+  const previous = state.cdpOverride;
+  state.cdpOverride = async () => ({});
+  t.after(() => {
+    state.cdpOverride = previous;
+  });
+  const gate = new NativeOperationGate({
+    async selectSpace() {},
+    async ensureSession() {
+      throw new Error("not used");
+    },
+  });
+  const keyboard = new PageKeyboardController(
+    {
+      cdp: browserCdp,
+      sleep: state.sleep,
+      withTemporaryClipboardText: (_content, action) => action(),
+      platform: "linux",
+    },
+    (operation) => gate.withSpace(7, () => operation("S1")),
+  );
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    keyboard = keyboard;
+  }
+  box.publish("remote", {
+    id: "sleeper",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => {
+      await page.keyboard.press("Control", { delay: 60000 });
+      return { items: [], version: "1.0.0" };
+    };\n`,
+  });
+  await box.maintain();
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "sleeper/read", {}, { timeout: 30 }),
+    { code: "TIMEOUT" },
+  );
+  // The caller's fallback action must not wait for the plugin's sleep.
+  const startedAt = Date.now();
+  await gate.withSpace(7, () => "fallback");
+  assert.ok(Date.now() - startedAt < 1_000, "the gate was released");
+});
+
 test("a cancelled plugin's late key-up does not undo the Agent's own press", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
