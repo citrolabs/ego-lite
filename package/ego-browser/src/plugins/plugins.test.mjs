@@ -615,6 +615,11 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
       calls.push("evaluate");
       return 1;
     }
+    // Returns a promise without being declared async, like the real one.
+    waitForEvent() {
+      calls.push("waitForEvent");
+      return Promise.resolve({});
+    }
   }
   const watched = new Page();
   const watchedTask = {
@@ -635,13 +640,16 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
     version: "1.0.0",
     body: `export default async (args, { page, task, signal, taskSpace }) => {
       const [listed] = await task.pages();
-      const other = (await taskSpace("other")).page("p9");
+      const space = await taskSpace("other");
+      const other = space.page("p9");
       await new Promise((resolve) => setTimeout(resolve, 80));
       globalThis.__busyAborted = signal.aborted;
       try { await page.evaluate("1"); } catch (error) { globalThis.__busyError = error.code; }
       try { await listed.evaluate("1"); } catch (error) { globalThis.__busyListedError = error.code; }
       try { await other.evaluate("1"); } catch (error) { globalThis.__busyHelperError = error.code; }
       try { await taskSpace("again"); } catch (error) { globalThis.__busyHelperCall = error.code; }
+      await page.waitForEvent("popup").catch((error) => { globalThis.__busyWaitError = error.code; });
+      try { space.page("p1"); } catch (error) { globalThis.__busySyncError = error.code; }
     };\n`,
   });
   await box.maintain();
@@ -660,6 +668,16 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
     "Pages from taskSpace() too",
   );
   assert.equal(globalThis.__busyHelperCall, "TIMEOUT", "helpers too");
+  assert.equal(
+    globalThis.__busyWaitError,
+    "TIMEOUT",
+    "a method that returns a promise rejects instead of throwing",
+  );
+  assert.equal(
+    globalThis.__busySyncError,
+    "TIMEOUT",
+    "a synchronous method throws",
+  );
 
   await assert.rejects(
     runPluginCommand(page, task, "slow/read", {}, { wait: 1 }),

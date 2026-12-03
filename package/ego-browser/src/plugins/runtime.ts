@@ -642,6 +642,23 @@ const GUARDED_CLASSES = new Set([
 ]);
 
 /**
+ * The few methods of guarded classes that return a value rather than a
+ * promise. Every other method rejects once a plugin is cancelled, so a
+ * `.catch()` on the call still sees the error; that includes methods that
+ * return a promise without being declared async, such as
+ * Page.waitForEvent().
+ */
+const SYNC_METHODS = new Set([
+  "TaskSpace.page",
+  "TaskSpace.userPage",
+  "PageKeyboard.modifierMask",
+  "FileChooser.isMultiple",
+  "Download.page",
+  "Download.url",
+  "Download.suggestedFilename",
+]);
+
+/**
  * Guards for a timed-out plugin. Once `signal` aborts, calling a guarded
  * function, or a method of a guarded Page/TaskSpace or of SDK objects they
  * return (task.page(), task.pages(), page.mouse, another taskSpace()),
@@ -669,16 +686,17 @@ function abortGuard(signal: AbortSignal, error: () => Error) {
     }
     return value;
   };
-  const guardFunction = (fn: (...args: unknown[]) => unknown, self?: object) =>
+  const guardFunction = (
+    fn: (...args: unknown[]) => unknown,
+    self: object | undefined,
+    sync: boolean,
+  ) =>
     function guarded(this: unknown, ...args: unknown[]) {
       if (signal.aborted) {
-        // The abort reason says why (timed out, already returned). Async
-        // methods reject, so .catch() on the call still sees it.
+        // The abort reason says why (timed out, already returned).
         const reason = signal.reason instanceof Error ? signal.reason : error();
-        if (fn.constructor?.name === "AsyncFunction") {
-          return Promise.reject(reason);
-        }
-        throw reason;
+        if (sync) throw reason;
+        return Promise.reject(reason);
       }
       const result = fn.apply(self ?? this, args);
       return result instanceof Promise ? result.then(wrap) : wrap(result);
@@ -689,7 +707,13 @@ function abortGuard(signal: AbortSignal, error: () => Error) {
       get(object, property) {
         const value = Reflect.get(object, property, object);
         return typeof value === "function"
-          ? guardFunction(value, object)
+          ? guardFunction(
+              value,
+              object,
+              SYNC_METHODS.has(
+                `${object.constructor?.name}.${String(property)}`,
+              ),
+            )
           : wrap(value);
       },
     }) as T;
@@ -700,7 +724,12 @@ function abortGuard(signal: AbortSignal, error: () => Error) {
       Object.entries(helpers).map(([name, value]) => [
         name,
         typeof value === "function"
-          ? guardFunction(value as (...args: unknown[]) => unknown)
+          ? guardFunction(
+              value as (...args: unknown[]) => unknown,
+              undefined,
+              // Helpers are async except the few that only read state.
+              (value as () => unknown).constructor?.name !== "AsyncFunction",
+            )
           : value,
       ]),
     );
