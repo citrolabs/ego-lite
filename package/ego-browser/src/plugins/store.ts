@@ -84,6 +84,12 @@ export type CatalogPlugin = Omit<IndexPlugin, "versions"> & {
 
 export type OfficialCatalog = {
   plugins: Map<string, CatalogPlugin>;
+  /**
+   * Whether `plugins` is a fetched index for the current index URL. Only
+   * then does a missing id mean the plugin was delisted: an index that is
+   * off, never fetched, or cached for another URL lists nothing.
+   */
+  indexed: boolean;
 };
 
 type ResolvedIndexVersion = IndexVersion & { bundleUrl: string };
@@ -286,7 +292,7 @@ export async function refreshOfficialIndex(
   const attemptedAt = Date.now();
   // Another process may refresh while this one waits on the network: every
   // write re-reads the cache under the store lock and never replaces a newer
-  // successful index (it may carry new revocations).
+  // successful index (it may list newer versions or fewer plugins).
   const update = (change: (cache: IndexCache) => IndexCache) => {
     try {
       withStoreLock(() => {
@@ -326,11 +332,12 @@ export async function refreshOfficialIndex(
 
 /** The official index from the last successful fetch. */
 export function loadOfficialCatalog(): OfficialCatalog {
-  const catalog: OfficialCatalog = { plugins: new Map() };
+  const catalog: OfficialCatalog = { plugins: new Map(), indexed: false };
   const cache = readIndexCache();
   if (!cache.index || !cache.url || cache.url !== officialIndexUrl()) {
     return catalog;
   }
+  catalog.indexed = true;
   const base = toUrl(cache.url);
   for (const plugin of cache.index.plugins) {
     catalog.plugins.set(plugin.id, {
@@ -662,6 +669,51 @@ export function removeInstalled(id: string): boolean {
     writeLock(lock);
     rmSync(dir, { recursive: true, force: true });
     return existed;
+  });
+}
+
+/**
+ * Whether an installed official plugin was delisted: removing a plugin from
+ * the official index removes it from every client. Decided only from a
+ * fetched index, so an unreachable or disabled index never delists.
+ */
+export function isDelisted(
+  catalog: OfficialCatalog,
+  id: string,
+  entry: LockEntry | undefined,
+): boolean {
+  return (
+    entry?.source === "official" && catalog.indexed && !catalog.plugins.has(id)
+  );
+}
+
+/**
+ * Uninstall a delisted official plugin if the lock still records the entry
+ * that was examined. Unlike removePlugin(), it does not record the id as
+ * removed by the user, so the plugin installs again if the index lists it.
+ */
+export function uninstallDelisted(id: string, examined: LockEntry): boolean {
+  assertPluginId(id, "uninstallDelisted");
+  const root = resolve(pluginPaths().installed);
+  const dir = resolve(root, id);
+  if (dirname(dir) !== root) {
+    throw new TypeError(`uninstallDelisted refuses to delete ${dir}`);
+  }
+  return withStoreLock(() => {
+    const lock = readLock();
+    const current = lock.plugins[id];
+    if (
+      !current ||
+      current.source !== examined.source ||
+      current.version !== examined.version ||
+      current.integrity !== examined.integrity
+    ) {
+      return false;
+    }
+    delete lock.plugins[id];
+    writeLock(lock);
+    rmSync(dir, { recursive: true, force: true });
+    return true;
   });
 }
 

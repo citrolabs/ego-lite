@@ -3,6 +3,7 @@ import {
   downloadOfficialBundle,
   installBundleIf,
   installedBundleIntact,
+  isDelisted,
   loadOfficialCatalog,
   pickOfficialVersion,
   pluginPaths,
@@ -10,6 +11,7 @@ import {
   readLock,
   refreshOfficialIndex,
   scanLocalPlugins,
+  uninstallDelisted,
   writeJsonFile,
   type LockEntry,
   type OfficialCatalog,
@@ -35,7 +37,7 @@ export type MaintenanceResult = {
   id: string;
   from?: string;
   to?: string;
-  status: "installed" | "updated" | "repaired" | "failed";
+  status: "installed" | "updated" | "repaired" | "removed" | "failed";
   error?: string;
 };
 
@@ -54,9 +56,9 @@ export function writeMaintenanceState(state: MaintenanceState): void {
 /**
  * Fetch the official index, then install every official plugin that is
  * missing and bring installed ones up to date: the newest published version,
- * and a fresh copy of modified files.
- * Plugins the user removed, local overrides and third-party plugins are left
- * alone.
+ * and a fresh copy of modified files. Installed official plugins the index no
+ * longer lists are uninstalled. Plugins the user removed, local overrides and
+ * third-party plugins are left alone.
  */
 export async function maintainPlugins(): Promise<MaintenanceResult[]> {
   const startedAt = Date.now();
@@ -100,6 +102,21 @@ export async function maintainPlugins(): Promise<MaintenanceResult[]> {
           from: entry?.version,
           status: "failed",
           error: (installError as Error)?.message || String(installError),
+        });
+      }
+    }
+    for (const [id, entry] of Object.entries(readLock().plugins)) {
+      if (!isDelisted(catalog, id, entry)) continue;
+      try {
+        if (uninstallDelisted(id, entry)) {
+          results.push({ id, from: entry.version, status: "removed" });
+        }
+      } catch (removeError) {
+        results.push({
+          id,
+          from: entry.version,
+          status: "failed",
+          error: (removeError as Error)?.message || String(removeError),
         });
       }
     }

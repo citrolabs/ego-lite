@@ -39,6 +39,7 @@ import {
 import { notePluginUsed } from "./hints.js";
 import {
   installedBundleIntact,
+  isDelisted,
   loadOfficialCatalog,
   officialIndexUnavailable,
   readLock,
@@ -138,6 +139,19 @@ export function resolveForRun(id: string): ResolvedPlugin {
   return plugin;
 }
 
+const DELISTED_NEXT_STEP =
+  "Fall back to page.snapshot() and hand-written page code for this task.";
+
+function delistedError(id: string): PluginError {
+  // Maintenance uninstalls it; the round's end may not run if this throws.
+  requestPluginMaintenance();
+  return new PluginError(
+    "PLUGIN_NOT_FOUND",
+    `official plugin ${id} was removed from the official plugin index`,
+    { plugin: id, nextStep: DELISTED_NEXT_STEP },
+  );
+}
+
 const BACKGROUND_NEXT_STEP =
   "Ego downloads official plugins in the background; fall back to page.snapshot() and hand-written page code for this task, and use the plugin in a later round.";
 
@@ -148,6 +162,9 @@ function resolveSource(id: string): ResolvedPlugin {
   const catalog = loadOfficialCatalog();
   if (local) return local;
 
+  if (isDelisted(catalog, id, readLock().plugins[id])) {
+    throw delistedError(id);
+  }
   let installed: ResolvedPlugin | undefined;
   try {
     installed = resolveInstalled(id);

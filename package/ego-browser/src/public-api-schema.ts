@@ -119,7 +119,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     name: "runPluginMaintenance",
     signature: "await runPluginMaintenance()",
     summary:
-      "Download and update official plugins now. Ego runs this in the background on its own; call it only when the user asks to refresh plugins.",
+      "Download and update official plugins now, and uninstall ones the official index no longer lists. Ego runs this in the background on its own; call it only when the user asks to refresh plugins.",
   },
   {
     name: "removePlugin",

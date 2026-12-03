@@ -33,17 +33,17 @@ off.
 
 Every failure is a `PluginError` with a `code` and a `Next:` line:
 
-| Code                    | Meaning                                                                                           |
-| ----------------------- | ------------------------------------------------------------------------------------------------- |
-| `INVALID_ARGS`          | Arguments do not match the manifest; the message lists them.                                      |
-| `PLUGIN_NOT_FOUND`      | Unknown plugin id or command, or an official plugin not downloaded yet.                           |
-| `NOT_LOGGED_IN`         | The site needs the user to sign in.                                                               |
-| `RATE_LIMITED`          | The site is throttling.                                                                           |
-| `NOT_FOUND`             | The requested item does not exist.                                                                |
-| `TIMEOUT`               | The command exceeded `{ timeout }` (default 120 s).                                               |
-| `SITE_CHANGED`          | The site no longer matches the plugin, including results that fail the declared `returns` schema. |
-| `PLUGIN_BROKEN`         | The plugin threw unexpectedly or its installed files were modified.                               |
-| `PLUGIN_INSTALL_FAILED` | Download, verification, or consent failed.                                                        |
+| Code                    | Meaning                                                                                                         |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `INVALID_ARGS`          | Arguments do not match the manifest; the message lists them.                                                    |
+| `PLUGIN_NOT_FOUND`      | Unknown plugin id or command, an official plugin not downloaded yet, or one the official index no longer lists. |
+| `NOT_LOGGED_IN`         | The site needs the user to sign in.                                                                             |
+| `RATE_LIMITED`          | The site is throttling.                                                                                         |
+| `NOT_FOUND`             | The requested item does not exist.                                                                              |
+| `TIMEOUT`               | The command exceeded `{ timeout }` (default 120 s).                                                             |
+| `SITE_CHANGED`          | The site no longer matches the plugin, including results that fail the declared `returns` schema.               |
+| `PLUGIN_BROKEN`         | The plugin threw unexpectedly or its installed files were modified.                                             |
+| `PLUGIN_INSTALL_FAILED` | Download, verification, or consent failed.                                                                      |
 
 A round never downloads. When an official plugin is missing, modified, or
 reports `SITE_CHANGED`, the error tells the Agent to fall back to
@@ -71,6 +71,17 @@ copy of them. The index lists only the current version of each plugin; a
 release replaces the previous version, and a published version is never
 withdrawn.
 
+The official index is the source of truth for which official plugins exist:
+deleting a plugin's directory from `citrolabs/ego-plugins` and merging
+delists it. A client drops it once it has fetched an index without it, on its
+next index sync (at most a day later): running it fails with
+`PLUGIN_NOT_FOUND`, `plugins()` and hints no longer offer it, and maintenance
+uninstalls it. Delisting is decided only from a fetched index for the current
+index URL; with the index off, not yet fetched, or failing, installed
+plugins stay. It does not record the id as removed by the user, so a plugin
+that returns to the index installs again. Local and third-party plugins are
+never delisted, and a local plugin with the same id keeps working.
+
 Agent rounds never fetch the index or a bundle, so a fresh install runs as
 if there were no plugins until the first download finishes. Downloads happen
 in background maintenance (`src/plugins/background.ts` and
@@ -79,7 +90,7 @@ in background maintenance (`src/plugins/background.ts` and
 - At the end of every round, the SDK starts maintenance when the index is
   due (24 hours after a successful fetch, 10 minutes after a failed one) or
   the last run failed to download a plugin (retried after 10 minutes). A
-  missing, modified, or `SITE_CHANGED` official plugin starts it
+  missing, modified, delisted, or `SITE_CHANGED` official plugin starts it
   at once, because a round whose script throws skips its end-of-round work.
   It starts at most one run per minute, and a run counts as in progress for
   up to 10 minutes.
@@ -93,8 +104,8 @@ in background maintenance (`src/plugins/background.ts` and
   instance; when none is found, nothing starts, since the CLI would otherwise
   launch the browser.
 - Maintenance fetches the index, installs every official plugin the user did
-  not remove, updates installed ones to the newest version, and reinstalls
-  modified files. It records its last run
+  not remove, updates installed ones to the newest version, reinstalls
+  modified files, and uninstalls official plugins the index no longer lists. It records its last run
   in `maintenance.json` and its output in `maintenance.log`.
 
 `EGO_BROWSER_PLUGIN_AUTO_UPDATE=0` turns background maintenance off.

@@ -19,6 +19,7 @@ import {
   installBundle,
   installBundleIf,
   installFailure,
+  isDelisted,
   loadOfficialCatalog,
   parseThirdPartyOrigin,
   pickOfficialVersion,
@@ -27,6 +28,7 @@ import {
   removeInstalled,
   resolveInstalled,
   scanLocalPlugins,
+  uninstallDelisted,
 } from "./store.js";
 import { runPluginCommand, setPluginHelperContext } from "./runtime.js";
 
@@ -196,7 +198,8 @@ export async function installPlugin(
 
 /**
  * Update official plugins to their newest version, or re-fetch a third-party
- * plugin from where it was installed.
+ * plugin from where it was installed. An official plugin the official index
+ * no longer lists is uninstalled (status "removed").
  * @param {string} [id] Plugin id; omit to update every installed plugin.
  * @returns {Promise<Array<{id:string,from?:string,to?:string,status:string}>>}
  */
@@ -227,7 +230,17 @@ export async function updatePlugin(id?: string) {
     const entry = lock.plugins[pluginId];
     try {
       if (entry.source === "official") {
-        // The same decision background maintenance makes, applied now.
+        // The same decisions background maintenance makes, applied now.
+        if (isDelisted(catalog, pluginId, entry)) {
+          results.push({
+            id: pluginId,
+            from: entry.version,
+            status: uninstallDelisted(pluginId, entry)
+              ? "removed"
+              : "skipped: changed meanwhile",
+          });
+          continue;
+        }
         const step = nextOfficialStep(catalog, pluginId, entry);
         if (!step) {
           results.push({
@@ -309,8 +322,8 @@ export async function removePlugin(id: string): Promise<boolean> {
 
 /**
  * Download and update official plugins now: install the ones the user did not
- * remove, update installed ones to their newest version, and reinstall
- * modified files. Ego runs this in a background round
+ * remove, update installed ones to their newest version, reinstall modified
+ * files, and uninstall official plugins the index no longer lists. Ego runs this in a background round
  * on its own; call it only when the user asks to refresh plugins.
  * Returns one entry per plugin it changed or failed to change.
  */

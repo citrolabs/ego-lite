@@ -5,6 +5,7 @@ import {
 } from "./json-schema.js";
 import { siteMatches, webUrl, type PluginManifest } from "./manifest.js";
 import {
+  isDelisted,
   loadOfficialCatalog,
   pickOfficialVersion,
   readLock,
@@ -48,6 +49,9 @@ export function knownPlugins(): KnownPlugin[] {
   for (const id of Object.keys(lock.plugins)) {
     if (out.has(id)) continue;
     const entry = lock.plugins[id];
+    // Delisted from the official index: not offered, and maintenance
+    // uninstalls it.
+    if (isDelisted(catalog, id, entry)) continue;
     let installed;
     let error: string | undefined;
     try {

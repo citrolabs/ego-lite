@@ -120,6 +120,14 @@ function sandbox(t) {
       outDir: join(root, where),
     });
   };
+  // Drop a plugin from the published index, as deleting its directory from
+  // citrolabs/ego-plugins does; publish() lists it again.
+  const delist = (where, id) => {
+    const path = join(root, where, "index.json");
+    const index = JSON.parse(readFileSync(path, "utf8"));
+    index.plugins = index.plugins.filter((plugin) => plugin.id !== id);
+    writeFileSync(path, JSON.stringify(index));
+  };
   // Forget when the remote index was last fetched, as if a day had passed.
   const expireIndexCache = () =>
     rmSync(join(root, "home", "index-cache.json"), { force: true });
@@ -129,6 +137,7 @@ function sandbox(t) {
     root,
     home: join(root, "home"),
     publish,
+    delist,
     expireIndexCache,
     maintain,
     setEnv,
@@ -931,6 +940,117 @@ test("bundles over the size limit are refused at download, at the limit they run
   assert.equal(
     (await runPluginCommand(page, task, "demo/read")).version,
     "1.0.0",
+  );
+});
+
+test("an official plugin delisted from the index stops running and is uninstalled", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
+  await runPluginCommand(page, task, "demo/read");
+  const installedDir = dirname(installedFile("demo", "read.mjs"));
+
+  box.delist("remote", "demo");
+  assert.equal((await refreshOfficialIndex(5_000)).ok, true);
+  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
+    code: "PLUGIN_NOT_FOUND",
+    message:
+      /official plugin demo was removed from the official plugin index[\s\S]*Next: Fall back to page\.snapshot\(\)/,
+  });
+  assert.equal(pluginMaintenanceRequested(), true);
+  // Not offered while it waits to be uninstalled.
+  assert.deepEqual(await plugins({ query: "demo" }), []);
+  const hintTask = { name: "delisted-space", cdp: async () => ({}) };
+  notePageTouched({ label: "p3", spaceId: 21, targetId: "T3" }, hintTask);
+  assert.equal(
+    await buildRoundHints(async () => "https://example.com/"),
+    undefined,
+  );
+  resetHints();
+
+  assert.deepEqual(await box.maintain(), [
+    { id: "demo", from: "1.0.0", status: "removed" },
+  ]);
+  assert.equal(readLock().plugins.demo, undefined);
+  assert.ok(!(readLock().removed || []).includes("demo"));
+  assert.equal(existsSync(installedDir), false);
+
+  // Listed again, it installs again: delisting is not the user's removal.
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  assert.deepEqual(await box.maintain(), [
+    { id: "demo", from: undefined, to: "1.0.0", status: "installed" },
+  ]);
+  await runPluginCommand(page, task, "demo/read");
+});
+
+test("updatePlugin uninstalls a delisted official plugin", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
+  box.delist("remote", "demo");
+  assert.deepEqual(await updatePlugin("demo"), [
+    { id: "demo", from: "1.0.0", status: "removed" },
+  ]);
+  assert.equal(readLock().plugins.demo, undefined);
+  assert.ok(!(readLock().removed || []).includes("demo"));
+});
+
+test("without a fetched index for the current URL nothing is delisted", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
+  box.delist("remote", "demo");
+  const stillInstalled = async () => {
+    assert.equal(
+      (await runPluginCommand(page, task, "demo/read")).version,
+      "1.0.0",
+    );
+    assert.equal(readLock().plugins.demo.version, "1.0.0");
+  };
+
+  // Never fetched: the cache is gone and nothing refreshes it.
+  box.expireIndexCache();
+  await stillInstalled();
+  // Off: maintenance cannot fetch, and an empty catalog uninstalls nothing.
+  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", "off");
+  assert.deepEqual(await box.maintain(), []);
+  await stillInstalled();
+  // Another index URL that cannot be fetched: the cached index belongs to
+  // the old URL and the new one has none.
+  box.setEnv(
+    "EGO_BROWSER_PLUGIN_INDEX",
+    join(box.root, "remote", "index.json"),
+  );
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  assert.equal((await refreshOfficialIndex(5_000)).ok, true);
+  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", join(box.root, "missing.json"));
+  assert.deepEqual(await box.maintain(), []);
+  await stillInstalled();
+});
+
+test("a local plugin keeps working when the official one with its id is delisted", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
+  writePlugin(join(box.home, "local", "demo"), {
+    id: "demo",
+    version: "9.0.0",
+    body: `export default async () => ({ items: [], version: "local" });\n`,
+  });
+  box.delist("remote", "demo");
+  assert.equal((await refreshOfficialIndex(5_000)).ok, true);
+  assert.equal(
+    (await runPluginCommand(page, task, "demo/read")).version,
+    "local",
+  );
+  assert.equal((await plugins({ query: "demo" }))[0].source, "local");
+  // The installed official copy is still cleaned up.
+  assert.deepEqual(await box.maintain(), [
+    { id: "demo", from: "1.0.0", status: "removed" },
+  ]);
+  assert.equal(
+    (await runPluginCommand(page, task, "demo/read")).version,
+    "local",
   );
 });
 
