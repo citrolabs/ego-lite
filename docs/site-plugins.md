@@ -89,7 +89,7 @@ in background maintenance (`src/plugins/background.ts` and
   instance; when none is found, nothing starts, since the CLI would otherwise
   launch the browser.
 - Maintenance fetches the index, installs every official plugin the user did
-  not remove, updates unpinned ones within their major version, replaces
+  not remove, updates installed ones to the newest version, replaces
   withdrawn versions, and reinstalls modified files. It records its last run
   in `maintenance.json` and its output in `maintenance.log`.
 
@@ -97,12 +97,14 @@ in background maintenance (`src/plugins/background.ts` and
 `installPlugin` and `updatePlugin` still download synchronously, because the
 Agent asked for them.
 
-Installed official plugins update automatically to the newest version within
-their major version. `pinPlugin(id, version?)` stops that,
-`unpinPlugin(id)` resumes it, `updatePlugin(id?)` updates now (crossing
-major versions), and `rollbackPlugin(id)` returns to the previous version and
-pins it. `removePlugin(id)` on an official plugin, installed or not yet downloaded, records it in `lock.json`
-`removed`, so maintenance does not install it again; installing it clears that.
+Installed official plugins always update to the newest published version,
+major versions included. The Agent reads a plugin's
+current arguments and result shape from its hint or `plugins()`, and a call
+that no longer matches fails with `INVALID_ARGS` listing them, so a breaking
+change costs at most one corrected call. `updatePlugin(id?)` updates now.
+`removePlugin(id)` on an official plugin, installed or not yet downloaded,
+records it in `lock.json` `removed`, so maintenance does not install it
+again; installing it clears that.
 
 ### Third-party plugins
 
@@ -127,7 +129,8 @@ permission prompt. Safety comes from the source:
   refuses to run, and background maintenance reinstalls an official one.
 - `revoked.json` in the official index withdraws versions by id, version, or
   integrity hash. It applies to official, third-party, and local plugins.
-  Index and bundle signing are planned.
+  Plugins come straight from GitHub over HTTPS; branch protection and
+  required reviews on `citrolabs/ego-plugins` guard releases.
 
 ## Files
 
@@ -136,7 +139,7 @@ permission prompt. Safety comes from the source:
   package.json                     {"type":"module"} for .js entries
   installed/<id>/<version>+<hash>/ active and previous versions
   local/<dir>/                     local plugins
-  lock.json                        active version, source, origin, integrity, pin, removed
+  lock.json                        active version, source, origin, integrity, removed
   index-cache.json                 last network index and fetch time
   maintenance.json                 last background maintenance run
   maintenance.log                  its output

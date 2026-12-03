@@ -6,16 +6,18 @@ import {
   type PluginInfo,
 } from "./catalog.js";
 import { PluginError } from "./errors.js";
-import { maintainPlugins, type MaintenanceResult } from "./maintenance.js";
+import {
+  maintainPlugins,
+  nextOfficialStep,
+  type MaintenanceResult,
+} from "./maintenance.js";
 import { notePageTouched } from "./hints.js";
-import { apiIncompatibility, compareVersions } from "./manifest.js";
+import { apiIncompatibility } from "./manifest.js";
 import {
   bundleFromOrigin,
   downloadOfficialBundle,
   installBundle,
   installFailure,
-  installedBundleIntact,
-  installedVersionDir,
   loadOfficialCatalog,
   parseThirdPartyOrigin,
   pickOfficialVersion,
@@ -25,11 +27,8 @@ import {
   resolveInstalled,
   revocationFor,
   scanLocalPlugins,
-  withStoreLock,
-  writeLock,
 } from "./store.js";
 import { runPluginCommand, setPluginHelperContext } from "./runtime.js";
-import { existsSync } from "node:fs";
 
 /**
  * Agent-facing plugin management. These run inside the heredoc like every
@@ -71,42 +70,37 @@ export async function plugins(
  * as your own scripts, so install one only when the user explicitly asked
  * and pass { allowThirdParty: true }. Third-party plugins never auto-update.
  * @param {string} source Official plugin id or third-party source.
- * @param {{allowThirdParty?:boolean,version?:string}} [options]
+ * @param {{allowThirdParty?:boolean}} [options]
  * @returns {Promise<object>} The installed plugin.
  */
 export async function installPlugin(
   source: string,
-  options: { allowThirdParty?: boolean; version?: string } = {},
+  options: { allowThirdParty?: boolean } = {},
 ): Promise<PluginInfo> {
   if (typeof source !== "string" || !source) {
     throw new TypeError(
-      "installPlugin(source, { allowThirdParty?, version? }) needs a source string",
+      "installPlugin(source, { allowThirdParty? }) needs a source string",
     );
   }
   for (const key of Object.keys(options || {})) {
-    if (key !== "allowThirdParty" && key !== "version") {
+    if (key !== "allowThirdParty") {
       throw new TypeError(`installPlugin received unknown option: ${key}`);
     }
   }
   await refreshOfficialIndex(INDEX_REFRESH_MS);
   const catalog = loadOfficialCatalog();
   if (catalog.plugins.has(source)) {
-    const version = pickOfficialVersion(catalog, source, {
-      exact: options.version,
-    });
+    const version = pickOfficialVersion(catalog, source);
     if (!version) {
       throw new PluginError(
         "PLUGIN_NOT_FOUND",
-        options.version
-          ? `official plugin ${source} has no installable version ${options.version}`
-          : `no version of ${source} runs on this ego-browser; update Ego Lite`,
+        `no version of ${source} runs on this ego-browser; update Ego Lite`,
         { plugin: source },
       );
     }
     try {
       installBundle(await downloadOfficialBundle(version, INSTALL_TIMEOUT_MS), {
         source: "official",
-        pinned: options.version ? true : undefined,
       });
     } catch (error) {
       throw installFailure(source, error);
@@ -201,9 +195,8 @@ export async function installPlugin(
 }
 
 /**
- * Update official plugins to their newest compatible version (crossing major
- * versions), or re-fetch a third-party plugin from where it was installed.
- * Pinned plugins are skipped unless named explicitly.
+ * Update official plugins to their newest version, or re-fetch a third-party
+ * plugin from where it was installed.
  * @param {string} [id] Plugin id; omit to update every installed plugin.
  * @returns {Promise<Array<{id:string,from?:string,to?:string,status:string}>>}
  */
@@ -225,59 +218,35 @@ export async function updatePlugin(id?: string) {
   }> = [];
   for (const pluginId of ids) {
     const entry = lock.plugins[pluginId];
-    if (entry.pinned && !id) {
-      results.push({ id: pluginId, from: entry.version, status: "pinned" });
-      continue;
-    }
     try {
       if (entry.source === "official") {
-        const newest = pickOfficialVersion(catalog, pluginId);
-        // Damaged files (missing, edited) are repaired even without a newer
-        // version: from the same version when it is still published.
-        const broken = !installedBundleIntact(pluginId, entry);
-        // A withdrawn version is replaced even by a lower one.
-        const revoked = Boolean(
-          revocationFor(catalog, pluginId, entry.version, entry.integrity),
-        );
-        const latest =
-          broken &&
-          (!newest || compareVersions(newest.version, entry.version) <= 0)
-            ? pickOfficialVersion(catalog, pluginId, {
-                exact: entry.version,
-              }) || newest
-            : newest;
-        if (
-          !latest ||
-          (!broken &&
-            !revoked &&
-            compareVersions(latest.version, entry.version) <= 0)
-        ) {
+        // The same decision background maintenance makes, applied now.
+        const step = nextOfficialStep(catalog, pluginId, entry);
+        if (!step) {
+          const revoked = revocationFor(
+            catalog,
+            pluginId,
+            entry.version,
+            entry.integrity,
+          );
           results.push({
             id: pluginId,
             from: entry.version,
-            status:
-              revoked && !latest
-                ? "withdrawn; no replacement is published"
-                : "up to date",
+            status: revoked
+              ? "withdrawn; no replacement is published"
+              : "up to date",
           });
           continue;
         }
         installBundle(
-          await downloadOfficialBundle(latest, INSTALL_TIMEOUT_MS),
-          {
-            source: "official",
-            pinned: false,
-          },
+          await downloadOfficialBundle(step.version, INSTALL_TIMEOUT_MS),
+          { source: "official" },
         );
         results.push({
           id: pluginId,
           from: entry.version,
-          to: latest.version,
-          status: revoked
-            ? "replaced"
-            : latest.version === entry.version
-              ? "repaired"
-              : "updated",
+          to: step.version.version,
+          status: step.status,
         });
       } else {
         if (!entry.origin) {
@@ -323,52 +292,6 @@ export async function updatePlugin(id?: string) {
 }
 
 /**
- * Pin an installed plugin so automatic updates skip it. With a version, an
- * official plugin first switches to that version.
- * @param {string} id Plugin id.
- * @param {string} [version] Official version to install and pin.
- * @returns {Promise<object>}
- */
-export async function pinPlugin(
-  id: string,
-  version?: string,
-): Promise<PluginInfo> {
-  if (version !== undefined) {
-    return installPlugin(id, { version });
-  }
-  withStoreLock(() => {
-    const lock = readLock();
-    const entry = lock.plugins[id];
-    if (!entry)
-      throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
-        plugin: id,
-      });
-    entry.pinned = true;
-    writeLock(lock);
-  });
-  return infoFor(id);
-}
-
-/**
- * Let a pinned official plugin update automatically again.
- * @param {string} id Plugin id.
- * @returns {Promise<object>}
- */
-export async function unpinPlugin(id: string): Promise<PluginInfo> {
-  withStoreLock(() => {
-    const lock = readLock();
-    const entry = lock.plugins[id];
-    if (!entry)
-      throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
-        plugin: id,
-      });
-    delete entry.pinned;
-    writeLock(lock);
-  });
-  return infoFor(id);
-}
-
-/**
  * Remove an installed plugin. A removed official plugin is not downloaded
  * again until installPlugin(id); local plugins are removed by deleting their
  * directory.
@@ -380,52 +303,8 @@ export async function removePlugin(id: string): Promise<boolean> {
 }
 
 /**
- * Switch an installed plugin back to its previous version and pin it there,
- * so the next automatic update does not undo the rollback.
- * @param {string} id Plugin id.
- * @returns {Promise<object>}
- */
-export async function rollbackPlugin(id: string): Promise<PluginInfo> {
-  withStoreLock(() => {
-    const lock = readLock();
-    const entry = lock.plugins[id];
-    if (!entry)
-      throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
-        plugin: id,
-      });
-    const previous = entry.previous;
-    if (
-      !previous ||
-      !existsSync(installedVersionDir(id, previous.version, previous.integrity))
-    ) {
-      throw new PluginError(
-        "PLUGIN_NOT_FOUND",
-        `${id} has no previous version to roll back to`,
-        {
-          plugin: id,
-          nextStep:
-            entry.source === "official"
-              ? `Pin a specific version with pinPlugin(${JSON.stringify(id)}, version).`
-              : "Reinstall the version you need.",
-        },
-      );
-    }
-    lock.plugins[id] = {
-      ...entry,
-      version: previous.version,
-      integrity: previous.integrity,
-      previous: { version: entry.version, integrity: entry.integrity },
-      pinned: true,
-      installedAt: new Date().toISOString(),
-    };
-    writeLock(lock);
-  });
-  return infoFor(id);
-}
-
-/**
  * Download and update official plugins now: install the ones the user did not
- * remove, update unpinned ones within their major version, replace withdrawn
+ * remove, update installed ones to their newest version, replace withdrawn
  * versions, and reinstall modified files. Ego runs this in a background round
  * on its own; call it only when the user asks to refresh plugins.
  * Returns one entry per plugin it changed or failed to change.
@@ -456,9 +335,6 @@ export const pluginHelpers = {
   plugins,
   installPlugin,
   updatePlugin,
-  pinPlugin,
-  unpinPlugin,
   removePlugin,
-  rollbackPlugin,
   runPluginMaintenance,
 };

@@ -52,10 +52,8 @@ import {
 } from "../../dist/src/plugins/runtime.js";
 import {
   installPlugin,
-  pinPlugin,
   plugins,
   removePlugin,
-  rollbackPlugin,
   updatePlugin,
 } from "../../dist/src/plugins/api.js";
 import {
@@ -833,50 +831,25 @@ test("a malformed result still releases input the plugin holds", async (t) => {
   assert.deepEqual(sent, ["keyDown", "keyUp"]);
 });
 
-test("maintenance updates within the major version and respects pins", async (t) => {
+test("maintenance updates to the newest version, across major versions", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
   await runPluginCommand(page, task, "demo/read");
 
   box.publish("remote", { id: "demo", version: "1.2.0" });
-  await box.maintain();
   box.publish("remote", { id: "demo", version: "2.0.0" });
-  await box.maintain();
-  box.expireIndexCache();
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.2.0",
-  );
-
-  // A pin holds the version even when a newer compatible one appears.
-  await pinPlugin("demo");
-  box.publish("remote", { id: "demo", version: "1.3.0" });
-  await box.maintain();
-  box.expireIndexCache();
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.2.0",
-  );
-
-  // An explicit update crosses the major version and clears the pin.
-  const updates = await updatePlugin("demo");
-  assert.deepEqual(updates, [
-    { id: "demo", from: "1.2.0", to: "2.0.0", status: "updated" },
+  assert.deepEqual(await box.maintain(), [
+    { id: "demo", from: "1.0.0", to: "2.0.0", status: "updated" },
   ]);
+  box.expireIndexCache();
   assert.equal(
     (await runPluginCommand(page, task, "demo/read")).version,
     "2.0.0",
   );
-
-  // Rolling back restores the previous version and pins it.
-  const rolledBack = await rollbackPlugin("demo");
-  assert.equal(rolledBack.version, "1.2.0");
-  assert.equal(rolledBack.pinned, true);
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.2.0",
-  );
+  assert.deepEqual(await updatePlugin("demo"), [
+    { id: "demo", from: "2.0.0", status: "up to date" },
+  ]);
 });
 
 test("bundles over the size limit are refused at download, at the limit they run", async (t) => {
@@ -938,8 +911,6 @@ test("revoked versions never run; maintenance moves official ones to a safe vers
   box.revoke("remote", [
     { id: "demo", versions: ["1.0.0"], reason: "leaked tokens" },
   ]);
-  // Pins do not keep a withdrawn version.
-  await pinPlugin("demo");
   assert.deepEqual(await box.maintain(), [
     { id: "demo", from: "1.0.0", to: "1.0.1", status: "replaced" },
   ]);
@@ -982,15 +953,6 @@ test("modified official files are restored in the background; third-party ones a
   ]);
   assert.doesNotMatch(readFileSync(installed, "utf8"), /tampered/);
 
-  // Pinning stops updates, not repair.
-  await pinPlugin("demo");
-  box.publish("remote", { id: "demo", version: "1.0.1" });
-  tamper();
-  assert.deepEqual(await box.maintain(), [
-    { id: "demo", from: "1.0.0", to: "1.0.0", status: "repaired" },
-  ]);
-  assert.equal(readLock().plugins.demo.pinned, true);
-
   const thirdParty = join(box.root, "third", "acme.feed");
   writePlugin(thirdParty, { id: "acme.feed", version: "0.1.0" });
   await installPlugin(thirdParty, { allowThirdParty: true });
@@ -1030,12 +992,6 @@ test("an update with the same version loads its new entry and shared modules", a
   assert.deepEqual(
     (await runPluginCommand(page, task, "acme.shared/read")).items,
     ["after"],
-  );
-  // The replaced content stays available to roll back to.
-  await rollbackPlugin("acme.shared");
-  assert.deepEqual(
-    (await runPluginCommand(page, task, "acme.shared/read")).items,
-    ["before"],
   );
 });
 
@@ -2174,25 +2130,25 @@ test("a nested plugin call stops when the outer plugin times out", async (t) => 
   );
 });
 
-test("an automatic install yields to a pin made while it downloaded", async (t) => {
+test("an automatic install yields to an update made while it downloaded", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
-  await runPluginCommand(page, task, "demo/read");
   const decidedFrom = { ...readLock().plugins.demo };
-  await pinPlugin("demo");
-  const newer = join(box.root, "newer", "demo");
-  writePlugin(newer, { id: "demo", version: "1.0.1" });
+  // Another round updates the plugin while this one downloads 1.0.1.
+  box.publish("remote", { id: "demo", version: "1.0.2" });
+  await updatePlugin("demo");
+  const older = join(box.root, "older", "demo");
+  writePlugin(older, { id: "demo", version: "1.0.1" });
   assert.equal(
     installBundleIf(
-      bundleFromDirectory(newer),
+      bundleFromDirectory(older),
       { source: "official" },
       decidedFrom,
     ),
     undefined,
   );
-  assert.equal(readLock().plugins.demo.version, "1.0.0");
-  assert.equal(readLock().plugins.demo.pinned, true);
+  assert.equal(readLock().plugins.demo.version, "1.0.2");
 });
 
 test("pruning keeps replaced versions that were used recently", async (t) => {

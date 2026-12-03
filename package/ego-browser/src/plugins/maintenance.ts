@@ -54,9 +54,8 @@ export function writeMaintenanceState(state: MaintenanceState): void {
 
 /**
  * Fetch the official index, then install every official plugin that is
- * missing and bring installed ones up to date: the newest version within
- * their major version, a replacement for a withdrawn version, and a fresh
- * copy of modified files. Pinned plugins are only repaired or replaced.
+ * missing and bring installed ones up to date: the newest published version,
+ * a replacement for a withdrawn version, and a fresh copy of modified files.
  * Plugins the user removed, local overrides and third-party plugins are left
  * alone.
  */
@@ -118,7 +117,12 @@ export async function maintainPlugins(): Promise<MaintenanceResult[]> {
   return results;
 }
 
-/** What maintenance should install for one official plugin, if anything. */
+/**
+ * What to install for one official plugin, if anything: always the newest
+ * version this SDK can run. Version numbers do not hold updates back: the
+ * Agent reads a plugin's current args and result shape from its hint or
+ * plugins(), and INVALID_ARGS lists them when a call no longer matches.
+ */
 export function nextOfficialStep(
   catalog: OfficialCatalog,
   id: string,
@@ -129,29 +133,22 @@ export function nextOfficialStep(
       status: MaintenanceResult["status"];
     }
   | undefined {
-  if (!entry) {
-    const latest = pickOfficialVersion(catalog, id);
-    return latest && { version: latest, status: "installed" };
-  }
-  const revoked = Boolean(
-    revocationFor(catalog, id, entry.version, entry.integrity),
-  );
-  const newest = pickOfficialVersion(catalog, id, {
-    sameMajorAs: entry.version,
-  });
-  if (revoked) {
+  const newest = pickOfficialVersion(catalog, id);
+  if (!entry) return newest && { version: newest, status: "installed" };
+  if (revocationFor(catalog, id, entry.version, entry.integrity)) {
+    // Even by a lower version.
     return newest && { version: newest, status: "replaced" };
   }
   if (!installedBundleIntact(id, entry)) {
-    const same = pickOfficialVersion(catalog, id, { exact: entry.version });
-    const repair = entry.pinned ? same : newest || same;
+    // Damaged files are repaired, from the same version if nothing newer is
+    // published.
+    const repair =
+      newest && compareVersions(newest.version, entry.version) > 0
+        ? newest
+        : pickOfficialVersion(catalog, id, { exact: entry.version }) || newest;
     return repair && { version: repair, status: "repaired" };
   }
-  if (
-    !entry.pinned &&
-    newest &&
-    compareVersions(newest.version, entry.version) > 0
-  ) {
+  if (newest && compareVersions(newest.version, entry.version) > 0) {
     return { version: newest, status: "updated" };
   }
   return undefined;

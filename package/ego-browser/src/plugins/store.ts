@@ -25,7 +25,6 @@ import {
   compareVersions,
   entryFile,
   isApiCompatible,
-  majorOf,
   validateManifest,
   type PluginBundle,
   type PluginManifest,
@@ -102,7 +101,7 @@ export type LockEntry = {
   source: Exclude<PluginSource, "local">;
   integrity: string;
   origin?: string;
-  pinned?: boolean;
+  /** Kept on disk while a round may still be running it. */
   previous?: { version: string; integrity: string };
   installedAt: string;
 };
@@ -374,14 +373,11 @@ function parseIndex(value: unknown, source: string): PluginIndex {
   return index;
 }
 
-/**
- * Newest version this SDK can run. With `sameMajorAs`, automatic updates
- * never cross a major version, which signals a breaking args/returns change.
- */
+/** Newest published version this SDK can run, or exactly `exact`. */
 export function pickOfficialVersion(
   catalog: OfficialCatalog,
   id: string,
-  { sameMajorAs, exact }: { sameMajorAs?: string; exact?: string } = {},
+  { exact }: { exact?: string } = {},
 ): ResolvedIndexVersion | undefined {
   const plugin = catalog.plugins.get(id);
   if (!plugin) return undefined;
@@ -389,9 +385,7 @@ export function pickOfficialVersion(
     (version) =>
       isApiCompatible(version.manifest) &&
       !isRevoked(catalog, id, version.version, version.integrity) &&
-      (exact === undefined || version.version === exact) &&
-      (sameMajorAs === undefined ||
-        majorOf(version.version) === majorOf(sameMajorAs)),
+      (exact === undefined || version.version === exact),
   );
 }
 
@@ -482,28 +476,22 @@ function installedDirName(version: string, integrity: string): string {
 /** Install a bundle as the active version of its plugin. */
 export function installBundle(
   bundle: PluginBundle,
-  options: { source: LockEntry["source"]; origin?: string; pinned?: boolean },
+  options: { source: LockEntry["source"]; origin?: string },
 ): LockEntry {
   return installBundleIf(bundle, options, undefined)!;
 }
 
 /** The lockfile entry an automatic install decided from; null: none. */
-export type ExpectedEntry = Pick<LockEntry, "version" | "integrity"> & {
-  pinned?: boolean;
-};
+export type ExpectedEntry = Pick<LockEntry, "version" | "integrity">;
 
 /**
  * Install unless the plugin's lockfile entry changed since the caller decided
- * to install (`expect`), for example a pin or rollback by another round while
+ * to install (`expect`), for example an update or removal by another round while
  * the bundle downloaded. Returns undefined and changes nothing in that case.
  */
 export function installBundleIf(
   bundle: PluginBundle,
-  {
-    source,
-    origin,
-    pinned,
-  }: { source: LockEntry["source"]; origin?: string; pinned?: boolean },
+  { source, origin }: { source: LockEntry["source"]; origin?: string },
   expect: ExpectedEntry | null | undefined,
 ): LockEntry | undefined {
   ensureHome();
@@ -536,8 +524,7 @@ export function installBundleIf(
           ? current === undefined && !lock.removed?.includes(id)
           : current !== undefined &&
             current.version === expect.version &&
-            current.integrity === expect.integrity &&
-            Boolean(current.pinned) === Boolean(expect.pinned);
+            current.integrity === expect.integrity;
       if (!unchanged) {
         rmSync(staging, { recursive: true, force: true });
         return undefined;
@@ -564,9 +551,8 @@ export function installBundleIf(
       source,
       integrity,
       origin: origin ?? current?.origin,
-      pinned: pinned ?? current?.pinned,
-      // Any change of content is a new installation to roll back from, even
-      // when the version stays the same.
+      // The replaced content stays on disk (pruning keeps it) while a round
+      // that loaded it may still be running.
       previous:
         current &&
         (current.version !== version || current.integrity !== integrity)
@@ -574,7 +560,6 @@ export function installBundleIf(
           : current?.previous,
       installedAt: new Date().toISOString(),
     };
-    if (!entry.pinned) delete entry.pinned;
     if (!entry.origin) delete entry.origin;
     if (!entry.previous) delete entry.previous;
     lock.plugins[id] = entry;

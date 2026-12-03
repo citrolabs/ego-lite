@@ -105,7 +105,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "installPlugin",
-    signature: "await installPlugin(source, { allowThirdParty?, version? })",
+    signature: "await installPlugin(source, { allowThirdParty? })",
     summary:
       "Install an official plugin id, or a third-party directory, bundle URL, .git URL, or github:owner/repo[/path][#ref]. Third-party plugins run with your script's full access: install one only when the user explicitly asked, with allowThirdParty: true.",
   },
@@ -113,23 +113,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     name: "updatePlugin",
     signature: "await updatePlugin(id?)",
     summary:
-      "Update installed plugins now, crossing major versions; third-party plugins update only this way.",
-  },
-  {
-    name: "pinPlugin",
-    signature: "await pinPlugin(id, version?)",
-    summary:
-      "Stop automatic updates for a plugin, optionally switching an official plugin to a version first.",
-  },
-  {
-    name: "unpinPlugin",
-    signature: "await unpinPlugin(id)",
-    summary: "Let a pinned official plugin update automatically again.",
-  },
-  {
-    name: "rollbackPlugin",
-    signature: "await rollbackPlugin(id)",
-    summary: "Return a plugin to its previous version and pin it there.",
+      "Update installed plugins to their newest version now; third-party plugins update only this way.",
   },
   {
     name: "runPluginMaintenance",

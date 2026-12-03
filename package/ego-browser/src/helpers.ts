@@ -82,10 +82,7 @@ export {
   plugins,
   installPlugin,
   updatePlugin,
-  pinPlugin,
-  unpinPlugin,
   removePlugin,
-  rollbackPlugin,
 } from "./plugins/api.js";
 
 /**

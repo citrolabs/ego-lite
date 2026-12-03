@@ -23,7 +23,6 @@ export type KnownPlugin = {
   manifest?: PluginManifest;
   installedVersion?: string;
   latestVersion?: string;
-  pinned?: boolean;
   revoked?: string;
   dir?: string;
   error?: string;
@@ -89,7 +88,6 @@ export function knownPlugins(): KnownPlugin[] {
         entry.source === "official"
           ? pickOfficialVersion(catalog, id)?.version
           : undefined,
-      pinned: entry.pinned || undefined,
       dir: installed?.dir,
       revoked: revocation ? revocation.reason || "withdrawn" : undefined,
       error,
@@ -137,7 +135,6 @@ export type PluginInfo = {
   installed: boolean;
   version?: string;
   latestVersion?: string;
-  pinned?: boolean;
   domains: string[];
   commands: PluginCommandInfo[];
   revoked?: string;
@@ -158,7 +155,6 @@ export function describePlugin(plugin: KnownPlugin): PluginInfo {
       plugin.latestVersion && plugin.latestVersion !== plugin.installedVersion
         ? plugin.latestVersion
         : undefined,
-    pinned: plugin.pinned,
     domains: manifest?.domains || [],
     commands: Object.entries(manifest?.commands || {}).map(
       ([name, command]) => ({

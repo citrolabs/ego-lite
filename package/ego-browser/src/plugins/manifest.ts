@@ -149,10 +149,6 @@ export function compareVersions(left: string, right: string): number {
   return 0;
 }
 
-export function majorOf(version: string): number {
-  return Number(version.split(".")[0]) || 0;
-}
-
 /**
  * Content hash of a bundle. The same function hashes a downloaded bundle and
  * an installed directory, so tampering with installed files is detectable.
