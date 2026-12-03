@@ -72,17 +72,9 @@ export type IndexPlugin = {
   versions: IndexVersion[];
 };
 
-export type Revocation = {
-  id: string;
-  versions?: string[] | "*";
-  integrity?: string;
-  reason?: string;
-};
-
 export type PluginIndex = {
   format: 1;
   plugins: IndexPlugin[];
-  revoked?: Revocation[];
 };
 
 /** The cached official index with every bundle URL resolved. */
@@ -92,7 +84,6 @@ export type CatalogPlugin = Omit<IndexPlugin, "versions"> & {
 
 export type OfficialCatalog = {
   plugins: Map<string, CatalogPlugin>;
-  revoked: Revocation[];
 };
 
 type ResolvedIndexVersion = IndexVersion & { bundleUrl: string };
@@ -335,7 +326,7 @@ export async function refreshOfficialIndex(
 
 /** The official index from the last successful fetch. */
 export function loadOfficialCatalog(): OfficialCatalog {
-  const catalog: OfficialCatalog = { plugins: new Map(), revoked: [] };
+  const catalog: OfficialCatalog = { plugins: new Map() };
   const cache = readIndexCache();
   if (!cache.index || !cache.url || cache.url !== officialIndexUrl()) {
     return catalog;
@@ -350,7 +341,6 @@ export function loadOfficialCatalog(): OfficialCatalog {
       })),
     });
   }
-  catalog.revoked.push(...(cache.index.revoked || []));
   return catalog;
 }
 
@@ -385,46 +375,8 @@ export function pickOfficialVersion(
   return plugin.versions.find(
     (version) =>
       isApiCompatible(version.manifest) &&
-      !isRevoked(catalog, id, version.version, version.integrity) &&
       (exact === undefined || version.version === exact),
   );
-}
-
-export function revocationFor(
-  catalog: OfficialCatalog,
-  id: string,
-  version: string,
-  integrity?: string,
-): Revocation | undefined {
-  return catalog.revoked.find(
-    (entry) =>
-      (entry.integrity !== undefined && entry.integrity === integrity) ||
-      (entry.id === id &&
-        (entry.versions === "*" ||
-          (Array.isArray(entry.versions) && entry.versions.includes(version)))),
-  );
-}
-
-/**
- * The integrity of a local plugin directory, computed only when some
- * revocation targets an integrity hash: hashing reads every file.
- */
-export function localIntegrity(
-  catalog: OfficialCatalog,
-  dir: string,
-): string | undefined {
-  return catalog.revoked.some((entry) => entry.integrity)
-    ? bundleIntegrity(bundleFromDirectory(dir))
-    : undefined;
-}
-
-export function isRevoked(
-  catalog: OfficialCatalog,
-  id: string,
-  version: string,
-  integrity?: string,
-): boolean {
-  return revocationFor(catalog, id, version, integrity) !== undefined;
 }
 
 export async function downloadOfficialBundle(

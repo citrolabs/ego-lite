@@ -9,8 +9,6 @@ import {
   pickOfficialVersion,
   readLock,
   resolveInstalled,
-  localIntegrity,
-  revocationFor,
   scanLocalPlugins,
   type PluginSource,
 } from "./store.js";
@@ -23,7 +21,6 @@ export type KnownPlugin = {
   manifest?: PluginManifest;
   installedVersion?: string;
   latestVersion?: string;
-  revoked?: string;
   dir?: string;
   error?: string;
 };
@@ -39,18 +36,6 @@ export function knownPlugins(): KnownPlugin[] {
   const out = new Map<string, KnownPlugin>();
 
   for (const plugin of local.plugins) {
-    let integrity: string | undefined;
-    try {
-      integrity = localIntegrity(catalog, plugin.dir);
-    } catch {
-      // Unreadable files fail when the plugin runs; listing still shows it.
-    }
-    const revocation = revocationFor(
-      catalog,
-      plugin.manifest.id,
-      plugin.manifest.version,
-      integrity,
-    );
     out.set(plugin.manifest.id, {
       id: plugin.manifest.id,
       source: "local",
@@ -58,7 +43,6 @@ export function knownPlugins(): KnownPlugin[] {
       manifest: plugin.manifest,
       installedVersion: plugin.manifest.version,
       dir: plugin.dir,
-      revoked: revocation ? revocation.reason || "withdrawn" : undefined,
     });
   }
   for (const id of Object.keys(lock.plugins)) {
@@ -72,12 +56,6 @@ export function knownPlugins(): KnownPlugin[] {
     } catch (cause) {
       error = (cause as Error).message;
     }
-    const revocation = revocationFor(
-      catalog,
-      id,
-      entry.version,
-      entry.integrity,
-    );
     out.set(id, {
       id,
       source: entry.source,
@@ -89,7 +67,6 @@ export function knownPlugins(): KnownPlugin[] {
           ? pickOfficialVersion(catalog, id)?.version
           : undefined,
       dir: installed?.dir,
-      revoked: revocation ? revocation.reason || "withdrawn" : undefined,
       error,
     });
   }
@@ -137,7 +114,6 @@ export type PluginInfo = {
   latestVersion?: string;
   domains: string[];
   commands: PluginCommandInfo[];
-  revoked?: string;
   error?: string;
   dir?: string;
 };
@@ -168,7 +144,6 @@ export function describePlugin(plugin: KnownPlugin): PluginInfo {
         args: command.args?.properties,
       }),
     ),
-    revoked: plugin.revoked,
     error: plugin.error,
     dir: plugin.source === "local" ? plugin.dir : undefined,
   };

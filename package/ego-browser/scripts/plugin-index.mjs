@@ -23,10 +23,10 @@ import { bundleFromDirectory } from "../dist/src/plugins/store.js";
 
 /**
  * Add every plugin directory under `sourceDir` to the index in `outDir`.
- * Bundles already in `outDir/bundles` stay listed, as they do when the
- * official index is published.
+ * Bundles already in `outDir/bundles` stay listed, so a test can publish
+ * several versions of one plugin.
  */
-export function buildPluginIndex({ sourceDir, outDir, revokedPath }) {
+export function buildPluginIndex({ sourceDir, outDir }) {
   const bundlesDir = join(outDir, "bundles");
   mkdirSync(bundlesDir, { recursive: true });
   for (const name of readdirSync(sourceDir).sort()) {
@@ -74,10 +74,6 @@ export function buildPluginIndex({ sourceDir, outDir, revokedPath }) {
         versions: plugin.versions,
       };
     }),
-    revoked:
-      revokedPath && existsSync(revokedPath)
-        ? JSON.parse(readFileSync(revokedPath, "utf8"))
-        : [],
   };
   writeFileSync(
     join(outDir, "index.json"),

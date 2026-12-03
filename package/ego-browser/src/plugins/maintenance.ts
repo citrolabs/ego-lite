@@ -9,7 +9,6 @@ import {
   readJsonFile,
   readLock,
   refreshOfficialIndex,
-  revocationFor,
   scanLocalPlugins,
   writeJsonFile,
   type LockEntry,
@@ -36,7 +35,7 @@ export type MaintenanceResult = {
   id: string;
   from?: string;
   to?: string;
-  status: "installed" | "updated" | "repaired" | "replaced" | "failed";
+  status: "installed" | "updated" | "repaired" | "failed";
   error?: string;
 };
 
@@ -55,7 +54,7 @@ export function writeMaintenanceState(state: MaintenanceState): void {
 /**
  * Fetch the official index, then install every official plugin that is
  * missing and bring installed ones up to date: the newest published version,
- * a replacement for a withdrawn version, and a fresh copy of modified files.
+ * and a fresh copy of modified files.
  * Plugins the user removed, local overrides and third-party plugins are left
  * alone.
  */
@@ -135,10 +134,6 @@ export function nextOfficialStep(
   | undefined {
   const newest = pickOfficialVersion(catalog, id);
   if (!entry) return newest && { version: newest, status: "installed" };
-  if (revocationFor(catalog, id, entry.version, entry.integrity)) {
-    // Even by a lower version.
-    return newest && { version: newest, status: "replaced" };
-  }
   if (!installedBundleIntact(id, entry)) {
     // Damaged files are repaired, from the same version if nothing newer is
     // published.

@@ -42,12 +42,11 @@ Every failure is a `PluginError` with a `code` and a `Next:` line:
 | `NOT_FOUND`             | The requested item does not exist.                                                                |
 | `TIMEOUT`               | The command exceeded `{ timeout }` (default 120 s).                                               |
 | `SITE_CHANGED`          | The site no longer matches the plugin, including results that fail the declared `returns` schema. |
-| `PLUGIN_REVOKED`        | The version was withdrawn.                                                                        |
 | `PLUGIN_BROKEN`         | The plugin threw unexpectedly or its installed files were modified.                               |
 | `PLUGIN_INSTALL_FAILED` | Download, verification, or consent failed.                                                        |
 
-A round never downloads. When an official plugin is missing, withdrawn,
-modified, or reports `SITE_CHANGED`, the error tells the Agent to fall back to
+A round never downloads. When an official plugin is missing, modified, or
+reports `SITE_CHANGED`, the error tells the Agent to fall back to
 snapshots and its own code for this task, and the round's end starts
 background maintenance, which installs a fix for later rounds.
 
@@ -68,7 +67,9 @@ Official plugins are developed and released in
 [`citrolabs/ego-plugins`](https://github.com/citrolabs/ego-plugins): merging
 into its `main` publishes the index and the bundles to
 `https://plugins.ego.app/index.json`, with no SDK release. The SDK ships no
-copy of them.
+copy of them. The index lists only the current version of each plugin; a
+release replaces the previous version, and a published version is never
+withdrawn.
 
 Agent rounds never fetch the index or a bundle, so a fresh install runs as
 if there were no plugins until the first download finishes. Downloads happen
@@ -78,7 +79,7 @@ in background maintenance (`src/plugins/background.ts` and
 - At the end of every round, the SDK starts maintenance when the index is
   due (24 hours after a successful fetch, 10 minutes after a failed one) or
   the last run failed to download a plugin (retried after 10 minutes). A
-  missing, withdrawn, modified, or `SITE_CHANGED` official plugin starts it
+  missing, modified, or `SITE_CHANGED` official plugin starts it
   at once, because a round whose script throws skips its end-of-round work.
   It starts at most one run per minute, and a run counts as in progress for
   up to 10 minutes.
@@ -92,8 +93,8 @@ in background maintenance (`src/plugins/background.ts` and
   instance; when none is found, nothing starts, since the CLI would otherwise
   launch the browser.
 - Maintenance fetches the index, installs every official plugin the user did
-  not remove, updates installed ones to the newest version, replaces
-  withdrawn versions, and reinstalls modified files. It records its last run
+  not remove, updates installed ones to the newest version, and reinstalls
+  modified files. It records its last run
   in `maintenance.json` and its output in `maintenance.log`.
 
 `EGO_BROWSER_PLUGIN_AUTO_UPDATE=0` turns background maintenance off.
@@ -130,10 +131,9 @@ permission prompt. Safety comes from the source:
 - Every installed version records an integrity hash in `lock.json`. The
   runtime re-hashes installed files before each run; a modified plugin
   refuses to run, and background maintenance reinstalls an official one.
-- `revoked.json` in the official index withdraws versions by id, version, or
-  integrity hash. It applies to official, third-party, and local plugins.
-  Plugins come straight from GitHub over HTTPS; branch protection and
-  required reviews on `citrolabs/ego-plugins` guard releases.
+- Plugins come straight from GitHub over HTTPS; branch protection and
+  required reviews on `citrolabs/ego-plugins` guard releases. A broken
+  version is fixed by releasing a newer one.
 
 ## Files
 

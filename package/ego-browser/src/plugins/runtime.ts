@@ -40,15 +40,12 @@ import { notePluginUsed } from "./hints.js";
 import {
   installedBundleIntact,
   loadOfficialCatalog,
-  localIntegrity,
   officialIndexUnavailable,
   readLock,
   resolveInstalled,
   markInstalledDirUsed,
   snapshotLocalPlugin,
-  revocationFor,
   scanLocalPlugins,
-  type OfficialCatalog,
   type ResolvedPlugin,
 } from "./store.js";
 import { maintenanceLaunched, requestPluginMaintenance } from "./background.js";
@@ -149,15 +146,7 @@ function resolveSource(id: string): ResolvedPlugin {
     (plugin) => plugin.manifest.id === id,
   );
   const catalog = loadOfficialCatalog();
-  if (local) {
-    assertNotRevoked(
-      catalog,
-      local.manifest.id,
-      local.manifest.version,
-      localIntegrity(catalog, local.dir),
-    );
-    return local;
-  }
+  if (local) return local;
 
   let installed: ResolvedPlugin | undefined;
   try {
@@ -190,16 +179,10 @@ function resolveSource(id: string): ResolvedPlugin {
         { plugin: id },
       );
     }
-    assertNotRevoked(
-      catalog,
-      id,
-      installed.manifest.version,
-      installed.integrity,
-    );
     assertIntact(installed);
     return installed;
   }
-  if (installed) return checkOfficial(catalog, installed);
+  if (installed) return checkOfficial(installed);
 
   const known = catalog.plugins.has(id);
   const unavailable = officialIndexUnavailable();
@@ -221,24 +204,12 @@ function resolveSource(id: string): ResolvedPlugin {
 }
 
 /**
- * An installed official plugin runs as long as it is intact and not
- * withdrawn; updates, replacements and repairs happen in the background.
+ * An installed official plugin runs as long as it is intact; updates and
+ * repairs happen in the background.
  */
-function checkOfficial(
-  catalog: OfficialCatalog,
-  installed: ResolvedPlugin,
-): ResolvedPlugin {
+function checkOfficial(installed: ResolvedPlugin): ResolvedPlugin {
   const id = installed.manifest.id;
   const version = installed.manifest.version;
-  const revocation = revocationFor(catalog, id, version, installed.integrity);
-  if (revocation) {
-    requestPluginMaintenance();
-    throw new PluginError(
-      "PLUGIN_REVOKED",
-      `${id}@${version} was withdrawn: ${revocation.reason || "no reason given"}`,
-      { plugin: id, nextStep: BACKGROUND_NEXT_STEP },
-    );
-  }
   if (!isIntact(installed)) {
     requestPluginMaintenance();
     throw new PluginError(
@@ -248,22 +219,6 @@ function checkOfficial(
     );
   }
   return installed;
-}
-
-function assertNotRevoked(
-  catalog: OfficialCatalog,
-  id: string,
-  version: string,
-  integrity?: string,
-): void {
-  const revocation = revocationFor(catalog, id, version, integrity);
-  if (revocation) {
-    throw new PluginError(
-      "PLUGIN_REVOKED",
-      `${id}@${version} was withdrawn: ${revocation.reason || "no reason given"}`,
-      { plugin: id },
-    );
-  }
 }
 
 function isIntact(plugin: ResolvedPlugin): boolean {

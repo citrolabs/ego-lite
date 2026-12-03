@@ -117,16 +117,7 @@ function sandbox(t) {
     buildPluginIndex({
       sourceDir: source,
       outDir: join(root, where),
-      revokedPath: join(root, `${where}-revoked.json`),
     });
-  };
-  const revoke = (where, entries) => {
-    writeFileSync(join(root, `${where}-revoked.json`), JSON.stringify(entries));
-    const index = JSON.parse(
-      readFileSync(join(root, where, "index.json"), "utf8"),
-    );
-    index.revoked = entries;
-    writeFileSync(join(root, where, "index.json"), JSON.stringify(index));
   };
   // Forget when the remote index was last fetched, as if a day had passed.
   const expireIndexCache = () =>
@@ -137,7 +128,6 @@ function sandbox(t) {
     root,
     home: join(root, "home"),
     publish,
-    revoke,
     expireIndexCache,
     maintain,
     setEnv,
@@ -943,37 +933,6 @@ test("bundles over the size limit are refused at download, at the limit they run
   );
 });
 
-test("revoked versions never run; maintenance moves official ones to a safe version", async (t) => {
-  const box = sandbox(t);
-  box.publish("remote", { id: "demo", version: "1.0.0" });
-  await box.maintain();
-  await runPluginCommand(page, task, "demo/read");
-
-  box.revoke("remote", [
-    { id: "demo", versions: ["1.0.0"], reason: "leaked tokens" },
-  ]);
-  // No safe version exists yet: maintenance has nothing to install.
-  assert.deepEqual(await box.maintain(), []);
-  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
-    code: "PLUGIN_REVOKED",
-    message:
-      /demo@1\.0\.0 was withdrawn: leaked tokens[\s\S]*Next: Ego downloads/,
-  });
-  assert.equal(pluginMaintenanceRequested(), true);
-
-  box.publish("remote", { id: "demo", version: "1.0.1" });
-  box.revoke("remote", [
-    { id: "demo", versions: ["1.0.0"], reason: "leaked tokens" },
-  ]);
-  assert.deepEqual(await box.maintain(), [
-    { id: "demo", from: "1.0.0", to: "1.0.1", status: "replaced" },
-  ]);
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.0.1",
-  );
-});
-
 test("modified official files are restored in the background; third-party ones are refused", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
@@ -1186,26 +1145,6 @@ test("local plugins load from the local directory first and reload after edits",
   rmSync(join(box.home, "local", "undeclared"), { recursive: true });
   assert.deepEqual(await plugins("other.org"), []);
   assert.equal((await plugins({ query: "read things" })).length, 1);
-
-  box.revoke("remote", [
-    {
-      integrity: bundleIntegrity(bundleFromDirectory(local)),
-      reason: "malicious copy",
-    },
-  ]);
-  // Maintenance fetches the revocation and leaves the overridden id alone.
-  assert.deepEqual(await box.maintain(), []);
-  assert.equal(readLock().plugins.demo, undefined);
-  // Listing marks it revoked, as running it fails, so no hint offers it.
-  assert.equal(
-    (await plugins({ query: "demo" })).find((info) => info.id === "demo")
-      ?.revoked,
-    "malicious copy",
-  );
-  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
-    code: "PLUGIN_REVOKED",
-    message: /malicious copy/,
-  });
 });
 
 test("plugins written for a newer plugin API do not run or install", async (t) => {
@@ -1328,12 +1267,15 @@ test("a failed index refresh never replaces a newer one written meanwhile", asyn
 
   const pending = refreshOfficialIndex(5_000);
   while (!release) await new Promise((resolve) => setTimeout(resolve, 10));
-  // Another process refreshes successfully and learns of a revocation.
+  // Another process refreshes successfully and learns of a new plugin.
   const fresh = {
     url,
     attemptedAt: Date.now(),
     fetchedAt: Date.now(),
-    index: { format: 1, plugins: [], revoked: [{ id: "demo", versions: "*" }] },
+    index: {
+      format: 1,
+      plugins: [{ id: "demo", domains: ["example.com"], versions: [] }],
+    },
   };
   mkdirSync(box.home, { recursive: true });
   writeFileSync(join(box.home, "index-cache.json"), JSON.stringify(fresh));
@@ -1352,9 +1294,11 @@ test("an older index response that finishes last does not replace a newer one", 
   let requests = 0;
   const server = createServer((request, response) => {
     requests += 1;
-    const revoked = requests === 2 ? [{ id: "demo", versions: "*" }] : [];
-    const send = () =>
-      response.end(JSON.stringify({ format: 1, plugins: [], revoked }));
+    const plugins =
+      requests === 2
+        ? [{ id: "demo", domains: ["example.com"], versions: [] }]
+        : [];
+    const send = () => response.end(JSON.stringify({ format: 1, plugins }));
     if (requests === 1) held.push(send);
     else send();
   });
@@ -1375,7 +1319,10 @@ test("an older index response that finishes last does not replace a newer one", 
   const cache = JSON.parse(
     readFileSync(join(box.home, "index-cache.json"), "utf8"),
   );
-  assert.deepEqual(cache.index.revoked, [{ id: "demo", versions: "*" }]);
+  assert.deepEqual(
+    cache.index.plugins.map((plugin) => plugin.id),
+    ["demo"],
+  );
 });
 
 test("a hard stop inside a plugin is passed through, not reported as a broken plugin", async (t) => {
@@ -1530,12 +1477,8 @@ test("a timed-out plugin still releases keys it pressed, but sends nothing new",
 
 test("a command never starts after resolving used up its timeout", async (t) => {
   const box = sandbox(t);
-  box.publish("remote", { id: "demo", version: "1.0.0" });
-  await box.maintain();
-  // An integrity revocation makes resolution hash the local plugin, which
-  // runs synchronously and here takes longer than the whole timeout.
-  box.revoke("remote", [{ integrity: "sha256-unrelated", reason: "x" }]);
-  await box.maintain();
+  // Resolving a local plugin snapshots it, which hashes and copies its files
+  // synchronously and here takes longer than the whole timeout.
   const local = join(box.home, "local", "slowhash");
   writePlugin(local, {
     id: "slowhash",
@@ -2590,26 +2533,6 @@ test("the direct CLI also starts due maintenance at the end of a round", async (
     0,
   );
   assert.equal(started.length, 1);
-});
-
-test("updatePlugin replaces a withdrawn version even with a lower one", async (t) => {
-  const box = sandbox(t);
-  box.publish("remote", { id: "demo", version: "1.0.0" });
-  box.publish("remote", { id: "demo", version: "1.0.1" });
-  await box.maintain();
-  assert.equal(readLock().plugins.demo.version, "1.0.1");
-  box.revoke("remote", [{ id: "demo", versions: ["1.0.1"], reason: "bad" }]);
-  assert.deepEqual(await updatePlugin("demo"), [
-    { id: "demo", from: "1.0.1", to: "1.0.0", status: "replaced" },
-  ]);
-  box.revoke("remote", [{ id: "demo", versions: "*", reason: "gone" }]);
-  assert.deepEqual(await updatePlugin("demo"), [
-    {
-      id: "demo",
-      from: "1.0.0",
-      status: "withdrawn; no replacement is published",
-    },
-  ]);
 });
 
 test("round finalizer text opens the output and is dropped on a hard stop", async () => {

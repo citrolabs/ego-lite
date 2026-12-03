@@ -26,7 +26,6 @@ import {
   refreshOfficialIndex,
   removeInstalled,
   resolveInstalled,
-  revocationFor,
   scanLocalPlugins,
 } from "./store.js";
 import { runPluginCommand, setPluginHelperContext } from "./runtime.js";
@@ -231,18 +230,10 @@ export async function updatePlugin(id?: string) {
         // The same decision background maintenance makes, applied now.
         const step = nextOfficialStep(catalog, pluginId, entry);
         if (!step) {
-          const revoked = revocationFor(
-            catalog,
-            pluginId,
-            entry.version,
-            entry.integrity,
-          );
           results.push({
             id: pluginId,
             from: entry.version,
-            status: revoked
-              ? "withdrawn; no replacement is published"
-              : "up to date",
+            status: "up to date",
           });
           continue;
         }
@@ -318,8 +309,8 @@ export async function removePlugin(id: string): Promise<boolean> {
 
 /**
  * Download and update official plugins now: install the ones the user did not
- * remove, update installed ones to their newest version, replace withdrawn
- * versions, and reinstall modified files. Ego runs this in a background round
+ * remove, update installed ones to their newest version, and reinstall
+ * modified files. Ego runs this in a background round
  * on its own; call it only when the user asks to refresh plugins.
  * Returns one entry per plugin it changed or failed to change.
  */

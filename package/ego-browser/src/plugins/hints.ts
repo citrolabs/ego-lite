@@ -92,10 +92,7 @@ export async function buildRoundHints(
   // another plugin API never runs here.
   const hintable = knownPlugins().filter(
     (plugin) =>
-      plugin.manifest &&
-      !plugin.revoked &&
-      plugin.installed &&
-      isApiCompatible(plugin.manifest),
+      plugin.manifest && plugin.installed && isApiCompatible(plugin.manifest),
   );
   // A space that already saw (or used) every plugin needs no URL lookup.
   const pages = [...touched.values()].filter(({ page, task }) =>

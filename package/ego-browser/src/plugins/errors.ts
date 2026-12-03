@@ -6,7 +6,6 @@
 export const PLUGIN_ERROR_CODES = [
   "INVALID_ARGS",
   "PLUGIN_NOT_FOUND",
-  "PLUGIN_REVOKED",
   "PLUGIN_INSTALL_FAILED",
   "PLUGIN_BROKEN",
   "SITE_CHANGED",
@@ -24,7 +23,6 @@ const FALLBACK =
 const NEXT_STEPS: Record<PluginErrorCode, string> = {
   INVALID_ARGS: "Fix the arguments and call the plugin again.",
   PLUGIN_NOT_FOUND: `Run plugins(await page.url()) to list the plugins for this site, or ${lowerFirst(FALLBACK)}`,
-  PLUGIN_REVOKED: `This plugin version was withdrawn and must not run. ${FALLBACK}`,
   PLUGIN_INSTALL_FAILED: `Retry later. ${FALLBACK}`,
   PLUGIN_BROKEN: `Do not retry. ${FALLBACK}`,
   SITE_CHANGED: `The site no longer matches this plugin and no fixed version is available yet. ${FALLBACK}`,

@@ -400,7 +400,6 @@ async function preparePluginFixtures(context) {
   buildPluginIndex({
     sourceDir: join(fixtures, "official"),
     outDir: pluginIndexDir,
-    revokedPath: join(fixtures, "revoked.json"),
   });
   Object.assign(context, {
     pluginHome,
