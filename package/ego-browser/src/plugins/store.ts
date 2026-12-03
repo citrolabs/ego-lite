@@ -792,7 +792,7 @@ export function scanLocalPlugins(): LocalPluginScan {
 // Bundles from directories, URLs and Git
 
 const SKIPPED_NAMES = new Set(["node_modules", ".git", "test", "tests"]);
-const BUNDLE_FILE = /\.(m?js|json|md|txt)$/;
+const BUNDLE_FILE = /\.(m?js|json|txt)$/;
 
 /**
  * Whether a bundle path is one a plugin bundle contains. The same rule

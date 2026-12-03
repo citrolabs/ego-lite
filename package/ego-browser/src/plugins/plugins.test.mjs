@@ -1542,7 +1542,7 @@ test("a command never starts after resolving used up its timeout", async (t) => 
     version: "1.0.0",
     body: `export default async () => { globalThis.__lateRan = true; return { items: [], version: "1.0.0" }; };\n`,
   });
-  writeFileSync(join(local, "notes.md"), "x".repeat(1_900_000));
+  writeFileSync(join(local, "notes.txt"), "x".repeat(1_900_000));
   const started = Date.now();
   await assert.rejects(
     runPluginCommand(page, task, "slowhash/read", {}, { timeout: 1 }),
