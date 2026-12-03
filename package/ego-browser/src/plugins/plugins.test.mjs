@@ -248,6 +248,39 @@ test("JSON Schema subset validates, fills defaults and describes shapes", () => 
     }),
     "{ user, posts[] }",
   );
+  // Nested fields are listed at every level.
+  const author = {
+    type: "object",
+    properties: { name: { type: "string" }, handle: { type: "string" } },
+  };
+  const post = {
+    type: "object",
+    properties: {
+      id: { type: "string" },
+      author,
+      tags: { type: "array", items: { type: "string" } },
+      quote: {
+        anyOf: [
+          { type: "null" },
+          { type: "object", properties: { id: { type: "string" }, author } },
+        ],
+      },
+    },
+  };
+  assert.equal(
+    schemaResultShape({
+      type: "object",
+      properties: {
+        user: { type: "string" },
+        posts: { type: "array", items: post },
+      },
+    }),
+    "{ user, posts[]: { id, author: { name, handle }, tags[], quote: { id, author: { name, handle } } } }",
+  );
+  assert.equal(
+    schemaResultShape({ type: "array", items: author }),
+    "{ name, handle }[]",
+  );
 });
 
 test("string lengths count characters, not UTF-16 units", () => {

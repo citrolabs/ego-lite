@@ -383,23 +383,58 @@ function placeholder(name: string, schema: JsonSchema): string {
   }
 }
 
-/** Compact result shape for hints: `{ user, posts[] }`. */
+/**
+ * Compact result shape for hints, with every nested field:
+ * `{ user, posts[]: { id, author: { name, handle } } }`. Listing the fields
+ * of the items lets an Agent pick what it needs in its first call instead of
+ * printing the whole result to look at it. Schemas have no `$ref`, so the
+ * recursion ends.
+ */
 export function schemaResultShape(schema: JsonSchema | undefined): string {
   if (!schema) return "any";
-  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
-  if (type === "array") {
-    const inner = schema.items ? schemaResultShape(schema.items) : "any";
+  const shape = objectOrArray(schema);
+  if (shape?.type === "array") {
+    const inner = shape.schema.items
+      ? schemaResultShape(shape.schema.items)
+      : "any";
     return `${inner}[]`;
   }
-  if (type === "object" && schema.properties) {
-    return `{ ${Object.entries(schema.properties)
-      .map(([name, property]) => {
-        const propertyType = Array.isArray(property.type)
-          ? property.type[0]
-          : property.type;
-        return propertyType === "array" ? `${name}[]` : name;
-      })
-      .join(", ")} }`;
-  }
+  if (shape?.type === "object") return fieldsShape(shape.schema);
+  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
   return type || "any";
+}
+
+function fieldsShape(schema: JsonSchema): string {
+  return `{ ${Object.entries(schema.properties || {})
+    .map(([name, property]) => {
+      const shape = objectOrArray(property);
+      if (shape?.type === "array") {
+        const items = shape.schema.items && objectOrArray(shape.schema.items);
+        return items?.type === "object"
+          ? `${name}[]: ${fieldsShape(items.schema)}`
+          : `${name}[]`;
+      }
+      if (shape?.type === "object")
+        return `${name}: ${fieldsShape(shape.schema)}`;
+      return name;
+    })
+    .join(", ")} }`;
+}
+
+/**
+ * The object or array a schema describes, looking through a nullable type
+ * (`["object", "null"]`) or an `anyOf` branch.
+ */
+function objectOrArray(
+  schema: JsonSchema,
+): { type: "object" | "array"; schema: JsonSchema } | undefined {
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+  if (types.includes("array")) return { type: "array", schema };
+  if (types.includes("object") && schema.properties)
+    return { type: "object", schema };
+  for (const branch of schema.anyOf || []) {
+    const found = objectOrArray(branch);
+    if (found) return found;
+  }
+  return undefined;
 }
