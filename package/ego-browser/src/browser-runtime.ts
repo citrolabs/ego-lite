@@ -13,6 +13,10 @@ import {
 } from "./ego-errors.js";
 
 const DEFAULT_RESPONSE_TIMEOUT_MS = 15000;
+// A cleanup request sent after its plugin was cancelled (key up, release an
+// object) may hold the caller's native gate lease while it waits; cancellation
+// can no longer end that wait, so it gets a short timeout instead.
+const CLEANUP_AFTER_CANCEL_TIMEOUT_MS = 1000;
 
 /**
  * How long one renderer-bound CDP command may go unanswered before the
@@ -742,6 +746,9 @@ function rawCdp(
   // plugin is cancelled (the browser may still finish it): the operation
   // awaiting it unwinds at once and frees its gate lease in order.
   const cancelSignal = ambientAbortSignal();
+  if (cancelSignal?.aborted) {
+    timeoutMs = Math.min(timeoutMs, CLEANUP_AFTER_CANCEL_TIMEOUT_MS);
+  }
   return new Promise<any>((resolve, reject) => {
     const onCancel = () => {
       if (!pending.has(id)) return;

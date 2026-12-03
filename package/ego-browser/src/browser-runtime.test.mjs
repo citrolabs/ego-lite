@@ -851,6 +851,38 @@ test("Page network session discovery honors its transport timeout", async () => 
   }
 });
 
+test("cleanup sent after a plugin was cancelled waits briefly, not the full timeout", async () => {
+  const previous = globalThis.ego;
+  // The renderer never answers.
+  globalThis.ego = { sendCDPMessage() {} };
+  try {
+    const controller = new AbortController();
+    controller.abort(new Error("plugin cancelled"));
+    const startedAt = performance.now();
+    await assert.rejects(
+      runWithAbortSignal(controller.signal, () =>
+        browserCdp(
+          "Runtime.releaseObject",
+          { objectId: "o-1" },
+          "session:page",
+          15_000,
+        ),
+      ),
+      (error) => {
+        assert(error instanceof CdpRequestTimeoutError);
+        assert.equal(error.method, "Runtime.releaseObject");
+        assert.equal(error.timeoutMs, 1000);
+        return true;
+      },
+    );
+    assert(performance.now() - startedAt < 1500);
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 test("a shorter network-tracking waiter does not cancel shared initialization", async () => {
   const previous = globalThis.ego;
   let delayedNetworkEnable;
