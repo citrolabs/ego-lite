@@ -83,6 +83,7 @@ export {
   installPlugin,
   updatePlugin,
   removePlugin,
+  runPluginMaintenance,
 } from "./plugins/api.js";
 
 /**

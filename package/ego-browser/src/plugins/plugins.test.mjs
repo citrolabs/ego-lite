@@ -53,6 +53,7 @@ import {
 } from "../../dist/src/plugins/runtime.js";
 import {
   installPlugin,
+  pluginHelpers,
   plugins,
   removePlugin,
   updatePlugin,
@@ -2628,4 +2629,11 @@ test("a domain may name a path prefix on a shared host", () => {
     /path prefix such as google\.com\/maps/,
   );
   assert.throws(() => validateManifest(manifest(["Google.com/maps"])));
+});
+
+test("every plugin helper is exported from the module, as in helperContext()", async () => {
+  const helpers = await import("../../dist/src/helpers.js");
+  for (const name of Object.keys(pluginHelpers)) {
+    assert.equal(typeof helpers[name], "function", `${name} is not exported`);
+  }
 });
