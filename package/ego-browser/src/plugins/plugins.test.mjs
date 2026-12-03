@@ -2669,6 +2669,21 @@ test("concurrent rounds keep each other's shown hints", async (t) => {
     JSON.parse(readFileSync(join(box.home, "hints-seen.json"), "utf8")),
   );
   assert.equal(keys.filter((key) => key.includes("hint-race")).length, 2);
+
+  // While another process holds the store lock, recording does not wait.
+  resetHints();
+  notePageTouched({ label: "p1", spaceId: 23, targetId: "C" }, fakeTask);
+  const third = await buildRoundHints(url);
+  assert.ok(third);
+  const lockDir = join(box.home, "lock.json.lock");
+  mkdirSync(lockDir);
+  try {
+    const started = Date.now();
+    third.commit();
+    assert.ok(Date.now() - started < 500, "commit waited for the lock");
+  } finally {
+    rmSync(lockDir, { recursive: true, force: true });
+  }
   resetHints();
 });
 

@@ -152,12 +152,17 @@ export async function buildRoundHints(
       try {
         // Another round may have recorded hints since this one read the
         // file; merge into the current file instead of overwriting it.
-        withStoreLock(() => {
-          const current = pruneSeen(readJsonFile<SeenFile>(seenPath) || {});
-          writeJsonFile(seenPath, { ...current, ...shown });
-        });
+        // Never wait for the lock: this runs outside the round's deadline.
+        withStoreLock(
+          () => {
+            const current = pruneSeen(readJsonFile<SeenFile>(seenPath) || {});
+            writeJsonFile(seenPath, { ...current, ...shown });
+          },
+          { waitMs: 0 },
+        );
       } catch {
-        // Without a writable home the hint may repeat; it still helps.
+        // Without a writable home, or while another process holds the
+        // store lock, the hint may repeat; it still helps.
       }
     },
   };
