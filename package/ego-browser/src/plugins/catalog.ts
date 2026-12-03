@@ -3,7 +3,7 @@ import {
   schemaOptionalArgs,
   schemaResultShape,
 } from "./json-schema.js";
-import { hostMatches, urlHostname, type PluginManifest } from "./manifest.js";
+import { siteMatches, webUrl, type PluginManifest } from "./manifest.js";
 import {
   loadOfficialCatalog,
   pickOfficialVersion,
@@ -192,15 +192,15 @@ export function filterPlugins(
   }
   let result = plugins;
   if (options.url) {
-    const host =
-      urlHostname(options.url) ||
-      urlHostname(`https://${options.url.replace(/^\/+/, "")}`);
-    if (!host)
+    const url =
+      webUrl(options.url) ||
+      webUrl(`https://${options.url.replace(/^\/+/, "")}`);
+    if (!url)
       throw new TypeError(
         `plugins() could not read a hostname from ${options.url}`,
       );
     result = result.filter(
-      (plugin) => plugin.manifest && hostMatches(host, plugin.manifest.domains),
+      (plugin) => plugin.manifest && siteMatches(url, plugin.manifest.domains),
     );
   }
   if (options.query) {

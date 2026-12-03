@@ -8,9 +8,9 @@ import {
   schemaResultShape,
 } from "./json-schema.js";
 import {
-  hostMatches,
   isApiCompatible,
-  urlHostname,
+  siteMatches,
+  webUrl,
   type PluginManifest,
 } from "./manifest.js";
 import { pluginPaths, readJsonFile, writeJsonFile } from "./store.js";
@@ -99,12 +99,10 @@ export async function buildRoundHints(
       return !usedThisRound.has(key) && seenBefore[key] === undefined;
     }),
   );
-  const located: Array<{ page: PageLike; task: TaskLike; host: string }> = [];
+  const located: Array<{ page: PageLike; task: TaskLike; url: URL }> = [];
   for (const { page, task } of pages) {
-    const host = urlHostname(
-      await resolveUrl(page, task).catch(() => undefined),
-    );
-    if (host) located.push({ page, task, host });
+    const url = webUrl(await resolveUrl(page, task).catch(() => undefined));
+    if (url) located.push({ page, task, url });
   }
   if (located.length === 0) return undefined;
 
@@ -112,9 +110,10 @@ export async function buildRoundHints(
   const seen = seenBefore;
   const now = Date.now();
   const blocks: string[] = [];
-  for (const { page, task, host } of located) {
+  for (const { page, task, url } of located) {
+    const host = url.hostname;
     const matches = plugins.filter((plugin) =>
-      hostMatches(host, plugin.manifest!.domains),
+      siteMatches(url, plugin.manifest!.domains),
     );
     const fresh = matches.filter((plugin) => {
       const key = seenKey(page.spaceId, task.name, plugin.id);

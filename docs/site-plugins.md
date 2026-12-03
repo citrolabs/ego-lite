@@ -176,7 +176,9 @@ disables it).
 ```
 
 `domains` drive hints and `plugins(url)`; they do not restrict what the plugin
-can open. `args` and `returns` use a JSON Schema subset: `type`, `enum`,
+can open. A domain matches its subdomains too. A site that lives under a path
+of a shared host adds the path: `google.com/maps` matches
+`www.google.com/maps/...` but not Google Search. `args` and `returns` use a JSON Schema subset: `type`, `enum`,
 `const`, `default`, `properties`, `required`, `additionalProperties`,
 `items`, `minItems`, `maxItems`, `minimum`, `maximum`, `minLength`,
 `maxLength`, `pattern`, and `anyOf`. See the

@@ -37,6 +37,7 @@ import {
 } from "../../dist/src/plugins/json-schema.js";
 import {
   bundleIntegrity,
+  siteMatches,
   validateManifest,
 } from "../../dist/src/plugins/manifest.js";
 import {
@@ -2601,4 +2602,30 @@ test("round finalizer text opens the output and is dropped on a hard stop", asyn
   flushSink({ write: (chunk) => kept.push(chunk) }, false);
   assert.equal(kept.join(""), "result\n");
   resetSink();
+});
+
+test("a domain may name a path prefix on a shared host", () => {
+  const domains = ["google.com/maps", "maps.google.com"];
+  const at = (url) => siteMatches(new URL(url), domains);
+  assert.equal(at("https://www.google.com/maps/place/x"), true);
+  assert.equal(at("https://www.google.com/maps"), true);
+  assert.equal(at("https://maps.google.com/?q=x"), true);
+  // Search and other sites on the same host get no Maps hint.
+  assert.equal(at("https://www.google.com/search?q=maps"), false);
+  assert.equal(at("https://www.google.com/mapsx"), false);
+  assert.equal(at("https://mail.google.com/maps"), true);
+  assert.equal(at("https://notgoogle.com/maps"), false);
+
+  const manifest = (list) => ({
+    id: "maps",
+    version: "1.0.0",
+    domains: list,
+    commands: { search: { entry: "search.mjs", description: "Search." } },
+  });
+  assert.doesNotThrow(() => validateManifest(manifest(domains)));
+  assert.throws(
+    () => validateManifest(manifest(["google.com/"])),
+    /path prefix such as google\.com\/maps/,
+  );
+  assert.throws(() => validateManifest(manifest(["Google.com/maps"])));
 });

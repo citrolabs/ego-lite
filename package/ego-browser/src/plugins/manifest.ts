@@ -78,10 +78,14 @@ export function validateManifest(
     !Array.isArray(manifest.domains) ||
     manifest.domains.length === 0 ||
     manifest.domains.some(
-      (domain) => typeof domain !== "string" || !/^[a-z0-9.-]+$/.test(domain),
+      (domain) =>
+        typeof domain !== "string" ||
+        !/^[a-z0-9.-]+(?:\/[A-Za-z0-9._~-]+)*$/.test(domain),
     )
   ) {
-    fail("domains must be a non-empty array of lowercase hostnames");
+    fail(
+      "domains must be a non-empty array of lowercase hostnames, each optionally with a path prefix such as google.com/maps",
+    );
   }
   const api = manifest.engines?.egoPluginApi;
   if (api !== undefined && (!Number.isInteger(api) || api < 1)) {
@@ -179,23 +183,36 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(value);
 }
 
-/** True when `hostname` is one of `domains` or a subdomain of one. */
-export function hostMatches(hostname: string, domains: string[]): boolean {
-  const host = hostname.toLowerCase().replace(/\.$/, "");
-  return domains.some(
-    (domain) => host === domain || host.endsWith(`.${domain}`),
-  );
+/**
+ * True when the URL's host is a domain's host or a subdomain of it, and, for
+ * a domain with a path prefix (`google.com/maps`), its path is that prefix or
+ * below it. Sites such as Google Maps live under a path of a shared host,
+ * where a host-only domain would match every other site on it.
+ */
+export function siteMatches(
+  url: { hostname: string; pathname: string },
+  domains: string[],
+): boolean {
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  return domains.some((domain) => {
+    const slash = domain.indexOf("/");
+    const domainHost = slash === -1 ? domain : domain.slice(0, slash);
+    if (host !== domainHost && !host.endsWith(`.${domainHost}`)) return false;
+    if (slash === -1) return true;
+    const prefix = domain.slice(slash);
+    return url.pathname === prefix || url.pathname.startsWith(`${prefix}/`);
+  });
 }
 
-/** Hostname of a URL, or undefined for non-web URLs. */
-export function urlHostname(url: string | undefined): string | undefined {
+/** A web URL, or undefined for non-web or unparsable URLs. */
+export function webUrl(url: string | undefined): URL | undefined {
   if (!url) return undefined;
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return undefined;
     }
-    return parsed.hostname;
+    return parsed;
   } catch {
     return undefined;
   }
