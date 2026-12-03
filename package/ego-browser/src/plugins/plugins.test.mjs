@@ -27,6 +27,7 @@ import {
   requestPluginMaintenance,
   resetPluginMaintenanceRequest,
   scheduleBackgroundMaintenance,
+  windowsServerArgs,
 } from "../../dist/src/plugins/background.js";
 import {
   formatSchemaIssues,
@@ -2723,4 +2724,30 @@ test("an update that downloads while the plugin is removed does not reinstall it
   const [result] = await updatePlugin("acme.race");
   assert.equal(result.status, "skipped: removed or changed while downloading");
   assert.equal(readLock().plugins["acme.race"], undefined);
+});
+
+test("Windows maintenance connects only to an instance known to be this one", () => {
+  const version = "0.6.4.0";
+  const pipe = (suffix = "") => `mojo.citro.egolite.${version}${suffix}`;
+  // One instance running: it is the one that schedules maintenance.
+  assert.deepEqual(windowsServerArgs([pipe()], "egolite", version), []);
+  assert.deepEqual(windowsServerArgs([pipe(".e2e")], "egolite", version), [
+    "--ego-server-name=e2e",
+  ]);
+  // Several: the default instance's settings (plugin home, index) may not be
+  // this instance's, so none is chosen.
+  assert.equal(
+    windowsServerArgs([pipe(), pipe(".e2e")], "egolite", version),
+    undefined,
+  );
+  // Other products and versions do not count.
+  assert.deepEqual(
+    windowsServerArgs(
+      [pipe(), "mojo.citro.ego.0.6.4.0", "mojo.citro.egolite.0.6.3.9"],
+      "egolite",
+      version,
+    ),
+    [],
+  );
+  assert.equal(windowsServerArgs([], "egolite", version), undefined);
 });

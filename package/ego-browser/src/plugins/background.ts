@@ -235,24 +235,36 @@ async function hostLaunch(
   return { cli, globalArgs: name ? [`--ego-server-name=${name}`] : [] };
 }
 
-/**
- * Windows: the CLI services are named pipes mojo.<company>.<product>.<version>
- * with a ".<name>" suffix for a named instance. Prefer the default instance;
- * any instance will do, since every instance shares the plugin directory.
- */
 function windowsServer(version: string, exe: string): string[] | undefined {
   const product = /ego lite/i.test(exe) ? "egolite" : "ego";
+  return windowsServerArgs(readdirSync("\\\\.\\pipe\\"), product, version);
+}
+
+/**
+ * Windows: the CLI services are named pipes mojo.<company>.<product>.<version>
+ * with a ".<name>" suffix for a named instance. The maintenance script runs
+ * in the Node runtime of the instance it connects to, with that instance's
+ * plugin settings (EGO_BROWSER_PLUGIN_HOME, EGO_BROWSER_PLUGIN_INDEX), so it
+ * must be this instance. Unlike macOS, Windows does not tell this runtime
+ * its instance name, so connect only when one instance is running: with
+ * several, maintenance waits for a call that can run it in this process.
+ */
+export function windowsServerArgs(
+  pipes: string[],
+  product: string,
+  version: string,
+): string[] | undefined {
   const pattern = new RegExp(
     `^mojo\\.[^.]+\\.${product}\\.${version.replace(/\./g, "\\.")}(?:\\.(.+))?$`,
   );
-  const names: string[] = [];
-  for (const pipe of readdirSync("\\\\.\\pipe\\")) {
-    const match = pattern.exec(pipe);
-    if (!match) continue;
-    if (match[1] === undefined) return [];
-    if (SERVER_NAME.test(match[1])) names.push(match[1]);
-  }
-  return names.length > 0 ? [`--ego-server-name=${names[0]}`] : undefined;
+  const instances = pipes
+    .map((pipe) => pattern.exec(pipe))
+    .filter((match) => match !== null)
+    .map((match) => match[1]);
+  if (instances.length !== 1) return undefined;
+  const [name] = instances;
+  if (name === undefined) return [];
+  return SERVER_NAME.test(name) ? [`--ego-server-name=${name}`] : undefined;
 }
 
 async function browserVersion(
