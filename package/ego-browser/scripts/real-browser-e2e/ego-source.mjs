@@ -1,31 +1,61 @@
+// Every variable the suite sets in the shared SDK process.
+const SDK_ENV_NAMES = [
+  "EGO_BROWSER_STATE_DIR",
+  "EGO_BROWSER_PAGE_BUDGET",
+  // Set by the cases that shorten the CDP response timeout.
+  "EGO_BROWSER_RESPONSE_TIMEOUT_MS",
+  // Set by every case (auto update) and the site plugin cases.
+  "EGO_BROWSER_PLUGIN_AUTO_UPDATE",
+  "EGO_BROWSER_PLUGIN_HOME",
+  "EGO_BROWSER_PLUGIN_INDEX",
+];
+// Holds the values the suite found, as JSON, until the final reset.
+const SAVED_ENV = "EGO_BROWSER_E2E_SAVED_ENV";
+
 /**
- * A script that removes the suite's configuration from the SDK Node process.
+ * A script that puts the SDK Node process's configuration back as the suite
+ * found it.
  *
  * ego lite runs every `ego-browser nodejs` call in one long-lived Node
  * process, and a value a script writes to process.env stays there. Without
  * this, every later call on the machine, from any agent, would keep the
  * suite's three-Page budget, its short response timeout, and a state
- * directory that no longer exists.
+ * directory that no longer exists. Values the user had set, such as a plugin
+ * update opt-out, are restored rather than deleted.
  *
  * It runs once after the last case rather than at the end of each one: the
  * SDK still reads the state directory after a script returns, to report the
  * round status.
  */
 export function resetSdkEnvironmentSource() {
-  const names = [
-    "EGO_BROWSER_STATE_DIR",
-    "EGO_BROWSER_PAGE_BUDGET",
-    // Set by the cases that shorten the CDP response timeout.
-    "EGO_BROWSER_RESPONSE_TIMEOUT_MS",
-    // Set by every case (auto update) and the site plugin cases.
-    "EGO_BROWSER_PLUGIN_AUTO_UPDATE",
-    "EGO_BROWSER_PLUGIN_HOME",
-    "EGO_BROWSER_PLUGIN_INDEX",
-  ];
   return `
-    const names = ${JSON.stringify(names)};
-    for (const name of names) delete process.env[name];
+    const names = ${JSON.stringify(SDK_ENV_NAMES)};
+    let saved = {};
+    try {
+      saved = JSON.parse(process.env[${JSON.stringify(SAVED_ENV)}] || "{}");
+    } catch {}
+    for (const name of names) {
+      if (typeof saved[name] === "string") process.env[name] = saved[name];
+      else delete process.env[name];
+    }
+    delete process.env[${JSON.stringify(SAVED_ENV)}];
     cliLog(JSON.stringify({ sdkEnvironmentReset: names }));
+  `;
+}
+
+/**
+ * A statement that records the values the suite is about to override, once
+ * per run: later cases would otherwise record the suite's own values.
+ */
+function saveSdkEnvironmentSource() {
+  return `
+    if (process.env[${JSON.stringify(SAVED_ENV)}] === undefined) {
+      const saved = {};
+      for (const name of ${JSON.stringify(SDK_ENV_NAMES)}) {
+        if (process.env[name] !== undefined) saved[name] = process.env[name];
+      }
+      process.env[${JSON.stringify(SAVED_ENV)}] = JSON.stringify(saved);
+    }
   `;
 }
 
@@ -59,6 +89,7 @@ export function egoSource(body, context) {
     const metadataPath = ${JSON.stringify(metadataPath)};
     const keepTaskSpace = ${JSON.stringify(keepTaskSpace)};
     const pluginHome = ${JSON.stringify(pluginHome)};
+    ${saveSdkEnvironmentSource()}
 
     // Only the site plugin cases call this, so the other cases keep the
     // default plugin setup. The values stay in the shared process until the
