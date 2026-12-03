@@ -58,11 +58,14 @@ jobs:
           # The last reviewed commit is the one in the heading of the newest
           # review comment ("Codex Review · `<sha>`"). Only comments posted by
           # this workflow count: anyone can write a comment that looks like
-          # one, and a forged commit would hide code from the review.
+          # one, and a forged commit would hide code from the review. Read
+          # the heading only at its fixed line (the third, after the marker
+          # and a blank line): the review text below it is model output that
+          # may quote PR content, including a heading like this one.
           LAST=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
             --jq '.[] | select(.user.login == "github-actions[bot]")
                       | select(.body | startswith("<!-- codex-review -->"))
-                      | .body' \
+                      | .body | split("\n")[2] // ""' \
             | sed -n 's/^## 🤖 Codex Review · `\([0-9a-f]\{7,40\}\)`.*/\1/p' \
             | tail -n 1)
 
