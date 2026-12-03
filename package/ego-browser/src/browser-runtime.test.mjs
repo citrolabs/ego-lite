@@ -17,6 +17,7 @@ import {
   subscribePageEvents,
   responseTimeoutMs,
 } from "../dist/src/browser-runtime.js";
+import { runWithAbortSignal } from "../dist/src/plugin-hooks.js";
 
 test("browserCdp exposes a typed transport timeout", async () => {
   const previous = globalThis.ego;
@@ -1166,6 +1167,87 @@ test("an OOPIF document request can finish in its child session", async () => {
       networkActivity([mainSession]).inflight,
       0,
       "destroying a reattached OOPIF removes its migrated document request",
+    );
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("a cancelled plugin stops waiting for shared network tracking", async () => {
+  const previous = globalThis.ego;
+  let releaseNetworkEnable;
+  const methods = [];
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      methods.push([request.method, request.sessionId]);
+      let result = {};
+      if (request.method === "Target.attachToTarget") {
+        result = { sessionId: `session:${request.params.targetId}` };
+      } else if (request.method === "Target.getTargets") {
+        result = { targetInfos: [{ targetId: "page-main", type: "page" }] };
+      }
+      const respond = () => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      };
+      if (
+        request.method === "Network.enable" &&
+        request.sessionId === "session:frame-child"
+      ) {
+        // Held, like a Page whose pending navigation has not committed.
+        releaseNetworkEnable = respond;
+        return;
+      }
+      queueMicrotask(respond);
+    },
+  };
+  globalThis.ego = runtime;
+
+  try {
+    const mainSessionId = await ensureSession("page-main");
+    runtime.onCDPMessage(
+      JSON.stringify({
+        sessionId: mainSessionId,
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "session:frame-child",
+          targetInfo: {
+            targetId: "frame-child",
+            type: "iframe",
+            parentFrameId: "page-main",
+          },
+          waitingForDebugger: false,
+        },
+      }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(typeof releaseNetworkEnable, "function");
+
+    // A plugin waits with a long budget, then times out and is cancelled.
+    const controller = new AbortController();
+    const reason = new Error("plugin cancelled");
+    const waiting = runWithAbortSignal(controller.signal, () =>
+      ensureNetworkTracking(["session:frame-child"], 5_000),
+    );
+    const startedAt = performance.now();
+    setTimeout(() => controller.abort(reason), 10);
+    await assert.rejects(waiting, (error) => error === reason);
+    assert(
+      performance.now() - startedAt < 200,
+      "cancellation must end the wait, not the 5 s budget",
+    );
+
+    // The shared request keeps running and completes for later callers.
+    releaseNetworkEnable();
+    await ensureNetworkTracking(["session:frame-child"], 100);
+    assert.equal(
+      methods.filter(
+        ([method, sessionId]) =>
+          method === "Network.enable" && sessionId === "session:frame-child",
+      ).length,
+      1,
     );
   } finally {
     invalidateSession();

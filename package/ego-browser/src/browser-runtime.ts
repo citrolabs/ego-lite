@@ -1624,7 +1624,11 @@ function sharedSetupCommand(
   return waitForSharedCdpRequest(inflight, method, sessionId, timeoutMs);
 }
 
-/** Bound one caller's wait without cancelling the shared CDP request. */
+/**
+ * Bound one caller's wait without cancelling the shared CDP request. A
+ * cancelled site plugin also stops waiting: it may hold the native gate, and
+ * the request itself keeps running for the other callers.
+ */
 function waitForSharedCdpRequest(
   request: Promise<void>,
   method: string,
@@ -1632,7 +1636,7 @@ function waitForSharedCdpRequest(
   timeoutMs: number,
 ): Promise<void> {
   const callerTimeoutMs = Math.max(1, timeoutMs);
-  return new Promise((resolve, reject) => {
+  const wait = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       // Mirror rawCdp's timeout: name a dialog if one is what stalled it.
       const dialog = DIALOG_SAFE_METHOD(method)
@@ -1646,17 +1650,25 @@ function waitForSharedCdpRequest(
           : new CdpRequestTimeoutError(method, callerTimeoutMs, sessionId),
       );
     }, callerTimeoutMs);
+    const signal = ambientAbortSignal();
+    const stop = () => clearTimeout(timer);
+    signal?.addEventListener("abort", stop, { once: true });
+    const settle = () => {
+      stop();
+      signal?.removeEventListener("abort", stop);
+    };
     request.then(
       () => {
-        clearTimeout(timer);
+        settle();
         resolve();
       },
       (error) => {
-        clearTimeout(timer);
+        settle();
         reject(error);
       },
     );
   });
+  return abortableWait(wait);
 }
 
 function initializeAutoAttachedTarget(
