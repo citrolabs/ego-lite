@@ -2637,3 +2637,60 @@ test("every plugin helper is exported from the module, as in helperContext()", a
     assert.equal(typeof helpers[name], "function", `${name} is not exported`);
   }
 });
+
+test("validating arguments counts toward the timeout", async (t) => {
+  const box = sandbox(t);
+  const dir = join(box.home, "local", "bigargs");
+  writePlugin(dir, {
+    id: "bigargs",
+    version: "1.0.0",
+    body: `export default async () => { globalThis.__bigArgsRan = true; return { items: [], version: "1.0.0" }; };\n`,
+  });
+  const manifestPath = join(dir, "ego-plugin.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  manifest.commands.read.args = {
+    type: "object",
+    properties: {
+      rows: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: { name: { type: "string", minLength: 1 } },
+        },
+      },
+    },
+  };
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  const rows = Array.from({ length: 200_000 }, (_, i) => ({ name: `r${i}` }));
+  await assert.rejects(
+    runPluginCommand(page, task, "bigargs/read", { rows }, { timeout: 1 }),
+    { code: "TIMEOUT" },
+  );
+  assert.equal(globalThis.__bigArgsRan, undefined);
+});
+
+test("an update that downloads while the plugin is removed does not reinstall it", async (t) => {
+  const box = sandbox(t);
+  const source = join(box.root, "third", "acme.race");
+  writePlugin(source, { id: "acme.race", version: "1.0.0" });
+  let bundle = bundleFromDirectory(source);
+  let onRequest = () => {};
+  const server = createServer((request, response) => {
+    onRequest();
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify(bundle));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/acme.race.json`;
+  await installPlugin(url, { allowThirdParty: true });
+  assert.equal(readLock().plugins["acme.race"].version, "1.0.0");
+
+  writePlugin(source, { id: "acme.race", version: "1.0.1" });
+  bundle = bundleFromDirectory(source);
+  // Another round removes the plugin while this update downloads.
+  onRequest = () => removePlugin("acme.race");
+  const [result] = await updatePlugin("acme.race");
+  assert.equal(result.status, "skipped: removed or changed while downloading");
+  assert.equal(readLock().plugins["acme.race"], undefined);
+});

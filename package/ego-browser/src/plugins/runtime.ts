@@ -87,18 +87,16 @@ export async function runPluginCommand(
   try {
     const plugin = resolveForRun(id);
     notePluginUsed(page.spaceId, task.name, id);
-    // Synchronous work (scanning, hashing, waiting for the store lock) can
-    // use up the deadline; never start a command late.
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      throw new PluginError(
-        "TIMEOUT",
-        `did not finish within ${timeoutMs} ms`,
-        { plugin: `${id}/${command}` },
-      );
-    }
     try {
-      return await executeCommand(plugin, command, args, page, task, remaining);
+      return await executeCommand(
+        plugin,
+        command,
+        args,
+        page,
+        task,
+        timeoutMs,
+        deadline,
+      );
     } catch (error) {
       if (
         error instanceof PluginError &&
@@ -298,6 +296,8 @@ async function executeCommand(
   page: PageLike,
   task: TaskLike,
   timeoutMs: number,
+  /** Absolute; set before resolving, so all work before the command counts. */
+  deadline: number,
 ): Promise<unknown> {
   const { manifest } = plugin;
   const ref = `${manifest.id}/${commandName}`;
@@ -326,6 +326,14 @@ async function executeCommand(
     );
   }
 
+  // Synchronous work (scanning, hashing, waiting for the store lock,
+  // validating large arguments) can use up the deadline; never start a
+  // command late.
+  if (Date.now() >= deadline) {
+    throw new PluginError("TIMEOUT", `did not finish within ${timeoutMs} ms`, {
+      plugin: ref,
+    });
+  }
   if (plugin.source !== "local") markInstalledDirUsed(plugin.dir);
   const roundConsole = createRoundConsole();
   const controller = new AbortController();
@@ -364,8 +372,6 @@ async function executeCommand(
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let result: unknown;
-  // Absolute deadline, fixed before loading starts.
-  const startedBy = Date.now() + timeoutMs;
   const liveness: PluginRun = {
     signal: controller.signal,
     cancelled: false,
@@ -408,7 +414,7 @@ async function executeCommand(
             // Loading may finish after the timeout was reported; never start then.
             // Synchronous loading (copying, hashing a local plugin) runs
             // before the timer can fire; never start the command late.
-            if (controller.signal.aborted || Date.now() >= startedBy) {
+            if (controller.signal.aborted || Date.now() >= deadline) {
               throw cancelled();
             }
             return run(args, context);
@@ -425,7 +431,7 @@ async function executeCommand(
                 { plugin: ref },
               ),
             ),
-          timeoutMs,
+          Math.max(0, deadline - Date.now()),
         );
       }),
     ]);
@@ -437,7 +443,7 @@ async function executeCommand(
     // A command that blocked the event loop past its deadline (synchronous
     // work, or validating a huge result) settles before the timer could
     // fire: still report TIMEOUT.
-    if (Date.now() >= startedBy) {
+    if (Date.now() >= deadline) {
       throw new PluginError(
         "TIMEOUT",
         `did not finish within ${timeoutMs} ms; the page may still be changing`,

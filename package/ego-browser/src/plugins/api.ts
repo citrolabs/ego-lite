@@ -17,6 +17,7 @@ import {
   bundleFromOrigin,
   downloadOfficialBundle,
   installBundle,
+  installBundleIf,
   installFailure,
   loadOfficialCatalog,
   parseThirdPartyOrigin,
@@ -200,6 +201,13 @@ export async function installPlugin(
  * @param {string} [id] Plugin id; omit to update every installed plugin.
  * @returns {Promise<Array<{id:string,from?:string,to?:string,status:string}>>}
  */
+/**
+ * Another round removed or changed the plugin while its bundle downloaded;
+ * installing now would undo that.
+ */
+const CHANGED_WHILE_DOWNLOADING =
+  "skipped: removed or changed while downloading";
+
 export async function updatePlugin(id?: string) {
   await refreshOfficialIndex(INDEX_REFRESH_MS);
   const catalog = loadOfficialCatalog();
@@ -238,15 +246,16 @@ export async function updatePlugin(id?: string) {
           });
           continue;
         }
-        installBundle(
+        const installed = installBundleIf(
           await downloadOfficialBundle(step.version, INSTALL_TIMEOUT_MS),
           { source: "official" },
+          entry,
         );
         results.push({
           id: pluginId,
           from: entry.version,
-          to: step.version.version,
-          status: step.status,
+          to: installed ? step.version.version : undefined,
+          status: installed ? step.status : CHANGED_WHILE_DOWNLOADING,
         });
       } else {
         if (!entry.origin) {
@@ -269,15 +278,20 @@ export async function updatePlugin(id?: string) {
         // Keep the working installation when the new one cannot run here.
         const incompatible = apiIncompatibility(bundle.manifest);
         if (incompatible) throw new Error(incompatible);
-        const next = installBundle(bundle, {
-          source: "third-party",
-          origin: entry.origin,
-        });
+        const next = installBundleIf(
+          bundle,
+          { source: "third-party", origin: entry.origin },
+          entry,
+        );
         results.push({
           id: pluginId,
           from: entry.version,
-          to: next.version,
-          status: next.integrity === entry.integrity ? "up to date" : "updated",
+          to: next?.version,
+          status: !next
+            ? CHANGED_WHILE_DOWNLOADING
+            : next.integrity === entry.integrity
+              ? "up to date"
+              : "updated",
         });
       }
     } catch (error) {
