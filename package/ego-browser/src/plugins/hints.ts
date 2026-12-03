@@ -13,7 +13,12 @@ import {
   webUrl,
   type PluginManifest,
 } from "./manifest.js";
-import { pluginPaths, readJsonFile, writeJsonFile } from "./store.js";
+import {
+  pluginPaths,
+  readJsonFile,
+  withStoreLock,
+  writeJsonFile,
+} from "./store.js";
 import { knownPlugins } from "./catalog.js";
 import { runtimeInstanceId } from "../page-ledger.js";
 import { roundStatusPageUrl } from "../round-status.js";
@@ -107,7 +112,7 @@ export async function buildRoundHints(
   if (located.length === 0) return undefined;
 
   const plugins = hintable;
-  const seen = seenBefore;
+  const shown: SeenFile = {};
   const now = Date.now();
   const blocks: string[] = [];
   for (const { page, task, url } of located) {
@@ -117,16 +122,24 @@ export async function buildRoundHints(
     );
     const fresh = matches.filter((plugin) => {
       const key = seenKey(page.spaceId, task.name, plugin.id);
-      return !usedThisRound.has(key) && seen[key] === undefined;
+      return (
+        !usedThisRound.has(key) &&
+        seenBefore[key] === undefined &&
+        shown[key] === undefined
+      );
     });
     if (fresh.length === 0) continue;
     for (const plugin of fresh)
-      seen[seenKey(page.spaceId, task.name, plugin.id)] = now;
+      shown[seenKey(page.spaceId, task.name, plugin.id)] = now;
     blocks.push(
       formatHint(
         page.label,
         host,
         fresh.map((p) => p.manifest!),
+        siteFilter(
+          url,
+          fresh.map((p) => p.manifest!),
+        ),
       ),
     );
   }
@@ -137,7 +150,12 @@ export async function buildRoundHints(
     // the round's deadline is dropped and must be offered again next time.
     commit() {
       try {
-        writeJsonFile(seenPath, seen);
+        // Another round may have recorded hints since this one read the
+        // file; merge into the current file instead of overwriting it.
+        withStoreLock(() => {
+          const current = pruneSeen(readJsonFile<SeenFile>(seenPath) || {});
+          writeJsonFile(seenPath, { ...current, ...shown });
+        });
       } catch {
         // Without a writable home the hint may repeat; it still helps.
       }
@@ -145,10 +163,26 @@ export async function buildRoundHints(
   };
 }
 
+/**
+ * The plugins() filter that finds the hinted plugins again: the host, plus
+ * the path prefix when a plugin is scoped to one (google.com/maps).
+ */
+export function siteFilter(url: URL, manifests: PluginManifest[]): string {
+  for (const manifest of manifests) {
+    for (const domain of manifest.domains) {
+      const slash = domain.indexOf("/");
+      if (slash > 0 && siteMatches(url, [domain]))
+        return `${url.hostname}${domain.slice(slash)}`;
+    }
+  }
+  return url.hostname;
+}
+
 export function formatHint(
   label: string,
   host: string,
   manifests: PluginManifest[],
+  site = host,
 ): string {
   const lines: string[] = [];
   let shown = 0;
@@ -169,7 +203,7 @@ export function formatHint(
   return (
     `[ego-browser:plugins] Page ${label} is on ${host}. Site plugin ${ids} returns structured data without hand-written scraping; prefer it when it fits the task:\n` +
     `${lines.join("\n")}\n` +
-    `  plugins(${JSON.stringify(host)}) shows every command and argument${more}. On a plugin error, follow its "Next:" line.\n`
+    `  plugins(${JSON.stringify(site)}) shows every command and argument${more}. On a plugin error, follow its "Next:" line.\n`
   );
 }
 

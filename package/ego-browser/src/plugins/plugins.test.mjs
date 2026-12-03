@@ -63,6 +63,7 @@ import {
   notePageTouched,
   notePluginUsed,
   resetHints,
+  siteFilter,
 } from "../../dist/src/plugins/hints.js";
 import {
   bufferOutput,
@@ -2629,6 +2630,46 @@ test("a domain may name a path prefix on a shared host", () => {
     /path prefix such as google\.com\/maps/,
   );
   assert.throws(() => validateManifest(manifest(["Google.com/maps"])));
+
+  // The hint's plugins() call must find the plugin again.
+  const maps = manifest(domains);
+  const filter = siteFilter(new URL("https://www.google.com/maps/place/x"), [
+    maps,
+  ]);
+  assert.equal(filter, "www.google.com/maps");
+  assert.equal(siteMatches(new URL(`https://${filter}`), maps.domains), true);
+  assert.equal(
+    siteFilter(new URL("https://maps.google.com/?q=x"), [maps]),
+    "maps.google.com",
+  );
+});
+
+test("concurrent rounds keep each other's shown hints", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", {
+    id: "demo",
+    version: "1.0.0",
+    domains: ["example.com"],
+  });
+  await box.maintain();
+  const fakeTask = { name: "hint-race", cdp: async () => ({}) };
+  const url = async () => "https://example.com/";
+
+  // Both rounds read the history before either records its hint.
+  notePageTouched({ label: "p1", spaceId: 21, targetId: "A" }, fakeTask);
+  const first = await buildRoundHints(url);
+  resetHints();
+  notePageTouched({ label: "p1", spaceId: 22, targetId: "B" }, fakeTask);
+  const second = await buildRoundHints(url);
+  assert.ok(first && second);
+  first.commit();
+  second.commit();
+
+  const keys = Object.keys(
+    JSON.parse(readFileSync(join(box.home, "hints-seen.json"), "utf8")),
+  );
+  assert.equal(keys.filter((key) => key.includes("hint-race")).length, 2);
+  resetHints();
 });
 
 test("every plugin helper is exported from the module, as in helperContext()", async () => {
