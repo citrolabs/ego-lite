@@ -2558,14 +2558,15 @@ test("updatePlugin replaces a withdrawn version even with a lower one", async (t
   ]);
 });
 
-test("round finalizers append after the output and are dropped on a hard stop", async () => {
+test("round finalizer text opens the output and is dropped on a hard stop", async () => {
   resetSink();
   bufferOutput("result\n");
   registerRoundFinalizer(async () => ({ text: "hint" }));
   await runRoundFinalizers();
   const out = [];
   flushSink({ write: (chunk) => out.push(chunk) }, false);
-  assert.equal(out.join(""), "result\nhint\n");
+  // First, so a host that keeps only the start of long output still shows it.
+  assert.equal(out.join(""), "hint\nresult\n");
 
   resetSink();
   bufferOutput("result\n");
@@ -2576,7 +2577,7 @@ test("round finalizers append after the output and are dropped on a hard stop", 
   flushSink({ write: (chunk) => stopped.push(chunk) }, false);
   assert.equal(stopped.join(""), "stop here\n");
 
-  // A thrown round drops the trailer, so its finalizers do not run at all
+  // A thrown round drops the preface, so its finalizers do not run at all
   // (a hint would be recorded as shown although the agent never saw it).
   resetSink();
   let ran = false;

@@ -20,8 +20,7 @@ import { roundStatusPageUrl } from "../round-status.js";
 
 /**
  * Passive plugin discovery. When a round touched a Page on a site that has a
- * plugin, one short hint with the exact call is appended to that round's
- * output. The Agent learns about the plugin from the page it opened anyway, so
+ * plugin, one short hint with the exact call opens that round's output. The Agent learns about the plugin from the page it opened anyway, so
  * discovery costs no extra tool call. Each task space sees the hint for a
  * plugin once; `EGO_BROWSER_PLUGIN_HINTS=0` turns hints off.
  */

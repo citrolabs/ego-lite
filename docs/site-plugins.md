@@ -18,8 +18,10 @@ const { posts } = await page.runPlugin("x/timeline", {
 
 1. The Agent opens a page as usual.
 2. If a Page used in that round is on a site with a plugin, the round output
-   ends with an `[ego-browser:plugins]` hint showing the exact call and
-   result shape. Each task space sees the hint for a plugin once.
+   starts with an `[ego-browser:plugins]` hint showing the exact call and
+   result shape. Each task space sees the hint for a plugin once. The hint
+   comes first because Agent hosts cut long tool output and keep its start:
+   placed after a large snapshot, it was dropped before the Agent saw it.
 3. The Agent calls `page.runPlugin(...)` in its next round. Discovery
    therefore adds no tool call compared with working without plugins.
 

@@ -35,17 +35,19 @@ let finalizing = false;
 let hardStopsSuppressed = 0;
 let finalizers: RoundFinalizer[] = [];
 let finalizersRun: Promise<void> | null = null;
-let trailer: string[] = [];
+let preface: string[] = [];
 
 /**
  * Async work that runs once after the script settled and before output is
- * flushed, such as site plugin hints. It may return text to append after the
- * round's own output. A hard stop or a thrown script skips it.
+ * flushed, such as site plugin hints. It may return text, which is written
+ * before the round's own output: hosts that cut long tool output keep its
+ * start, so a hint after a large snapshot would never reach the Agent. A hard
+ * stop or a thrown script skips it.
  */
 export type RoundFinalizer = () => Promise<RoundFinalizerResult | undefined>;
 
 /**
- * Text to append, and an optional `commit` that runs only once the sink has
+ * Text to put before the round's output, and an optional `commit` that runs only once the sink has
  * accepted the text (a finalizer past its deadline is dropped and never
  * committed), for example to record a hint as shown.
  */
@@ -127,7 +129,7 @@ async function runFinalizer(finalizer: RoundFinalizer): Promise<void> {
       }),
     ]);
     if (result?.text) {
-      trailer.push(
+      preface.push(
         result.text.endsWith("\n") ? result.text : `${result.text}\n`,
       );
       result.commit?.();
@@ -163,16 +165,16 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
       );
     }
   } else {
+    if (!thrown) for (const chunk of preface) stream.write(chunk);
     for (const chunk of buffer) stream.write(chunk);
     const status = formatRoundStatus(pageNotices);
     if (status.remainingNotices.length > 0) {
       stream.write(formatPageNotices(status.remainingNotices));
     }
-    if (!thrown) for (const chunk of trailer) stream.write(chunk);
     if (status.line) stream.write(status.line);
   }
   buffer = [];
-  trailer = [];
+  preface = [];
 }
 
 /**
@@ -188,7 +190,7 @@ export async function finalizeRoundStatus({
   hardStopsSuppressed += 1;
   try {
     await refreshRoundStatus();
-    // A thrown round drops its trailer, so its finalizers (plugin hints,
+    // A thrown round drops its preface, so its finalizers (plugin hints,
     // which record what they showed) must not run.
     if (!thrown) await runRoundFinalizers();
   } finally {
@@ -203,7 +205,7 @@ export function resetSink(): void {
   flushed = false;
   finalizers = [];
   finalizersRun = null;
-  trailer = [];
+  preface = [];
   finalizing = false;
   resetPageNotices();
   resetRoundStatus();

@@ -283,7 +283,7 @@ is shown next to the Agent cursor.
 ### Site plugins
 
 Some sites have maintained plugins that return structured data. Open pages as
-usual; on such a site the output ends with an `[ego-browser:plugins]` hint
+usual; on such a site the output starts with an `[ego-browser:plugins]` hint
 showing the call, e.g. `await page.runPlugin('x/timeline', { user: 'nasa' })`.
 Prefer it to hand-written extraction. Plugin errors have a `Next:` line to
 follow. Install third-party plugins only when the user asks:
