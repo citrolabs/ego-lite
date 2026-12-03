@@ -42,10 +42,66 @@ jobs:
           # read-only mode, and a prompt injection in the PR could leak it.
           persist-credentials: false
 
+      - name: Choose review range
+        id: range
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # Review only what changed since the last review of this PR, so a
+          # PR pushed many times is not reviewed from scratch on every push.
+          # The last reviewed commit is the one in the heading of the newest
+          # review comment ("Codex Review · `<sha>`"). Only comments posted by
+          # this workflow count: anyone can write a comment that looks like
+          # one, and a forged commit would hide code from the review. Read
+          # the heading only at its fixed line (the third, after the marker
+          # and a blank line): the review text below it is model output that
+          # may quote PR content, including a heading like this one.
+          LAST=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]")
+                      | select(.body | startswith("<!-- codex-review -->"))
+                      | .body | split("\n")[2] // ""' \
+            | sed -n 's/^## 🤖 Codex Review · `\([0-9a-f]\{7,40\}\)`.*/\1/p' \
+            | tail -n 1)
+
+          FROM="$BASE_SHA"
+          MODE=full
+          if [ -n "$LAST" ] && LAST_SHA=$(git rev-parse --verify --quiet "$LAST^{commit}"); then
+            if [ "$LAST_SHA" = "$HEAD_SHA" ]; then
+              MODE=skip
+              echo "Commit ${HEAD_SHA:0:8} was already reviewed."
+            elif ! git merge-base --is-ancestor "$LAST_SHA" "$HEAD_SHA"; then
+              # Force-pushed: the reviewed commit is no longer in the branch.
+              echo "Last reviewed commit ${LAST_SHA:0:8} is not an ancestor of the head; reviewing the whole PR."
+            elif [ "$(git merge-base "$LAST_SHA" "$BASE_SHA")" != "$(git merge-base "$HEAD_SHA" "$BASE_SHA")" ]; then
+              # The base branch was merged in since: LAST..HEAD would also
+              # hold the base branch's own changes.
+              echo "The base branch was merged in since ${LAST_SHA:0:8}; reviewing the whole PR."
+            elif git diff --quiet "$LAST_SHA" "$HEAD_SHA"; then
+              MODE=skip
+              echo "No changes since ${LAST_SHA:0:8}."
+            else
+              FROM="$LAST_SHA"
+              MODE=incremental
+              echo "Reviewing the changes since ${LAST_SHA:0:8}."
+            fi
+          fi
+          {
+            echo "mode=$MODE"
+            echo "from=$FROM"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Restore trusted agent instruction files
+        if: steps.range.outputs.mode != 'skip'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FROM_SHA: ${{ steps.range.outputs.from }}
         run: |
           set -euo pipefail
 
@@ -86,10 +142,14 @@ jobs:
 
           # Short local refs for the prompt. Codex mistypes 40-char SHAs when
           # it copies them into commands, which wastes turns on git errors.
-          git tag -f codex-review-base "$BASE_SHA" >/dev/null
+          # codex-review-base is where the reviewed range starts: the PR base
+          # for a full review, the last reviewed commit for an incremental one.
+          git tag -f codex-review-pr-base "$BASE_SHA" >/dev/null
+          git tag -f codex-review-base "$FROM_SHA" >/dev/null
           git tag -f codex-review-head "$HEAD_SHA" >/dev/null
 
       - name: Stage Codex model catalog
+        if: steps.range.outputs.mode != 'skip'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MODEL: ${{ vars.CODEX_REVIEW_MODEL || 'openai/gpt-6.1-sol' }}
@@ -129,9 +189,11 @@ jobs:
           fi
 
       - name: Build review prompt
+        if: steps.range.outputs.mode != 'skip'
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          MODE: ${{ steps.range.outputs.mode }}
         run: |
           set -euo pipefail
 
@@ -140,13 +202,24 @@ jobs:
           printf '%s\n' "$PR_TITLE" > "$RUNNER_TEMP/pr-title.txt"
           printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.txt"
 
+          if [ "$MODE" = incremental ]; then
+            SCOPE="- This is an incremental review. The earlier commits of this PR were already reviewed;
+            review only the new changes: \`git diff codex-review-base...codex-review-head\`
+            (local tags for the last reviewed commit and the PR head; use them verbatim).
+            For context, the whole PR is \`git diff codex-review-pr-base...codex-review-head\`.
+            Read it only where you need it to judge the new changes, and do not report
+            findings in code these new changes do not touch."
+          else
+            SCOPE="- The scope of this change: \`git diff codex-review-base...codex-review-head\`
+            (local tags for the PR base and head commits; use them verbatim)."
+          fi
+
           cat > "$RUNNER_TEMP/review-prompt.md" <<EOF
           You are a code reviewer for this repository. Review the changes in this Pull Request.
 
           ## Context
           - The repository root is the current working directory. You may browse any file read-only.
-          - The scope of this change: \`git diff codex-review-base...codex-review-head\`
-            (local tags for the PR base and head commits; use them verbatim).
+          $SCOPE
           - The working tree was intentionally modified by CI before you started: the root
             \`AGENTS.md\` / \`CLAUDE.md\` were reset to the base commit and \`.codex/\` was removed.
             \`git status\` will therefore show deleted or modified files. That is expected. Do not
@@ -201,6 +274,7 @@ jobs:
           EOF
 
       - name: Run Codex review
+        if: steps.range.outputs.mode != 'skip'
         uses: openai/codex-action@v1.11
         with:
           # Custom gateway: responses-api-endpoint is the full Responses API URL for this action.
@@ -225,7 +299,10 @@ jobs:
           codex-args: '["-c", "model_catalog_json=\"${{ runner.temp }}/model-catalog.json\"", "-c", "web_search=\"disabled\""]'
 
       - name: Post review comment
+        if: steps.range.outputs.mode != 'skip'
         env:
+          MODE: ${{ steps.range.outputs.mode }}
+          FROM_SHA: ${{ steps.range.outputs.from }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -246,7 +323,14 @@ jobs:
             printf '%s\n\n' "$MARKER"
             echo "## 🤖 Codex Review · \`${HEAD_SHA:0:8}\`"
             echo
-            echo "<sub>$(date -u '+%Y-%m-%d %H:%M UTC') · generated automatically by \`openai/codex-action\`</sub>"
+            # The next run reads the reviewed commit back from the heading
+            # above (see "Choose review range"); keep its format.
+            if [ "$MODE" = incremental ]; then
+              SCOPE_NOTE=" · changes since \`${FROM_SHA:0:8}\`"
+            else
+              SCOPE_NOTE=" · whole PR"
+            fi
+            echo "<sub>$(date -u '+%Y-%m-%d %H:%M UTC')${SCOPE_NOTE} · generated automatically by \`openai/codex-action\`</sub>"
             echo
             cat "$RUNNER_TEMP/review.md"
           } > "$RUNNER_TEMP/comment.md"
