@@ -1,6 +1,7 @@
 import {
   ambientAbortSignal,
   onAmbientCleanup,
+  abortableWait,
   runAsSharedWork,
   throwIfAmbientAborted,
 } from "./plugin-hooks.js";
@@ -952,7 +953,7 @@ export async function ensureSession(
   defaultTargetId = targetId;
   const target = targetState(targetId);
   if (target.sessionInflight) {
-    return target.sessionInflight;
+    return abortableWait(target.sessionInflight);
   }
   // Shared by every caller that needs this session: start it as shared work,
   // so a cancelled plugin's cleanup cannot unref its timers.
@@ -983,7 +984,7 @@ export async function ensureSession(
       target.sessionInflight = null;
     }
   });
-  return target.sessionInflight;
+  return abortableWait(target.sessionInflight);
 }
 
 /**

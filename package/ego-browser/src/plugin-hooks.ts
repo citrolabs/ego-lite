@@ -97,6 +97,36 @@ export function abortableSleep(ms: number): Promise<void> {
   });
 }
 
+/**
+ * Wait for shared work (a session attachment other callers also await), but
+ * stop waiting when the code running now belongs to a site plugin that is
+ * cancelled meanwhile. The work itself continues for the other callers. The
+ * caller may hold the native gate while it waits, so without this a stalled
+ * attachment kept every task space's next action queued after TIMEOUT.
+ */
+export function abortableWait<T>(promise: Promise<T>): Promise<T> {
+  const signal = ambientAbort.getStore();
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 type AbortCleanup = () => unknown;
 const abortCleanups = new WeakMap<AbortSignal, Set<AbortCleanup>>();
 const cleanedUp = new WeakSet<AbortSignal>();

@@ -2835,3 +2835,51 @@ test("the runtime response timeout defaults to 15 s and honors a test override",
     else process.env.EGO_BROWSER_RESPONSE_TIMEOUT_MS = previous;
   }
 });
+
+test("a cancelled plugin stops waiting for a stalled session attachment others still share", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  const previous = globalThis.ego;
+  let releaseAttach;
+  const runtime = {
+    async listTabs() {
+      return { tabs: [{ targetId: "page-held", active: true }] };
+    },
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      const answer = (result) =>
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      if (request.method === "Target.attachToTarget") {
+        // Held until the test releases it, like a browser that stalls.
+        releaseAttach = () => answer({ sessionId: "held-session" });
+        return;
+      }
+      queueMicrotask(() => answer({}));
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    invalidateSession();
+    const controller = new AbortController();
+    const pluginWait = runWithAbortSignal(controller.signal, () =>
+      ensureSession("page-held", 10_000),
+    );
+    while (!releaseAttach) await new Promise((r) => setTimeout(r, 5));
+    const reason = new Error("plugin timed out");
+    const started = Date.now();
+    controller.abort(reason);
+    await assert.rejects(pluginWait, (error) => error === reason);
+    assert.ok(
+      Date.now() - started < 1_000,
+      "the cancelled caller stops at once",
+    );
+
+    // The attachment keeps running for everyone else.
+    const later = ensureSession("page-held", 10_000);
+    releaseAttach();
+    assert.equal(await later, "held-session");
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
