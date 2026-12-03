@@ -44,8 +44,9 @@ import {
  * the short-lived round process alive after it returns.
  */
 
-export const DEFAULT_OFFICIAL_INDEX_URL =
-  "https://raw.githubusercontent.com/citrolabs/ego-plugins/main/dist/index.json";
+// Published from citrolabs/ego-plugins by its Pages workflow; bundle paths in
+// the index resolve against this URL.
+export const DEFAULT_OFFICIAL_INDEX_URL = "https://plugins.ego.app/index.json";
 export const INDEX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /**
  * The SDK ships no copy of the official plugins, so a failed fetch is retried

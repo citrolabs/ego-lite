@@ -66,8 +66,9 @@ third-party plugin cannot use an official id.
 
 Official plugins are developed and released in
 [`citrolabs/ego-plugins`](https://github.com/citrolabs/ego-plugins): merging
-into its `main` publishes `dist/index.json` and the bundles, with no SDK
-release. The SDK ships no copy of them.
+into its `main` publishes the index and the bundles to
+`https://plugins.ego.app/index.json`, with no SDK release. The SDK ships no
+copy of them.
 
 Agent rounds never fetch the index or a bundle, so a fresh install runs as
 if there were no plugins until the first download finishes. Downloads happen
