@@ -1,4 +1,10 @@
 import { state } from "./state.js";
+import { markHardStop } from "./output-sink.js";
+import {
+  isQuietContext,
+  runLoudlySync,
+  runQuietlySync,
+} from "./quiet-context.js";
 import {
   buildEgoError,
   invokeEgo,
@@ -33,6 +39,18 @@ const FRAME_LIFECYCLE_LOST =
   /Frame with the given frameId is not found|No frame with given id found|No target with given id/i;
 const BROWSER_LEVEL = (method) =>
   method.startsWith("Target.") || method.startsWith("Browser.");
+// Events after which cached frame discovery may be stale.
+const FRAME_LIFECYCLE_EVENT = (method: string) =>
+  method === "Target.attachedToTarget" ||
+  method === "Target.detachedFromTarget" ||
+  method === "Target.targetCreated" ||
+  method === "Target.targetDestroyed" ||
+  method === "Target.targetCrashed" ||
+  method === "Target.targetInfoChanged" ||
+  method === "Page.frameAttached" ||
+  method === "Page.frameDetached" ||
+  method === "Page.frameStartedLoading" ||
+  method === "Page.frameNavigated";
 const OOPIF_AUTO_ATTACH_PARAMS = {
   autoAttach: true,
   waitForDebuggerOnStart: true,
@@ -59,6 +77,61 @@ const browserEventSubscribers = new Set<(event: any) => void>();
 const pageEventSubscribers = new Map<string, Set<(event: any) => void>>();
 const targetStates = new Map();
 const sessionTargets = new Map();
+// Frame discovery cache: ensureFrameSessions() is answered from here while no
+// target or frame event has arrived since the last full discovery. Every
+// attach/detach/create/destroy and frame lifecycle event bumps the epoch.
+// Page.frameStartedLoading is one of them so that a main-frame navigation
+// that has started but not committed drops the cache: the next discovery then
+// sends Page.getFrameTree itself and reports the suspended renderer as
+// EGO_PAGE_UNRESPONSIVE, instead of a later command timing out unmapped.
+let frameEpoch = 0;
+const frameSessionCache = new Map<
+  string,
+  { epoch: number; pageSessionId: string; sessions: Map<string, string> }
+>();
+
+/** Forget cached frame discovery; called for every frame or target change. */
+// Page targets created in this browser so far. A new tab (a popup, a new
+// Page, one the user opened) takes the foreground, so a Page acted on earlier
+// in the program must be activated again before its next input: a hidden tab
+// does not answer input or animation-frame waits.
+let pageTargetsCreated = 0;
+
+// Activations made outside the Page model (the compatibility `switchTab`
+// helper), which change the foreground tab without creating a target.
+let foregroundChanges = 0;
+
+export function foregroundEpoch(): number {
+  return pageTargetsCreated + foregroundChanges;
+}
+
+/** Record that something other than the Page model activated a tab. */
+export function noteForegroundChange(): void {
+  foregroundChanges += 1;
+}
+
+export function invalidateFrameDiscovery() {
+  frameEpoch += 1;
+  frameSessionCache.clear();
+}
+
+/** Current frame-discovery epoch (diagnostics and tests). */
+export function frameDiscoveryEpoch() {
+  return frameEpoch;
+}
+
+/**
+ * How many times the main document of a Page session's root target has
+ * navigated since the runtime started. Per-document page-side state (such as
+ * the file-input probe) is keyed on it, so a navigation invalidates it.
+ */
+export function documentEpoch(sessionId: string): number {
+  const targetId = sessionTargets.get(sessionId);
+  const root = targetId
+    ? targetStates.get(pageRootTargetId(targetId))
+    : undefined;
+  return root ? (root.documentEpoch ?? 0) : -1;
+}
 const childTargets = new Map<string, Set<string>>();
 const parentTargets = new Map<string, string>();
 let defaultTargetId = null;
@@ -224,6 +297,8 @@ export type FileChooserInterception = {
   ready: Promise<void>;
   event: Promise<FileChooserOpenedEvent>;
   peek(): FileChooserOpenedEvent | undefined;
+  /** False once the runtime dropped it: timer expiry, session loss, dispose. */
+  active(): boolean;
   dispose(reason?: Error): Promise<void>;
 };
 
@@ -256,6 +331,7 @@ function targetState(targetId) {
       lastNetworkActivityAt: state.now(),
       pendingDialog: null,
       fileChooserInterception: null,
+      documentEpoch: 0,
     };
     targetStates.set(targetId, target);
   }
@@ -263,6 +339,7 @@ function targetState(targetId) {
 }
 
 function registerSession(targetId, sessionId) {
+  invalidateFrameDiscovery();
   const target = targetState(targetId);
   if (target.sessionId === sessionId) {
     target.sessionAt = Date.now();
@@ -362,6 +439,7 @@ function unregisterTargetParent(targetId: string) {
 }
 
 function clearTargetSession(targetId, { remove = false } = {}) {
+  invalidateFrameDiscovery();
   const target = targetStates.get(targetId);
   if (!target) return;
   rejectFileChooserInterception(
@@ -391,6 +469,7 @@ function clearTargetSession(targetId, { remove = false } = {}) {
   target.ignoredFaviconRequestIds.clear();
   target.lastNetworkActivityAt = state.now();
   target.pendingDialog = null;
+  clearTimeout(target.fileChooserInterception?.timer);
   target.fileChooserInterception = null;
 }
 
@@ -515,6 +594,21 @@ export function subscribePageEvents(
   };
 }
 
+// Diagnostic tap on every outgoing CDP command (method, sessionId, params).
+// Scripts set it through `__egoBrowserTraceCdp(fn)` to count the round trips
+// an action costs; null turns it off.
+let cdpTracer:
+  | ((method: string, sessionId: string | undefined, params: unknown) => void)
+  | null = null;
+
+export function traceCdp(
+  tracer:
+    | ((method: string, sessionId: string | undefined, params: unknown) => void)
+    | null,
+) {
+  cdpTracer = typeof tracer === "function" ? tracer : null;
+}
+
 function rawCdp(
   method,
   params: any = {},
@@ -523,6 +617,13 @@ function rawCdp(
 ) {
   const runtime = browserEgo();
   bindRuntimeCallbacks(runtime);
+  if (cdpTracer) {
+    try {
+      cdpTracer(method, sessionId, params);
+    } catch {
+      // a broken tracer must not break the command
+    }
+  }
   const id = nextMessageId++;
   const payload = JSON.stringify({
     id,
@@ -547,9 +648,13 @@ function rawCdp(
           : new CdpRequestTimeoutError(method, timeoutMs, sessionId),
       );
     }, timeoutMs);
+    // Whether this request belongs to quiet work (see quiet-context): a
+    // refusal of it must not become a hard stop.
+    const quiet = isQuietContext();
     pending.set(id, {
       method,
       sessionId,
+      quiet,
       resolve: (response) => {
         clearTimeout(timer);
         resolve(response);
@@ -564,7 +669,7 @@ function rawCdp(
     } catch (error) {
       clearTimeout(timer);
       pending.delete(id);
-      reject(buildEgoError(error));
+      reject(buildEgoErrorFor(error, quiet));
     }
   });
 }
@@ -739,6 +844,15 @@ export async function ensureFrameSessions(
   const deadline = startedAt + Math.max(1, timeoutMs);
   const remaining = () => Math.max(1, deadline - state.now());
   const pageSessionId = await ensureSession(pageTargetId, remaining());
+  const cached = frameSessionCache.get(pageTargetId);
+  if (
+    cached &&
+    cached.epoch === frameEpoch &&
+    cached.pageSessionId === pageSessionId
+  ) {
+    return cached.sessions;
+  }
+  const discoveryEpoch = frameEpoch;
   let response;
   let frameTreeResponse;
   try {
@@ -928,6 +1042,15 @@ export async function ensureFrameSessions(
   sessions.parentFrameIds = new Map(
     [...sessions.keys()].map((frameId) => [frameId, parentFrameIdOf(frameId)]),
   );
+  if (discoveryEpoch === frameEpoch) {
+    // Nothing changed while the two snapshots were taken; later actions can
+    // reuse this map until a frame or target event invalidates it.
+    frameSessionCache.set(pageTargetId, {
+      epoch: frameEpoch,
+      pageSessionId,
+      sessions,
+    });
+  }
   return sessions;
 }
 
@@ -943,6 +1066,7 @@ export function invalidateSession(targetId = undefined) {
   childTargets.clear();
   parentTargets.clear();
   defaultTargetId = null;
+  invalidateFrameDiscovery();
   resetUserControlProbe();
 }
 
@@ -1076,7 +1200,11 @@ export async function pageNetworkSessions(
  */
 export function prepareFileChooser(
   sessionId: string,
-  { timeoutMs, cancel }: { timeoutMs: number; cancel: boolean },
+  {
+    timeoutMs,
+    cancel,
+    keepAlive = true,
+  }: { timeoutMs: number; cancel: boolean; keepAlive?: boolean },
 ): FileChooserInterception {
   const targetId = sessionTargets.get(sessionId);
   const target = targetId ? targetStates.get(targetId) : undefined;
@@ -1120,6 +1248,9 @@ export function prepareFileChooser(
     peek() {
       return observed;
     },
+    active() {
+      return target.fileChooserInterception === interception;
+    },
     async dispose(reason?: Error) {
       if (target.fileChooserInterception !== interception) return;
       target.fileChooserInterception = null;
@@ -1153,6 +1284,7 @@ export function prepareFileChooser(
         const error: any = new Error(
           `page.waitForFileChooser timed out after ${timeoutMs}ms`,
         );
+        interception.timer = undefined;
         error.code = "EGO_FILE_CHOOSER_TIMEOUT";
         if (target.fileChooserInterception === interception) {
           target.fileChooserInterception = null;
@@ -1164,6 +1296,10 @@ export function prepareFileChooser(
           ).catch(() => {});
         }
       }, timeoutMs);
+      // A program-wide safety guard must not keep the Node event loop alive:
+      // the direct CLI releases it from `beforeExit`, which only fires once
+      // the loop has drained.
+      if (!keepAlive) interception.timer.unref?.();
     })
     .catch((error) => {
       if (target.fileChooserInterception === interception) {
@@ -1535,12 +1671,21 @@ function recordNetworkEvent(targetId: string, target, data): void {
 // calls may do so on newer ego lite builds.
 function handleSendError(message, error_code) {
   if (pending.size === 0) return;
+  // The callback names no request. When everything waiting is quiet work,
+  // the refusal is that work's and no program's hard stop.
+  const quiet = [...pending.values()].every((entry) => entry.quiet);
 
   if (error_code !== "EGO_TASK_SPACE_USER_IN_CONTROL") {
-    rejectAllPending(buildEgoError({ error: message, error_code }));
+    rejectAllPending(buildEgoErrorFor({ error: message, error_code }, quiet));
     return;
   }
   if (userControlProbeState === "stopped" && userControlStopError) {
+    // The cached error may have been built for quiet work; a program that
+    // runs into it now is stopped by it all the same.
+    if (!quiet) {
+      const { message: stopMessage } = userControlStopError;
+      runLoudlySync(() => markHardStop(stopMessage));
+    }
     rejectAllPending(userControlStopError);
     return;
   }
@@ -1548,18 +1693,19 @@ function handleSendError(message, error_code) {
 
   userControlProbeState = "probing";
   const generation = ++userControlProbeGeneration;
-  void probeUserControlReason(message, error_code, generation);
+  void probeUserControlReason(message, error_code, generation, quiet);
 }
 
 async function probeUserControlReason(
   message: string,
   error_code: string,
   generation: number,
+  quiet = false,
 ): Promise<void> {
   const fallback = { error: message, error_code };
   const runtime = browserEgo();
   if (typeof runtime.setAgentTaskState !== "function") {
-    stopForUserControl(fallback, generation);
+    stopForUserControl(fallback, generation, quiet);
     return;
   }
 
@@ -1567,11 +1713,11 @@ async function probeUserControlReason(
     const result = await runtime.setAgentTaskState("Waiting for the user");
     if (generation !== userControlProbeGeneration) return;
     if (isEgoUserControlError(result)) {
-      stopForUserControl(result, generation);
+      stopForUserControl(result, generation, quiet);
       return;
     }
     if (result && typeof result === "object" && "error" in result) {
-      stopForUserControl(fallback, generation);
+      stopForUserControl(fallback, generation, quiet);
       return;
     }
 
@@ -1585,15 +1731,31 @@ async function probeUserControlReason(
     stopForUserControl(
       isEgoUserControlError(error) ? error : fallback,
       generation,
+      quiet,
     );
   }
 }
 
-function stopForUserControl(errorLike: unknown, generation: number): void {
+function stopForUserControl(
+  errorLike: unknown,
+  generation: number,
+  quiet = false,
+): void {
   if (generation !== userControlProbeGeneration) return;
-  userControlStopError = buildEgoError(errorLike);
+  // Judged again now: commands of a program may have joined the pending
+  // set while the probe ran, and the stop is theirs too.
+  const stillQuiet =
+    quiet && [...pending.values()].every((entry) => entry.quiet);
+  userControlStopError = buildEgoErrorFor(errorLike, stillQuiet);
   userControlProbeState = "stopped";
   rejectAllPending(userControlStopError);
+}
+
+/** Build an ego error; for quiet work it is not recorded as a hard stop. */
+function buildEgoErrorFor(error: unknown, quiet: boolean) {
+  return quiet
+    ? runQuietlySync(() => buildEgoError(error))
+    : runLoudlySync(() => buildEgoError(error));
 }
 
 function rejectAllPending(error: Error): void {
@@ -1705,6 +1867,23 @@ function handleMessage(message) {
   const sessionId = data.sessionId;
   const targetId = sessionId ? sessionTargets.get(sessionId) : undefined;
   const target = targetId ? targetStates.get(targetId) : undefined;
+  if (typeof data.method === "string" && FRAME_LIFECYCLE_EVENT(data.method)) {
+    invalidateFrameDiscovery();
+  }
+  if (
+    data.method === "Target.targetCreated" &&
+    data.params?.targetInfo?.type === "page"
+  ) {
+    pageTargetsCreated += 1;
+  }
+  if (
+    data.method === "Page.frameNavigated" &&
+    target &&
+    !data.params?.frame?.parentId
+  ) {
+    const root = targetStates.get(pageRootTargetId(targetId));
+    if (root) root.documentEpoch = (root.documentEpoch ?? 0) + 1;
+  }
   if (target && typeof data.method === "string") {
     recordNetworkEvent(targetId, target, data);
   }

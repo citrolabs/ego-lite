@@ -59,6 +59,8 @@ const REFRESH_TIMEOUT_MS = 1_500;
  */
 const REUSE_HINT_PAGE_COUNT = 5;
 
+let statusGeneration = 0;
+const activeRefreshes = new Set<AbortController>();
 const touched = new Map<number, TouchedSpace>();
 const statuses = new Map<number, RoundSpaceStatus>();
 /** A failed final check freezes the status and explains why it is unknown. */
@@ -129,10 +131,16 @@ export async function refreshRoundStatus(
     return space.refresh && (state === undefined || state === "ready");
   });
   if (pending.length === 0) return;
+  // A host that keeps the context alive may reset the status for the next
+  // round while this refresh is still waiting; its answers then belong to a
+  // round that is over and must not be written into the new one.
+  const generation = statusGeneration;
   const deadline = Date.now() + timeoutMs;
   for (const [spaceId, space] of pending) {
+    if (generation !== statusGeneration) return;
     const remaining = deadline - Date.now();
     const controller = new AbortController();
+    activeRefreshes.add(controller);
     // An exhausted shared deadline also means no more time to check this space.
     let status: RoundSpaceStatus | undefined;
     let checkFailed = false;
@@ -145,6 +153,11 @@ export async function refreshRoundStatus(
       } catch {
         checkFailed = true;
       }
+    }
+    activeRefreshes.delete(controller);
+    if (generation !== statusGeneration) {
+      controller.abort();
+      return;
     }
     if (!status) {
       controller.abort();
@@ -206,6 +219,12 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
 
 /** Clear round state. Real runs get a new process; tests can reuse one. */
 export function resetRoundStatus(): void {
+  statusGeneration += 1;
+  // A refresher still reading a space checks its signal before every write
+  // (status, Page notices, ledger); aborting stops it before it reaches the
+  // round that starts now.
+  for (const controller of activeRefreshes) controller.abort();
+  activeRefreshes.clear();
   touched.clear();
   statuses.clear();
   refreshFailures.clear();

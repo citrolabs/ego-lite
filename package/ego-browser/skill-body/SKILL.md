@@ -11,10 +11,27 @@ date: "2026-11-29"
   continue it.
 - **Task space (TaskSpace)**: holds the tabs for one user goal.
 - **Page**: a tab in a task space, referred to by a label such as `p1` or `p2`.
+<!-- mode: direct -->
+
 - **Round**: one run of a JavaScript script through `ego-browser nodejs`. The
   script runs in Node.js and can also call the browser APIs in this guide
   directly. It does not run in the shell's working directory, so use absolute
   paths for every file.
+
+<!-- /mode -->
+
+<!-- mode: ego-run -->
+
+- **Round**: one run of a JavaScript script through `ego-run --session <id>`,
+  with one session id per user goal (lowercase letters, digits, dashes). The
+  script runs in Node.js and can also call the browser APIs in this guide
+  directly. It does not run in the shell's working directory, so use absolute
+  paths for every file. Scripts of one session share one Node.js context and
+  run one at a time. The user starts the daemon once with
+  `ego-run daemon start --detach`; on `EGO_RUN_DAEMON_UNAVAILABLE` ask them to,
+  never start it yourself.
+
+<!-- /mode -->
 
 ## Rules
 
@@ -54,6 +71,8 @@ shell.
 
 <!-- /platform -->
 
+<!-- mode: direct -->
+
 ```bash
 ego-browser nodejs <<'EOF'
 const task = await taskSpace("inspect example page");
@@ -64,8 +83,26 @@ console.log(await page.snapshot());
 EOF
 ```
 
+<!-- /mode -->
+
+<!-- mode: ego-run -->
+
+```bash
+ego-run --session inspect-example <<'EOF'
+const task = await taskSpace("inspect example page");
+const page = task.page("p1");
+await page.goto("https://example.com");
+
+console.log(await page.snapshot());
+EOF
+```
+
+<!-- /mode -->
+
 `taskSpace()` gets the space, and a new space comes with Page `p1`; navigate
 that Page instead of opening another.
+
+<!-- mode: direct -->
 
 When the output shows the goal is done, start a new round, get the space by the
 same name, and finish it:
@@ -77,12 +114,27 @@ await task.finish({ keep: [] });
 EOF
 ```
 
+<!-- /mode -->
+
+<!-- mode: ego-run -->
+
+When the output shows the goal is done, start a new round and finish the space;
+`task` is still defined:
+
+```bash
+ego-run --session inspect-example -e 'await task.finish({ keep: [] })'
+```
+
+<!-- /mode -->
+
 <!-- platform: windows -->
 
 ### PowerShell
 
 PowerShell has no heredoc. Save the whole script as a UTF-8 `.mjs` file with
 your file tool, then run:
+
+<!-- mode: direct -->
 
 ```powershell
 ego-browser nodejs -e "await import('file:///C:/Users/<name>/ego/task.mjs')"
@@ -94,7 +146,24 @@ the file, not in `-e`. PowerShell 5.1 strips double quotes from arguments, so
 never pass `-e` a multi-line script or one with double quotes. For input and
 encoding problems, see "Script input and runtime".
 
+<!-- /mode -->
+
+<!-- mode: ego-run -->
+
+```powershell
+ego-run --session <id> --file C:/Users/<name>/ego/task.mjs
+```
+
+Put the whole task in the file, and keep non-ASCII text such as Chinese in it,
+not in `-e`. PowerShell 5.1 strips double quotes from arguments, so never pass
+`-e` a multi-line script or one with double quotes. For input and encoding
+problems, see "Script input and runtime".
+
+<!-- /mode -->
+
 ### cmd
+
+<!-- mode: direct -->
 
 cmd has no heredoc either, but it can read from a file:
 
@@ -102,10 +171,36 @@ cmd has no heredoc either, but it can read from a file:
 ego-browser nodejs < C:\Users\<name>\ego\task.mjs
 ```
 
+<!-- /mode -->
+
+<!-- mode: ego-run -->
+
+cmd has no heredoc either; pass the same file:
+
+```bat
+ego-run --session <id> --file C:\Users\<name>\ego\task.mjs
+```
+
+<!-- /mode -->
+
 ### Script files for later rounds
 
+<!-- mode: direct -->
+
 Write a new complete script for each round, such as `round-01.mjs` and
-`round-02.mjs`; editing the previous round's file reruns its old steps. Keep one
+`round-02.mjs`; editing the previous round's file reruns its old steps.
+
+<!-- /mode -->
+
+<!-- mode: ego-run -->
+
+Write a new file for each round, such as `round-01.mjs` and `round-02.mjs`,
+holding only that round's steps; editing the previous round's file reruns its
+old steps.
+
+<!-- /mode -->
+
+Keep one
 goal's files in a new directory named after the goal and time, such as
 `C:/Users/<name>/ego/laptop-prices-20260922-1405/`, and run only files written
 in the current conversation.
@@ -116,10 +211,27 @@ in the current conversation.
 
 ### Later rounds
 
+<!-- mode: direct -->
+
 JavaScript variables are lost between rounds, but the space, its tabs, and Page
 labels remain. Later rounds must use the exact name the space was created with,
 or they create a duplicate. This example assumes the space is named `"trip"` and
 the previous round's snapshot showed a sign-in form:
+
+<!-- /mode -->
+
+<!-- mode: ego-run -->
+
+Top-level variables, functions, and Page handles stay defined in later rounds of
+the session, so a round may use `task` and `page` directly. A round that passes
+its deadline (`--timeout-ms`, default 60000, max 180000) rebuilds the session:
+`ego-run` prints `[ego-run] session ... was rebuilt`, the variables are gone,
+and the space, its tabs, and Page labels remain. Then get the space again by the
+exact name it was created with, or you create a duplicate. This example assumes
+the space is named `"trip"` and the previous round's snapshot showed a sign-in
+form:
+
+<!-- /mode -->
 
 ```js
 const task = await taskSpace("trip");
@@ -496,10 +608,24 @@ installation or connection problems, read `references/install.md` in the
 ego-browser Skill directory and follow the instructions for your operating
 system.
 
+<!-- mode: direct -->
+
 - **The sandbox rejects heredoc.** Use `ego-browser nodejs -e '<code>'` instead.
   Wrap the code in single quotes and use double quotes for JavaScript strings;
   if the code itself contains single quotes, escape them the way your shell
   requires.
+
+<!-- /mode -->
+
+<!-- mode: ego-run -->
+
+- **The sandbox rejects heredoc.** Use `ego-run --session <id> -e '<code>'` or
+  `--file <absolute path>` instead. Wrap the code in single quotes and use
+  double quotes for JavaScript strings; if the code itself contains single
+  quotes, escape them the way your shell requires.
+
+<!-- /mode -->
+
 - **The script cannot read environment variables.** It does not inherit the
   shell's environment variables; write each input into the script instead of
   reading `process.env`. The script is an ES module; load built-in modules with

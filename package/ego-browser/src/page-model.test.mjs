@@ -25,6 +25,9 @@ import {
 } from "../dist/src/output-sink.js";
 import { refreshRoundStatus } from "../dist/src/round-status.js";
 import {
+  beginProgram,
+  endProgram,
+  releaseProgramInterceptions,
   captureTaskSpaceUserBoundary,
   createTaskSpaceHandle,
   initializeTaskSpaceHandle,
@@ -38,9 +41,13 @@ import {
 
 async function withFixture(fn) {
   const rootDir = await mkdtemp(join(tmpdir(), "ego-page-model-test-"));
+  // Each fixture is one agent program: once-per-program state (activation,
+  // the file chooser guard, the file-input probe) must not leak between tests.
+  beginProgram();
   try {
     return await fn(createFixture(rootDir));
   } finally {
+    await endProgram();
     await rm(rootDir, { recursive: true, force: true });
   }
 }
@@ -55,7 +62,10 @@ function createFixture(rootDir) {
   let fileChooserOnNextClick = null;
   let activeFileChooserWaiter = null;
   let systemFileChooserOpened = false;
+  const documentEpochs = new Map();
   let timeoutNextMouseDispatch = false;
+  let delayNextMouseMoveMs = 0;
+  let mouseMovesCompleted = 0;
   let loseSessionOnNextMouseRelease = false;
   let loseFrameOnNextResolution = null;
   let dialogOnNextClick = null;
@@ -103,7 +113,14 @@ function createFixture(rootDir) {
   let domActivity = null;
   let fileInputClicked = false;
 
+  let pageTargetsCreated = 0;
   function dispatchBrowserEvent(event) {
+    if (
+      event.method === "Target.targetCreated" &&
+      event.params?.targetInfo?.type === "page"
+    ) {
+      pageTargetsCreated += 1;
+    }
     for (const listener of [...browserEventListeners]) listener(event);
   }
 
@@ -176,11 +193,16 @@ function createFixture(rootDir) {
         };
       if (method === "Page.navigate") {
         const targetId = targetForSession(sessionId);
+        documentEpochs.set(sessionId, (documentEpochs.get(sessionId) ?? 0) + 1);
         tabs.get(targetId).url = params.url;
         tabs.get(targetId).title = params.url;
         return { frameId: "frame-1" };
       }
       if (method === "Runtime.evaluate") {
+        if (params.expression.includes("__egoBrowserFileInputProbeRestore")) {
+          calls.push(["fileInputProbeRestore", sessionId]);
+          return { result: { type: "boolean", value: true } };
+        }
         if (params.expression.includes("__egoBrowserFileInputProbe")) {
           const reading = params.expression.includes("probe.seen === true");
           calls.push([
@@ -688,6 +710,14 @@ function createFixture(rootDir) {
           timeoutNextMouseDispatch = false;
           throw new Error("CDP request timed out: Input.dispatchMouseEvent");
         }
+        if (params.type === "mouseMoved") {
+          if (delayNextMouseMoveMs) {
+            const delay = delayNextMouseMoveMs;
+            delayNextMouseMoveMs = 0;
+            await new Promise((resolve) => setTimeout(resolve, delay));
+          }
+          mouseMovesCompleted += 1;
+        }
         if (params.type === "mouseReleased") {
           if (loseSessionOnNextMouseRelease) {
             loseSessionOnNextMouseRelease = false;
@@ -776,8 +806,18 @@ function createFixture(rootDir) {
     pendingDialog(sessionId) {
       return pendingDialogs.get(sessionId) || null;
     },
-    prepareFileChooser(sessionId, { timeoutMs, cancel }) {
-      calls.push(["prepareFileChooser", sessionId, { timeoutMs, cancel }]);
+    // Main-document navigation count per session, like browser-runtime's.
+    documentEpoch(sessionId) {
+      return documentEpochs.get(sessionId) ?? 0;
+    },
+    prepareFileChooser(sessionId, { timeoutMs, cancel, keepAlive }) {
+      calls.push([
+        "prepareFileChooser",
+        sessionId,
+        keepAlive === undefined
+          ? { timeoutMs, cancel }
+          : { timeoutMs, cancel, keepAlive },
+      ]);
       let observed;
       let resolveEvent;
       let rejectEvent;
@@ -789,6 +829,7 @@ function createFixture(rootDir) {
         ready: Promise.resolve(),
         event,
         peek: () => observed,
+        active: () => activeFileChooserWaiter === waiter,
         emit(value) {
           observed = value;
           resolveEvent(value);
@@ -855,6 +896,7 @@ function createFixture(rootDir) {
       browserEventListeners.add(listener);
       return () => browserEventListeners.delete(listener);
     },
+    foregroundEpoch: () => pageTargetsCreated,
     now: () => nowMs,
     sleep: async (ms) => {
       sleepDurations.push(ms);
@@ -904,6 +946,14 @@ function createFixture(rootDir) {
       };
     },
     systemFileChooserOpened: () => systemFileChooserOpened,
+    /** Simulate the runtime dropping the guard (timer expiry, session loss). */
+    expireFileChooserGuard() {
+      activeFileChooserWaiter = null;
+    },
+    delayNextMouseMove(ms) {
+      delayNextMouseMoveMs = ms;
+    },
+    mouseMovesCompleted: () => mouseMovesCompleted,
     timeoutNextMouseDispatch() {
       timeoutNextMouseDispatch = true;
     },
@@ -1027,9 +1077,7 @@ function createFixture(rootDir) {
       pageEvents.set(sessionId, events);
     },
     emitBrowserEvent(method, params = {}) {
-      for (const listener of [...browserEventListeners]) {
-        listener({ method, params });
-      }
+      dispatchBrowserEvent({ method, params });
     },
   };
 }
@@ -6148,7 +6196,347 @@ test("unhandled file choosers are cancelled before a system dialog appears", asy
       ([kind]) => kind === "prepareFileChooser",
     );
     assert.equal(prepared[2].cancel, true);
+    assert.equal(
+      prepared[2].keepAlive,
+      false,
+      "the program-wide guard must not hold the process open after the script ends",
+    );
     assert.equal(fixture.systemFileChooserOpened(), false);
+  });
+});
+
+test("a file chooser guard the runtime dropped is re-armed by the next action", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload-guard");
+    const prepared = () =>
+      fixture.calls.filter(([kind]) => kind === "prepareFileChooser").length;
+
+    await page.click("#open-upload");
+    await page.click("#open-upload");
+    assert.equal(prepared(), 1, "one program-wide guard covers both clicks");
+
+    fixture.expireFileChooserGuard();
+    await page.click("#open-upload");
+    assert.equal(prepared(), 2, "an inactive guard is replaced, not reused");
+
+    fixture.openFileChooserOnNextClick();
+    await assert.rejects(
+      () => page.click("#open-upload"),
+      (error) => error.code === "EGO_FILE_CHOOSER_OPENED",
+    );
+    assert.equal(fixture.systemFileChooserOpened(), false);
+  });
+});
+
+test("handles print as one line instead of their whole object", async () => {
+  const { inspect } = await import("node:util");
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/inspect");
+    assert.equal(
+      inspect(page),
+      `Page { label: ${JSON.stringify(page.label)}, spaceId: ${page.spaceId} }`,
+    );
+    assert.equal(
+      inspect(task),
+      `TaskSpace { spaceId: ${task.spaceId}, name: ${JSON.stringify(task.name)} }`,
+    );
+    assert.doesNotMatch(inspect({ page, task }), /PageMouse|keyboard/);
+    // JSON output is unchanged: tools that serialize a space still get its fields.
+    assert.equal(JSON.parse(JSON.stringify(task)).name, task.name);
+  });
+});
+
+test("handOff and finish release the program's interceptions before giving the space up", async () => {
+  for (const giveUp of ["handOff", "finish"]) {
+    await withFixture(async (fixture) => {
+      const order = [];
+      const task = taskForRound(fixture, "round-a", {
+        async handOffTaskSpace() {
+          order.push("handOff");
+        },
+        async completeTaskSpace() {
+          order.push("finish");
+        },
+      });
+      const page = await openTestPage(
+        task,
+        "https://example.test/upload-guard",
+      );
+      await page.click("#open-upload");
+      const disposed = () =>
+        fixture.calls.filter(([kind]) => kind === "disposeFileChooser").length;
+      assert.equal(disposed(), 0);
+      if (giveUp === "handOff") {
+        const before = fixture.calls.length;
+        await task.handOff();
+        assert.equal(disposed(), 1);
+        assert.deepEqual(order, ["handOff"]);
+        assert.ok(
+          fixture.calls
+            .slice(before)
+            .some(([kind]) => kind === "disposeFileChooser"),
+        );
+      } else {
+        await task.finish({ keep: "all" });
+        assert.equal(disposed(), 1, "released before the space was given up");
+      }
+      assert.equal(
+        fixture.calls.filter(([kind]) => kind === "fileInputProbeRestore")
+          .length,
+        1,
+      );
+    });
+  }
+});
+
+test("repeated handles of one space share a single browser-event subscription", async () => {
+  await withFixture(async (fixture) => {
+    let active = 0;
+    let subscribed = 0;
+    const overrides = {
+      subscribeBrowserEvents() {
+        active += 1;
+        subscribed += 1;
+        return () => {
+          active -= 1;
+        };
+      },
+    };
+    for (const round of ["round-a", "round-b", "round-c"]) {
+      const task = taskForRound(fixture, round, overrides);
+      await initializeTaskSpaceHandle(task);
+    }
+    assert.equal(subscribed, 3, "each handle subscribed");
+    assert.equal(active, 1, "an earlier handle's listener is replaced");
+  });
+});
+
+test("an evaluation or any raw CDP command drops the cached activation", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/first");
+    const activations = () =>
+      fixture.calls.filter(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Target.activateTarget" &&
+          params.targetId === "target-1",
+      ).length;
+    await page.snapshot();
+    await page.evaluate("1 + 1");
+    let before = activations();
+    await page.snapshot();
+    assert.equal(activations(), before + 1, "after page.evaluate");
+
+    await page.cdp("Runtime.evaluate", { expression: "1" });
+    before = activations();
+    await page.snapshot();
+    assert.equal(activations(), before + 1, "after a raw Runtime.evaluate");
+
+    before = activations();
+    await page.snapshot();
+    assert.equal(activations(), before, "observations still share one");
+  });
+});
+
+test("raw CDP input drops the cached activation like the input helpers", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/first");
+    const activations = () =>
+      fixture.calls.filter(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Target.activateTarget" &&
+          params.targetId === "target-1",
+      ).length;
+    await page.snapshot();
+    await page.cdp("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: 1,
+      y: 1,
+    });
+    const before = activations();
+    await page.snapshot();
+    assert.equal(activations(), before + 1);
+  });
+});
+
+test("a new program arms its guard only after the previous scope was torn down", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload-guard");
+    await page.click("#open-upload");
+    const kinds = () =>
+      fixture.calls
+        .map(([kind]) => kind)
+        .filter(
+          (kind) =>
+            kind === "prepareFileChooser" || kind === "disposeFileChooser",
+        );
+    assert.deepEqual(kinds(), ["prepareFileChooser"]);
+
+    // The host starts the next program without waiting for teardown.
+    beginProgram();
+    await page.click("#open-upload");
+    assert.deepEqual(
+      kinds(),
+      ["prepareFileChooser", "disposeFileChooser", "prepareFileChooser"],
+      "the old interception is disabled before the new one is armed",
+    );
+  });
+});
+
+test("releaseProgramInterceptions disposes guards and probes and keeps the program open", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload-guard");
+    const count = (kind) => fixture.calls.filter(([k]) => k === kind).length;
+
+    assert.equal(releaseProgramInterceptions(), null, "nothing armed yet");
+    await page.click("#open-upload");
+    assert.equal(count("disposeFileChooser"), 0);
+
+    // What a switch to another task space does before it forgets sessions.
+    await releaseProgramInterceptions();
+    assert.equal(count("disposeFileChooser"), 1, "the guard is disabled");
+    assert.equal(count("fileInputProbeRestore"), 1);
+    assert.equal(releaseProgramInterceptions(), null);
+
+    await page.click("#open-upload");
+    assert.equal(count("prepareFileChooser"), 2, "the next action re-arms");
+  });
+});
+
+test("beginProgram releases a scope the previous program never ended", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload-guard");
+    const count = (kind) => fixture.calls.filter(([k]) => k === kind).length;
+
+    await page.click("#open-upload");
+    assert.equal(count("prepareFileChooser"), 1);
+    assert.equal(count("fileInputProbeInstall"), 1);
+    assert.equal(count("fileInputProbeRestore"), 0);
+
+    // No endProgram(): the host started the next program early.
+    beginProgram();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      count("fileInputProbeRestore"),
+      1,
+      "the abandoned scope's probe is removed in the background",
+    );
+
+    await page.click("#open-upload");
+    assert.equal(
+      count("prepareFileChooser"),
+      2,
+      "the new scope arms its own guard",
+    );
+    assert.equal(count("fileInputProbeInstall"), 2);
+  });
+});
+
+test("the file-input probe is removed when the program ends and reinstalled by the next one", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload-guard");
+    const count = (kind) => fixture.calls.filter(([k]) => k === kind).length;
+
+    await page.click("#open-upload");
+    await page.click("#open-upload");
+    assert.equal(count("fileInputProbeInstall"), 1, "one probe per program");
+    assert.equal(count("fileInputProbeRestore"), 0);
+
+    await endProgram();
+    assert.equal(count("fileInputProbeRestore"), 1, "program end removes it");
+
+    beginProgram();
+    await page.click("#open-upload");
+    assert.equal(
+      count("fileInputProbeInstall"),
+      2,
+      "the next program reinstalls it",
+    );
+  });
+});
+
+test("task.newPage() makes the next action on the earlier Page activate it again", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/first");
+    const activations = () =>
+      fixture.calls.filter(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Target.activateTarget" &&
+          params.targetId === "target-1",
+      ).length;
+
+    await page.snapshot();
+    await page.snapshot();
+    const before = activations();
+    assert.equal(before, 1, "observations in a row share one activation");
+
+    await task.newPage();
+    await page.click("#open-upload");
+    assert.equal(activations(), before + 1, "the new tab took the foreground");
+  });
+});
+
+test("a raw Target.activateTarget makes the earlier Page activate itself again", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/first");
+    const activations = () =>
+      fixture.calls.filter(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Target.activateTarget" &&
+          params.targetId === "target-1",
+      ).length;
+
+    await page.click("#open-upload");
+    const before = activations();
+
+    // Another tab is brought to the foreground behind the Page model's back.
+    await task.cdp("Target.activateTarget", { targetId: "target-other" });
+    await page.click("#open-upload");
+    assert.equal(activations(), before + 1, "task.cdp moved the foreground");
+
+    await page.cdp("Target.activateTarget", { targetId: "target-other" });
+    const afterPageCdp = activations();
+    await page.click("#open-upload");
+    assert.equal(activations(), afterPageCdp + 1, "page.cdp moved it too");
+  });
+});
+
+test("click({ hover: false }) returns only after its trailing pointer move landed", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/upload-guard");
+    fixture.calls.length = 0;
+    fixture.delayNextMouseMove(40);
+
+    await page.click("#open-upload", { hover: false });
+
+    assert.deepEqual(
+      fixture.calls
+        .filter(
+          ([kind, method]) =>
+            kind === "cdp" && method === "Input.dispatchMouseEvent",
+        )
+        .map(([, , params]) => params.type),
+      ["mousePressed", "mouseReleased", "mouseMoved"],
+    );
+    assert.equal(
+      fixture.mouseMovesCompleted(),
+      1,
+      "the move landed before click() resolved",
+    );
   });
 });
 
@@ -8410,13 +8798,16 @@ test("an input action without a popup skips tab polling and settle delays", asyn
       [],
       "the action boundary no longer sleeps to settle the tab list",
     );
+    // The file-input probe read after the input is that round trip; a plain
+    // "0" sync is only sent when no probe is live.
     const syncCalls = fixture.calls
       .slice(callsBefore)
       .filter(
         ([kind, method, params]) =>
-          kind === "cdp" &&
-          method === "Runtime.evaluate" &&
-          params?.expression === "0",
+          (kind === "cdp" &&
+            method === "Runtime.evaluate" &&
+            params?.expression === "0") ||
+          kind === "fileInputProbeRead",
       );
     assert.equal(
       syncCalls.length,
@@ -8443,6 +8834,50 @@ test("a popup reported by Target.targetCreated is adopted without a settle delay
       "the popup Page is usable from the receipt",
     );
     assert.deepEqual(fixture.sleepDurations.slice(sleepsBefore), []);
+  });
+});
+
+test("a Page is activated again after a popup took the foreground", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/source");
+    const activations = () =>
+      fixture.calls.filter(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Target.activateTarget" &&
+          params.targetId === page.targetId,
+      ).length;
+
+    await page.click("#plain-button");
+    const afterClick = activations();
+    await page.click("#plain-button");
+    assert.equal(
+      activations(),
+      afterClick + 1,
+      "input may hand the foreground to another tab unseen, so the next action activates again",
+    );
+    await page.snapshot();
+    const before = activations();
+    await page.snapshot();
+    assert.equal(
+      activations(),
+      before,
+      "observations in a row do not re-activate an active Page",
+    );
+
+    fixture.openPopupOnNextClick("https://example.test/popup");
+    const receipt = await page.click("#open-popup");
+    assert.equal(receipt.popups.length, 1);
+    const afterPopup = activations();
+    await page.snapshot();
+    assert.equal(
+      activations(),
+      afterPopup + 1,
+      "the popup took the foreground, so the next call brings the Page back",
+    );
+    await page.snapshot();
+    assert.equal(activations(), afterPopup + 1, "and only once");
   });
 });
 
@@ -9208,6 +9643,81 @@ test("snapshot describes a Page that stops answering after the first document ch
       },
     );
     assert.equal(calls, 2, "the second frame discovery is the one that failed");
+  });
+});
+
+test("snapshot reports an unresponsive Page when the frame tree read after a cached discovery times out", async () => {
+  await withFixture(async (fixture) => {
+    const baseCdp = fixture.services.cdp;
+    const stops = [];
+    let pending = false;
+    const task = taskForRound(fixture, "round-a", {
+      // Frame discovery answered from its cache: no renderer round trip here,
+      // so the main-frame tree read is the first command the renderer must
+      // answer.
+      async ensureFrameSessions() {
+        return new Map();
+      },
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Target.getTargetInfo") {
+          return { targetInfo: { url: "https://example.test/pending" } };
+        }
+        if (method === "Page.stopLoading") {
+          stops.push({ sessionId, timeoutMs });
+          return {};
+        }
+        // A pending navigation suspends every renderer command, the
+        // readyState probe included.
+        if (method === "Runtime.evaluate" && pending && stops.length === 0) {
+          throw new CdpRequestTimeoutError(
+            method,
+            timeoutMs ?? 5_000,
+            sessionId,
+          );
+        }
+        if (method === "Page.getFrameTree" && pending) {
+          if (stops.length === 0) {
+            throw new CdpRequestTimeoutError(
+              method,
+              timeoutMs ?? 5_000,
+              sessionId,
+            );
+          }
+          return {
+            result: {
+              frameTree: {
+                frame: {
+                  id: "frame-1",
+                  loaderId: "loader-old",
+                  url: "https://example.test/previous",
+                },
+              },
+            },
+          };
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/previous");
+    pending = true;
+
+    await assert.rejects(
+      () => page.snapshot(),
+      (error) => {
+        assert.equal(error.code, "EGO_PAGE_UNRESPONSIVE");
+        assert.equal(error.stopped, true);
+        assert.equal(error.currentUrl, "https://example.test/previous");
+        assert.match(
+          error.message,
+          /^Page p1 \(https:\/\/example\.test\/pending\) did not answer Page\.getFrameTree within \d+ms: a main-frame navigation had started but not committed\. It was stopped once that wait ran out, so the Page answers again and shows https:\/\/example\.test\/previous\./,
+        );
+        assert.match(error.message, /page\.goto\(url, \{ timeout \}\)/);
+        return true;
+      },
+    );
+    assert.deepEqual(stops, [
+      { sessionId: "session:target-1", timeoutMs: 1_000 },
+    ]);
   });
 });
 
