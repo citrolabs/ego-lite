@@ -34,8 +34,7 @@ dist/out/
         ├── references/
         ├── scripts/
         ├── agents/
-        ├── assets/
-        └── learnings/           site learnings; the SDK reads this bundled copy
+        └── assets/
 ```
 
 Ship `dist/out/` as one unit inside the app, keeping `ego-browser/` next to
