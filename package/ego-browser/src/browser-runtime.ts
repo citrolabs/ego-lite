@@ -1390,44 +1390,59 @@ export function prepareFileChooser(
       if (cancel) {
         // An empty file list completes the intercepted chooser without opening
         // the native picker or changing the input's current selection.
+        // Bounded like the disable below: disposal awaits it, and a stalled
+        // response would otherwise hold the action's gate for the full CDP
+        // timeout, also after a cancelled site plugin reported TIMEOUT.
         interception.cancelPromise = rawCdp(
           "DOM.setFileInputFiles",
           { files: [], backendNodeId: value.backendNodeId },
           sessionId,
+          CHOOSER_DISABLE_TIMEOUT_MS,
         ).catch(() => {});
       }
     },
     peek() {
       return observed;
     },
-    async dispose(reason?: Error) {
-      if (target.fileChooserInterception !== interception) return;
+    dispose(reason?: Error): Promise<void> {
+      // A second call (a cancelled site plugin's cleanup while the action
+      // disposes) waits for the disposal in progress instead of returning
+      // before it finished.
+      if (interception.disposal) return interception.disposal;
+      if (target.fileChooserInterception !== interception) {
+        return Promise.resolve();
+      }
       target.fileChooserInterception = null;
       clearTimeout(interception.timer);
       if (!observed && reason) rejectEvent(reason);
-      await interception.ready.catch(() => {});
-      await interception.cancelPromise;
-      const disable = rawCdp(
-        "Page.setInterceptFileChooserDialog",
-        { enabled: false },
-        sessionId,
-        CHOOSER_DISABLE_TIMEOUT_MS,
-      ).catch(() => {});
-      if (target.pendingDialog) {
-        // Chromium can hold this housekeeping response until the modal dialog
-        // closes. Send it now, but do not keep the triggering action's gate
-        // occupied; Page.handleJavaScriptDialog must be able to run next.
-        void disable;
-        return;
-      }
-      await disable;
+      interception.disposal = (async () => {
+        await interception.ready.catch(() => {});
+        await interception.cancelPromise;
+        const disable = rawCdp(
+          "Page.setInterceptFileChooserDialog",
+          { enabled: false },
+          sessionId,
+          CHOOSER_DISABLE_TIMEOUT_MS,
+        ).catch(() => {});
+        if (target.pendingDialog) {
+          // Chromium can hold this housekeeping response until the modal
+          // dialog closes. Send it now, but do not keep the triggering
+          // action's gate occupied; Page.handleJavaScriptDialog must be able
+          // to run next.
+          void disable;
+          return;
+        }
+        await disable;
+      })();
+      return interception.disposal;
     },
   };
   target.fileChooserInterception = interception;
   // A cancelled site plugin must not leave the Page intercepting choosers,
   // also after the chooser opened and before setFiles() disposed it. The
-  // cleanup stays registered until the plugin ends: dispose() is a no-op once
-  // this interception is no longer the Page's.
+  // cleanup stays registered until the plugin ends: dispose() waits for a
+  // disposal in progress, and is a no-op once another interception replaced
+  // this one.
   onAmbientCleanup(() =>
     interception.dispose(new Error("the site plugin was cancelled")),
   );

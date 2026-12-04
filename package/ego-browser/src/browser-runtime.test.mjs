@@ -2594,6 +2594,68 @@ test("file chooser interception suppresses the native picker and returns its inp
   }
 });
 
+test("a second file chooser dispose waits for the disposal in progress, and a stalled chooser cancel is bounded", async () => {
+  const previous = globalThis.ego;
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      // The automatic chooser cancel never answers.
+      if (request.method === "DOM.setFileInputFiles") return;
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-stalled-cancel" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-stalled-cancel",
+      flatten: true,
+    });
+    const sessionId = attached.result.sessionId;
+    const interception = prepareFileChooser(sessionId, {
+      timeoutMs: 60_000,
+      cancel: true,
+    });
+    await interception.ready;
+    runtime.onCDPMessage(
+      JSON.stringify({
+        sessionId,
+        method: "Page.fileChooserOpened",
+        params: { backendNodeId: 9, frameId: "frame", mode: "selectSingle" },
+      }),
+    );
+    await interception.event;
+
+    const started = Date.now();
+    const first = interception.dispose();
+    let secondDone = false;
+    const second = interception
+      .dispose(new Error("the site plugin was cancelled"))
+      .then(() => {
+        secondDone = true;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(
+      secondDone,
+      false,
+      "the second dispose waits for the first one's stalled cancel",
+    );
+    await Promise.all([first, second]);
+    assert(
+      Date.now() - started < 5_000,
+      `disposal is bounded by the chooser cancel timeout (${Date.now() - started}ms)`,
+    );
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 test("a cancelled site plugin's file chooser waiter is disposed by its cleanup", async () => {
   const { runAmbientCleanups, runWithAbortSignal } =
     await import("../dist/src/plugin-hooks.js");
