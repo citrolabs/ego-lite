@@ -212,7 +212,6 @@ test("the bundled entry Skill matches the published entry Skill", async () => {
     "SKILL.md",
     "agents",
     "assets",
-    "learnings",
     "references",
     "scripts",
   ]);
@@ -225,10 +224,6 @@ test("the bundled entry Skill matches the published entry Skill", async () => {
   assert.equal(
     await readFile(join(entry, "SKILL.md"), "utf8"),
     await readFile(join(repoRoot, "skills/ego-browser/SKILL.md"), "utf8"),
-  );
-  assert.deepEqual(
-    (await readdir(join(entry, "learnings"))).sort(),
-    (await readdir(join(repoRoot, "skills/ego-browser/learnings"))).sort(),
   );
 });
 

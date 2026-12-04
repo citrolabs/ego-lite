@@ -39,7 +39,7 @@ Use `rg` first. Search exact symbols, method forms, event names, configuration k
 
 Classify evidence as:
 
-- **Production:** `package/ego-browser/src`, runtime scripts, build and loader paths, and shipped site learnings.
+- **Production:** `package/ego-browser/src`, runtime scripts, and build and loader paths.
 - **Contract:** public JSDoc consumed by `help()`, `package/ego-browser/skill-body/SKILL.md`, architecture documents, and native binding behavior.
 - **Non-production:** tests, fixtures, snapshots, comments, and historical or draft documents.
 - **Ambiguous:** examples and development scripts; inspect how they are invoked before deciding.
