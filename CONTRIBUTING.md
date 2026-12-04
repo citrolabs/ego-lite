@@ -50,7 +50,7 @@ Local dependency installation also installs the Git hooks configured in
 | `dist/out/ego-browser/`  | The matching usage guide `SKILL.md`, printed by `ego-browser skill`.                                                       |
 | `dist/out/agent-skills/` | The entry Skill the browser installs into `~/.agents/skills/ego-browser`.                                                  |
 | `dist/src/`              | Compiled runtime modules used by the repository's unit tests.                                                              |
-| `dist/scripts/`          | Compiled TypeScript maintenance scripts, including the site-learning validator.                                            |
+| `dist/scripts/`          | Compiled TypeScript maintenance scripts.                                                                                   |
 
 The release payload is the contents of `dist/out/`: `index.js`, the adjacent
 `ego-browser/` guide, and `agent-skills/` with the entry Skill. Keep them together when
@@ -152,12 +152,11 @@ For additional CLI setup and troubleshooting, see
 
 ## Verify a change
 
-| Command                        | What it checks                                                                                                         |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| `npm test`                     | Builds the SDK, checks any local Skill translation, typechecks, then runs `src/**/*.test.mjs` with Node's test runner. |
-| `npm run style:check`          | Checks formatting of runtime source, build scripts, and package documentation.                                         |
-| `npm run validate:site-skills` | Builds and runs the site-learning validator. Run this when changing the validation code in `src/learning/`.            |
-| `npm run e2e`                  | Builds the current checkout and runs the complete real-browser suite with its SDK. See the skip rule below.            |
+| Command               | What it checks                                                                                                         |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `npm test`            | Builds the SDK, checks any local Skill translation, typechecks, then runs `src/**/*.test.mjs` with Node's test runner. |
+| `npm run style:check` | Checks formatting of runtime source, build scripts, and package documentation.                                         |
+| `npm run e2e`         | Builds the current checkout and runs the complete real-browser suite with its SDK. See the skip rule below.            |
 
 Tests live next to the runtime source and use `node:assert/strict`, injected
 service overrides, or fake native bindings. Add a regression that demonstrates a
@@ -209,9 +208,6 @@ honestly as transient or permanent because retry behavior depends on them.
 When changing a public API, update its schema, implementation, regression tests,
 and the usage guide together.
 
-The repository ships no site learning packs. Do not add site-specific packs to
-the entry Skill.
-
 ## Submit a pull request (internal team)
 
 This section applies to ego lite team members only. External contributors
@@ -244,8 +240,7 @@ pushing browser-behavior changes if you want the result earlier.
 [CI](.github/workflows/ci.yml) runs on pull requests, pushes to `dev` and `main`,
 and version tags. It installs dependencies, checks formatting and runtime
 dependency vulnerabilities (`npm audit --omit=dev` runs only here, not in the
-Git hooks; dev dependencies are not audited), runs `npm test`, and runs the
-site-learning validator. The real-browser E2E suite is a local
+Git hooks; dev dependencies are not audited), and runs `npm test`. The real-browser E2E suite is a local
 pre-push gate and is not run by this GitHub-hosted workflow.
 
 The current release behavior is:
