@@ -91,6 +91,25 @@ EOF
 Browser actions still require the native environment provided by ego lite. The
 standalone repository CLI does not take the installed CLI's `nodejs` subcommand.
 
+### Try a checkout with an agent (macOS)
+
+To have agents use this checkout's SDK, usage guide and entry Skill, run from
+the checkout:
+
+```bash
+package/ego-browser/scripts/ego-skill-dev.sh install   # build and install
+package/ego-browser/scripts/ego-skill-dev.sh status    # what ego lite and the agents load now
+package/ego-browser/scripts/ego-skill-dev.sh restore   # back to what the app ships
+```
+
+`install` builds, copies `dist/out/` into the debug SDK path described below
+(moving aside a debug SDK it did not install), and points the `ego-browser`
+entry Skill links under `~/.claude/skills`, `~/.agents/skills` and
+`~/.codex/skills` at this build. It then prints the first lines of
+`ego-browser skill` from the running ego lite to confirm the version. Run it
+again after every change, and start a new agent conversation: a running one
+keeps the Skill it already read.
+
 ### Use the macOS debug SDK path
 
 For repeated local debugging, ego lite can load the SDK from:
