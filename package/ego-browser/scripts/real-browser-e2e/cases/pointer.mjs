@@ -92,10 +92,22 @@ export function pointerCase() {
 
     cliLog(JSON.stringify({ pointerStep: "page wheel" }));
     await resetHome();
-    const wheelPoint = await js(
-      "const rect = document.querySelector('#scroll-area').getBoundingClientRect();" +
-        "return { x: Math.min(Math.max(rect.left + 20, 10), innerWidth - 10), y: Math.min(Math.max(rect.top + 20, 10), innerHeight - 10) };"
-    );
+    /* #scroll-area can start below the viewport (its top depends on the
+       platform's system-ui metrics), and the clamped y then lands at the height
+       of #inner-scroll just above it. Keep x right of that nested scroller so
+       the wheel reaches the page. */
+    const pageWheelPoint = async (offset) => {
+      const point = await js(
+        "const area = document.querySelector('#scroll-area').getBoundingClientRect();" +
+          "const inner = document.querySelector('#inner-scroll').getBoundingClientRect();" +
+          "const x = Math.min(Math.max(inner.right + " + JSON.stringify(offset) + ", 10), innerWidth - 10);" +
+          "const y = Math.min(Math.max(area.top + " + JSON.stringify(offset) + ", 10), innerHeight - 10);" +
+          "return { x, y, nested: Boolean(document.elementFromPoint(x, y)?.closest?.('#inner-scroll')) };"
+      );
+      assertEqual(point.nested, false, "page wheel target is outside the nested scroll container");
+      return point;
+    };
+    const wheelPoint = await pageWheelPoint(20);
     const beforeWheel = await pageInfo();
     await scroll(wheelPoint.x, wheelPoint.y, { dy: 300 });
     await waitForJsCondition(
@@ -106,10 +118,7 @@ export function pointerCase() {
     assert(afterWheel.sy > beforeWheel.sy, "scroll wheel moves the page down");
 
     await resetHome();
-    const objectWheelPoint = await js(
-      "const rect = document.querySelector('#scroll-area').getBoundingClientRect();" +
-        "return { x: Math.min(Math.max(rect.left + 30, 10), innerWidth - 10), y: Math.min(Math.max(rect.top + 30, 10), innerHeight - 10) };"
-    );
+    const objectWheelPoint = await pageWheelPoint(30);
     const beforeObjectWheel = await pageInfo();
     await scroll({ x: objectWheelPoint.x, y: objectWheelPoint.y, dy: 120 });
     await waitForJsCondition(
