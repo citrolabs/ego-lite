@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-`ego-browser` is a Node.js CDP browser-automation harness for AI agents. It drives the ego lite browser through `globalThis.ego` bindings (provided by the closed-source ego lite app), exposes a compact snapshot/ref workflow, and layers reusable site-specific knowledge ("learnings") on top of the browser runtime.
+`ego-browser` is a Node.js CDP browser-automation harness for AI agents. It drives the ego lite browser through `globalThis.ego` bindings (provided by the closed-source ego lite app) and exposes a compact snapshot/ref workflow.
 
 This repo contains the open-source harness and the agent skill package — **not** the browser itself. The ego lite app bundles its own `ego-browser` binary that embeds this runtime. The Skill has two layers: `skills/ego-browser/` is a thin entry Skill that tells agents to run `ego-browser skill`, and `package/ego-browser/skill-body/SKILL.md` is the versioned usage guide that command prints (`ego-browser nodejs <<'EOF' ... EOF`). The repo CLI built here takes the heredoc directly on stdin with no subcommand.
 
@@ -20,7 +20,6 @@ This repo contains the open-source harness and the agent skill package — **not
 - `src/element-resolver.ts` resolves all target forms — `@N` refs, `loc=css:` / `loc=role:` / `loc=href:` locators, `xpath=`, raw CSS — and classifies failures as `transient` (retryable) or `permanent`.
 - `src/page-ref-registry.ts` + `src/page-ledger.ts`: v2 Page refs (`@21`, not `@e21`) are SDK-assigned ids bound to one frame/document/backend node. Their mappings and invalidation persist across rounds; partial snapshots merge by node identity and full snapshots replace the active set. Missing refs require a fresh snapshot. `src/ref-map.ts` + `src/ref-state.ts` retain the v1 native-ref refresh behavior.
 - `src/driver/` — `nav` (tabs, navigation), `pointer` (click/scroll/drag), `keyboard`, `observe` (snapshot/screenshot), `waits`, `files` (upload), `element-ops` (objectId handles), `load`.
-- `src/learning/` — discovery, validation, and execution of site skills from `skills/ego-browser/learnings/<site>/manifest.json` (`runSiteTool`, `runSiteBrowserTool`, `learnContext`).
 - `src/plugins/` — site plugins (v2 only): `store.ts` (official index, install, lockfile, integrity), `runtime.ts` (`page.runPlugin`: resolution from what is installed, args/returns validation; never downloads), `background.ts` + `maintenance.ts` (official downloads and updates in a detached `ego-browser nodejs` round started at a round's end), `api.ts` (`plugins`, `installPlugin`, `updatePlugin`, `removePlugin`, `runPluginMaintenance`), `hints.ts` (`[ego-browser:plugins]` discovery hint, appended through the output sink's round finalizers). `src/plugin-hooks.ts` links them into the Page model without an import cycle. See `docs/site-plugins.md`.
 - `src/state.ts` is the shared mutable runtime state singleton; `src/env.ts` resolves the agent workspace (`EGO_BROWSER_AGENT_WORKSPACE`, falling back to the entry Skill bundled next to the build output, then the repo's `skills/ego-browser`).
 - `src/help-runtime.ts` parses the built bundle's JSDoc with acorn at runtime to power `help()` — JSDoc on exported helpers is therefore user-facing documentation.
@@ -46,12 +45,11 @@ Task spaces are isolated browsing contexts with an ownership model (`agent` / `u
 
 ## Key Directories
 
-- `package/ego-browser/src/` — runtime, helpers, resolver, drivers, learning subsystem.
+- `package/ego-browser/src/` — runtime, helpers, resolver, drivers.
 - `package/ego-browser/src/**/*.test.mjs` — tests are colocated with the code (there is no separate `test/` directory).
-- `package/ego-browser/scripts/` — `build.mjs` (esbuild per-file → `dist/src`, rollup bundle → `dist/out/index.js`, renders `skill-body/SKILL.md` via `render-guide.mjs` → `dist/out/ego-browser/SKILL.md` plus `SKILL.macos.md` / `SKILL.windows.md`, selecting `<!-- platform: ... -->` blocks and adding version and end markers, copies the entry Skill and its learnings → `dist/out/agent-skills/ego-browser`), `validate-site-skills.ts`, and the real-browser E2E runner.
+- `package/ego-browser/scripts/` — `build.mjs` (esbuild per-file → `dist/src`, rollup bundle → `dist/out/index.js`, renders `skill-body/SKILL.md` via `render-guide.mjs` → `dist/out/ego-browser/SKILL.md` plus `SKILL.macos.md` / `SKILL.windows.md`, selecting `<!-- platform: ... -->` blocks and adding version and end markers, copies the entry Skill → `dist/out/agent-skills/ego-browser`) and the real-browser E2E runner.
 - `package/ego-browser/skill-body/SKILL.md` — canonical agent-facing usage guide, printed by `ego-browser skill`.
-- `skills/ego-browser/` — thin entry Skill published to skill markets and plugins: `SKILL.md`, `references/install.md` (plus `install-macos.md` / `install-windows.md`), `references/clearing-state.md`, `scripts/install.sh`, and the site `learnings/`. See `docs/ego-browser-skill-command.md` for the browser-side contract. `plugins/ego/skills/ego-browser/` is a copy of it for hosts that install the plugin from Git: edit only `skills/ego-browser/`, and the commit hook syncs and stages the copy (without the hook, run `npm --prefix plugins/ego run sync-skills`).
-- `skills/ego-browser/learnings/` — reusable per-site experience packs (`manifest.json` + `notes/` + `tools/` + `browser-tools/`).
+- `skills/ego-browser/` — thin entry Skill published to skill markets and plugins: `SKILL.md`, `references/install.md` (plus `install-macos.md` / `install-windows.md`), `references/clearing-state.md`, and `scripts/install.sh`. See `docs/ego-browser-skill-command.md` for the browser-side contract. `plugins/ego/skills/ego-browser/` is a copy of it for hosts that install the plugin from Git: edit only `skills/ego-browser/`, and the commit hook syncs and stages the copy (without the hook, run `npm --prefix plugins/ego run sync-skills`).
 
 ## Development Commands
 
@@ -60,13 +58,12 @@ Run from `package/ego-browser/`:
 - `npm test` — build, typecheck, then `node --test` over `src/**/*.test.mjs`.
 - `npm run e2e` — self-contained real-browser E2E suite using the current
   checkout through `--sdk-path`.
-- `npm run validate:site-skills` — validate learned site skills.
 - `node dist/out/index.js <<'JS' ... JS` — run the built CLI from this checkout (requires an `ego` runtime for real browser work; `-h` is also supported).
 
 ## Code Conventions & Common Patterns
 
 - ESM only (`"type": "module"`); Node 22+.
-- Public helpers are camelCase, verb-first for async actions (`ensureSession`, `runSiteTool`).
+- Public helpers are camelCase, verb-first for async actions (`ensureSession`, `waitForElement`).
 - V2 `TaskSpace` and `Page` time parameters are milliseconds. The v1
   compatibility helpers keep their original units.
 - Helpers are injected into the script scope, not imported by agent scripts.
@@ -75,7 +72,6 @@ Run from `package/ego-browser/`:
 - Snapshot refs (`@N`) are short-lived; re-snapshot after navigation or DOM changes and prefer stable `loc=...` values for reuse.
 - Element-resolution failures should use `ElementResolutionError` with an honest `transient`/`permanent` kind — wait loops rely on it.
 - The code prefers the small shared state singleton (`src/state.ts`) over threading connection state through call sites.
-- Site skills must stay site-shaped and verifiable: stable URLs, durable selectors, no pixel coordinates, no secrets.
 
 ## What Belongs in the Browser
 
@@ -96,7 +92,7 @@ If the task cannot wait for the browser, say so and let the user decide whether 
 
 ## Writing Skills
 
-These rules apply to every `SKILL.md` in this repo and to the files it points to: the entry Skill (`skills/ego-browser/`), the usage guide (`package/ego-browser/skill-body/SKILL.md`), site learnings, and project Skills under `.claude/skills/`. They follow the Agent Skills standard (agentskills.io) and the Anthropic, OpenAI, and Google authoring guides.
+These rules apply to every `SKILL.md` in this repo and to the files it points to: the entry Skill (`skills/ego-browser/`), the usage guide (`package/ego-browser/skill-body/SKILL.md`), and project Skills under `.claude/skills/`. They follow the Agent Skills standard (agentskills.io) and the Anthropic, OpenAI, and Google authoring guides.
 
 - **Write only what the agent would get wrong without it.** Skip general knowledge. For each sentence ask "would the agent make a mistake without this?"; if not, cut it, and if unsure, test it.
 - **Keep the body short and layer the rest.** Stay under 500 lines and about 5,000 tokens; the bundled usage guide also has a hard 25,000-character limit (`maxGuideLength` in `render-guide.mjs`). Move detail into a reference file one level down, and say when to read it ("read X when Y happens"), not only that it exists.
@@ -117,7 +113,7 @@ These rules apply to every `SKILL.md` in this repo and to the files it points to
 - Tests run against the build output (`dist/src/...`) — `npm test` builds first.
 - Behavior-focused tests inject overrides (`__testing.setOverrides`) or a
   `FakeEgo` double (see `src/helpers.test.mjs` and `src/page-model.test.mjs`).
-- Cover session handling, locator resolution, helper behavior, and site-skill validation when changing runtime code; run `npm run validate:site-skills` for learning changes.
+- Cover session handling, locator resolution, and helper behavior when changing runtime code.
 - `npm run e2e` is the self-contained real-browser gate, run by the pre-push
   hook (pre-commit runs only the fast checks against one shared build). It
   builds the current checkout, passes the resulting absolute bundle through

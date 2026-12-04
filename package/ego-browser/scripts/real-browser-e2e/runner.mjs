@@ -291,7 +291,11 @@ export async function runRealBrowserE2e() {
 
   try {
     console.log("== build ==");
-    await runCommand("npm", ["run", "build"], { cwd: packageDir });
+    // Same as `npm run build`, without spawning npm: on Windows npm is a .cmd
+    // shim that spawn() cannot start without a shell.
+    await runCommand(process.execPath, ["scripts/build.mjs"], {
+      cwd: packageDir,
+    });
     await stat(egoBrowserSdkPath);
 
     const fingerprint = await computeE2eFingerprint({

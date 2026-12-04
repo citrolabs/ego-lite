@@ -25,7 +25,6 @@ import { disposeDownloadArtifacts } from "./driver/downloads.js";
 type HelperFunction = (...args: unknown[]) => unknown;
 type EgoRuntime = Record<string, unknown> & {
   helpers?: Record<string, HelperFunction>;
-  learnings?: Record<string, unknown>;
   getBrowserVersion?: () => unknown | Promise<unknown>;
   onCDPMessage?: (payload: string) => void;
   onSendCDPMessageError?: (message: unknown, errorCode?: string) => void;
@@ -127,7 +126,6 @@ export function installEgoSdk(
       else cliLogFn(line);
     });
     target.ego.helpers = installed;
-    target.ego.learnings = {};
     if (!(target.ego as Record<symbol, unknown>)[EGO_WRAPPED]) {
       const taskSelection: { spaceId?: unknown } = {};
       wrapCreateTab(target.ego);
@@ -252,7 +250,6 @@ function wrapCreateTab(ego: EgoRuntime) {
 function exposeEgoMethods(target: InstallTarget, ego: EgoRuntime) {
   const skip = new Set([
     "helpers",
-    "learnings",
     "useTaskSpace",
     "createTaskSpace",
     "claimTaskSpace",
