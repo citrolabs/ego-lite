@@ -43,19 +43,7 @@ The usage guide lives in `skill-body/SKILL.md`; the build renders it to `dist/ou
 dist/out/agent-skills/ego-browser
 ```
 
-Override with `EGO_BROWSER_AGENT_WORKSPACE`:
-
-```bash
-EGO_BROWSER_AGENT_WORKSPACE=/path/to/skill ego-browser nodejs <<'EOF'
-cliLog(await siteSkills())
-EOF
-```
-
-The repository ships no site learnings. Any found under `agentWorkspace()/learnings/<site>/` are always active and read on every helper call. Validate them with:
-
-```bash
-npm run validate:site-skills
-```
+Override with `EGO_BROWSER_AGENT_WORKSPACE`.
 
 ## Source layout
 
@@ -77,7 +65,6 @@ src/
     files.ts             uploadFile
   http.ts                serverFetch, browserFetch
   cdp-eval.ts            cdp() and js() raw eval
-  learning/              site-learnings discovery and manifest validation
 scripts/
   build.mjs              esbuild bundling
 ```
@@ -113,7 +100,6 @@ existing scripts.
   default `help()`, and the usage guide must remain aligned.
 - Embedded hosts should await the exported `disposeEgoSdk()` hook before
   discarding a Node context; see `../../docs/native-sdk-lifecycle-requirement.md`.
-- Site-specific reusable experience does not belong in this package.
 
 ## License
 

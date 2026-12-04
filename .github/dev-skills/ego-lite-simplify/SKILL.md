@@ -68,6 +68,6 @@ Follow spec-driven TDD when changing code:
 4. Keep comments in English and explain only non-obvious constraints.
 5. Prefer deleting a state or transition over adding another abstraction around it.
 
-Run the narrowest relevant checks first. From `package/ego-browser/`, use `npm test` for runtime changes, `npm run e2e` for real task-space/browser behavior, and `npm run validate:site-skills` for learning changes. Finish with `git diff --check` and report any verification that could not run.
+Run the narrowest relevant checks first. From `package/ego-browser/`, use `npm test` for runtime changes and `npm run e2e` for real task-space/browser behavior. Finish with `git diff --check` and report any verification that could not run.
 
 Never edit generated build output as the source of a simplification. Never remove a defensive path until its trust or lifecycle boundary is understood.
