@@ -138,7 +138,6 @@ function installHostProgramListeners(): void {
 type HelperFunction = (...args: unknown[]) => unknown;
 type EgoRuntime = Record<string, unknown> & {
   helpers?: Record<string, HelperFunction>;
-  learnings?: Record<string, unknown>;
   getBrowserVersion?: () => unknown | Promise<unknown>;
   onCDPMessage?: (payload: string) => void;
   onSendCDPMessageError?: (message: unknown, errorCode?: string) => void;
@@ -280,7 +279,6 @@ export function installEgoSdk(
       else cliLogFn(line);
     });
     target.ego.helpers = installed;
-    target.ego.learnings = {};
     // The wrappers below are installed once per `ego` object, by whichever
     // SDK copy loads first; the program scope they must clean up belongs to
     // the copy loaded last.
@@ -432,7 +430,6 @@ function wrapCreateTab(ego: EgoRuntime) {
 function exposeEgoMethods(target: InstallTarget, ego: EgoRuntime) {
   const skip = new Set([
     "helpers",
-    "learnings",
     "useTaskSpace",
     "createTaskSpace",
     "claimTaskSpace",
