@@ -1997,7 +1997,7 @@ test("the round status reports finish results without reading the space again", 
     await task.finish({ keep: [p1.label] });
     assert.equal(
       await roundStatusLine(),
-      '[7 "research" finished: p1 "https://example.test/one"]',
+      '[7 "research" finished: p1 "https://example.test/one" | kept p1 for the user; when the user is done with it, claim the space and call finish({ keep: [] })]',
     );
 
     const { task: claimed } = finishFixtureTask(fixture, lifecycleCalls);
@@ -2038,13 +2038,33 @@ test("the round status suggests reusing a Page once the task has five open", asy
     assert.match(
       await roundStatusLine(),
       new RegExp(
-        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); to save memory, consider reusing one you no longer need with goto\\(\\)\\]$`,
+        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); to save RAM, consider reusing ones you have already used with goto\\(\\) or closing them with page\\.close\\(\\)\\]$`,
       ),
       "the Page kept by finish() and the user's Page are not offered",
     );
 
     await opened[0].close();
     assert.doesNotMatch(await roundStatusLine(), /you opened/);
+  });
+});
+
+test("a Page kept in a space the user created is not reported for closing", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = createTaskSpaceHandle(
+      { id: 7, name: "research", ownership: "agent", createdBy: "user" },
+      {
+        ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
+        ...fixture.services,
+        async completeTaskSpace() {},
+      },
+    );
+    const kept = await openTestPage(task, "https://example.test/one");
+    await task.finish({ keep: [kept.label] });
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" finished: p1 "https://example.test/one"]',
+    );
   });
 });
 
@@ -2251,7 +2271,7 @@ test("finish keep all reports every kept Page in the status line", async () => {
     assert.equal(receipt.preservedUnmanagedCount, 0);
     assert.match(
       capturedRoundOutput(),
-      / finished: p1 "[^"]*", p2 "[^"]*" \(user\)\]\n$/,
+      / finished: p1 "[^"]*", p2 "[^"]*" \(user\) \| kept p1 for the user; when the user is done with it, .*\]\n$/,
     );
   });
 });

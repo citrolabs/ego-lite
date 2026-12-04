@@ -355,7 +355,12 @@ async function initializeResolvedTaskSpace(resolution) {
 export async function claimTaskSpace(nameOrId) {
   const space = await findTaskSpace(nameOrId, "claimTaskSpace");
   const claimed = await claimResolvedTaskSpace(space, "claimTaskSpace");
-  const task = createTaskSpaceHandle({ ...claimed, ownership: "agent" });
+  const task = createTaskSpaceHandle({
+    // The native claim response omits who created the space; the listing has it.
+    createdBy: space.createdBy,
+    ...claimed,
+    ownership: "agent",
+  });
   await captureTaskSpaceUserBoundary(task);
   await initializeTaskSpaceHandle(task);
   return task;
