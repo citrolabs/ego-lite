@@ -162,7 +162,7 @@ jobs:
           ## Review priorities (in order)
           1. **Correctness**: logic errors, edge cases, null/undefined and error handling, races in
              async/CDP flows, wrong types, stale snapshot refs used after navigation or DOM changes.
-          2. **Security**: command or script injection, secrets or credentials in code or site skills,
+          2. **Security**: command or script injection, secrets or credentials in code,
              unsafe handling of page-controlled content.
           3. **Regression risk**: changes to the public helper surface (\`public-api-schema.ts\`,
              \`help()\`, \`skill-body/SKILL.md\`), the v1 compatibility helpers, element resolution
