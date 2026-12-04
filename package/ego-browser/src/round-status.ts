@@ -26,6 +26,8 @@ export type RoundStatusPage = {
   title: string;
   targetId: string;
   openedBy: string;
+  /** Tab URL from the same inventory read (used by site plugin hints). */
+  url?: string;
   /** Opened by the agent for the current task, as counted by the Page budget. */
   createdInTask?: boolean;
 };
@@ -155,6 +157,16 @@ export async function refreshRoundStatus(
     }
     statuses.set(spaceId, status ?? { state: "unknown", pages: null });
   }
+}
+
+/** URL of a Page as read by this round's status refresh, if it was read. */
+export function roundStatusPageUrl(
+  spaceId: number,
+  targetId: string,
+): string | undefined {
+  return statuses
+    .get(spaceId)
+    ?.pages?.find((page) => page.targetId === targetId)?.url;
 }
 
 /** Whether a round-end refresh has anything to read. */

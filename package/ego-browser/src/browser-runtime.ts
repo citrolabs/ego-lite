@@ -1,3 +1,10 @@
+import {
+  ambientAbortSignal,
+  onAmbientCleanup,
+  abortableWait,
+  runAsSharedWork,
+  throwIfAmbientAborted,
+} from "./plugin-hooks.js";
 import { state } from "./state.js";
 import {
   buildEgoError,
@@ -6,6 +13,10 @@ import {
 } from "./ego-errors.js";
 
 const DEFAULT_RESPONSE_TIMEOUT_MS = 15000;
+// A cleanup request sent after its plugin was cancelled (key up, release an
+// object) may hold the caller's native gate lease while it waits; cancellation
+// can no longer end that wait, so it gets a short timeout instead.
+const CLEANUP_AFTER_CANCEL_TIMEOUT_MS = 1000;
 
 /**
  * How long one renderer-bound CDP command may go unanswered before the
@@ -515,12 +526,213 @@ export function subscribePageEvents(
   };
 }
 
+/**
+ * Commands a cancelled site plugin may still send: releasing input already
+ * pressed (key-up, mouse release, touch end/cancel, drag cancel) and undoing
+ * browser state it set up (file chooser interception, remote objects). They
+ * only clean up, so letting them through avoids leaving keys held or
+ * interception enabled; every other command from it is rejected.
+ */
+function isAllowedAfterCancel(method: string, params: any): boolean {
+  const type = params?.type;
+  return (
+    (method === "Input.dispatchKeyEvent" && type === "keyUp") ||
+    (method === "Input.dispatchMouseEvent" && type === "mouseReleased") ||
+    (method === "Input.dispatchTouchEvent" &&
+      (type === "touchEnd" || type === "touchCancel")) ||
+    (method === "Input.dispatchDragEvent" && type === "dragCancel") ||
+    (method === "Page.setInterceptFileChooserDialog" &&
+      params?.enabled === false) ||
+    method === "Runtime.releaseObject" ||
+    method === "Runtime.releaseObjectGroup"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Input held by cancellable code (site plugins)
+//
+// A plugin can time out between pressing and releasing input (a key-down,
+// then a delay before its key-up). Unreferenced timers let the round's
+// process exit before the release, leaving the key or button held in the
+// browser. Input pressed under an ambient abort signal is therefore recorded
+// until released, and releaseHeldInput() sends the releases on cancellation.
+
+type HeldInput = {
+  method: string;
+  params: Record<string, unknown>;
+  sessionId?: string;
+  /** Owner of the session, so cleanup can reselect it through the gate. */
+  targetId?: string;
+  spaceId?: number;
+};
+
+let gateSpaceProvider: () => number | undefined = () => undefined;
+
+/** The native gate reports the task space the current operation runs in. */
+export function setGateSpaceProvider(provider: () => number | undefined) {
+  gateSpaceProvider = provider;
+}
+const heldInput = new WeakMap<AbortSignal, Map<string, HeldInput>>();
+/**
+ * The cleanup records that hold each pressed key, button or touch now. A press
+ * by anyone else (the Agent, another plugin) takes it over, so a plugin's
+ * cleanup never releases input the new owner still holds.
+ */
+const pressOwners = new Map<string, Map<string, HeldInput>>();
+
+function pressKey(
+  method: string,
+  params: any,
+  sessionId?: string,
+): string | undefined {
+  const type = params?.type;
+  if (
+    method === "Input.dispatchKeyEvent" &&
+    (type === "keyDown" || type === "rawKeyDown")
+  ) {
+    return `key:${sessionId}:${params.code || params.key}`;
+  }
+  if (method === "Input.dispatchMouseEvent" && type === "mousePressed") {
+    return `mouse:${sessionId}:${params.button}`;
+  }
+  if (method === "Input.dispatchTouchEvent" && type === "touchStart") {
+    return `touch:${sessionId}`;
+  }
+  return undefined;
+}
+
+function releaseKey(
+  method: string,
+  params: any,
+  sessionId?: string,
+): string | undefined {
+  const type = params?.type;
+  if (method === "Input.dispatchKeyEvent" && type === "keyUp") {
+    return `key:${sessionId}:${params.code || params.key}`;
+  }
+  if (method === "Input.dispatchMouseEvent" && type === "mouseReleased") {
+    return `mouse:${sessionId}:${params.button}`;
+  }
+  if (
+    method === "Input.dispatchTouchEvent" &&
+    (type === "touchEnd" || type === "touchCancel")
+  ) {
+    return `touch:${sessionId}`;
+  }
+  return undefined;
+}
+
+function trackHeldInput(
+  method: string,
+  params: any,
+  sessionId?: string,
+): (() => void) | undefined {
+  if (!method.startsWith("Input.")) return undefined;
+  const signal = ambientAbortSignal();
+  const released = releaseKey(method, params, sessionId);
+  if (released) {
+    // Whoever releases it, the input is no longer held: once the release
+    // was sent, drop the cleanup record of the caller that pressed it. A
+    // failed release keeps the record, so cleanup still retries it.
+    const owner = pressOwners.get(released);
+    const mine = signal ? heldInput.get(signal) : undefined;
+    return () => {
+      mine?.delete(released);
+      if (pressOwners.get(released) !== owner) return;
+      owner?.delete(released);
+      pressOwners.delete(released);
+    };
+  }
+  const pressed = pressKey(method, params, sessionId);
+  if (!pressed) return undefined;
+  const previous = pressOwners.get(pressed);
+  const mine = signal ? heldInput.get(signal) : undefined;
+  if (previous && previous !== mine) previous.delete(pressed);
+  pressOwners.delete(pressed);
+  if (!signal) return undefined;
+  let held = mine;
+  if (!held) heldInput.set(signal, (held = new Map()));
+  pressOwners.set(pressed, held);
+  const target = {
+    method,
+    sessionId,
+    targetId: sessionId ? sessionTargets.get(sessionId) : undefined,
+    spaceId: gateSpaceProvider(),
+  };
+  if (method === "Input.dispatchKeyEvent") {
+    held.set(pressed, {
+      ...target,
+      params: {
+        type: "keyUp",
+        key: params.key,
+        code: params.code,
+        windowsVirtualKeyCode: params.windowsVirtualKeyCode,
+        nativeVirtualKeyCode: params.nativeVirtualKeyCode,
+      },
+    });
+  } else if (method === "Input.dispatchMouseEvent") {
+    held.set(pressed, {
+      ...target,
+      params: {
+        type: "mouseReleased",
+        x: params.x,
+        y: params.y,
+        button: params.button,
+        clickCount: params.clickCount ?? 1,
+      },
+    });
+  } else {
+    held.set(pressed, {
+      ...target,
+      params: { type: "touchCancel", touchPoints: [] },
+    });
+  }
+  return undefined;
+}
+
+/**
+ * Forget a press recorded against `sessionId`, when the command is about to
+ * be sent again on another session after the first was lost.
+ */
+function forgetHeldPress(method: string, params: any, sessionId?: string) {
+  const signal = ambientAbortSignal();
+  const pressed = pressKey(method, params, sessionId);
+  if (!pressed) return;
+  const held = signal && heldInput.get(signal);
+  if (pressOwners.get(pressed) === held) pressOwners.delete(pressed);
+  held?.delete(pressed);
+}
+
+/** Input still held by code that ran under `signal`, keyed for release. */
+export function heldInputEntries(
+  signal: AbortSignal,
+): Array<[string, HeldInput]> {
+  return [...(heldInput.get(signal) ?? [])];
+}
+
+const inputCleanedUp = new WeakSet<AbortSignal>();
+
+/** Cleanup ran for `signal`: drop the cancelled code's late input. */
+export function markInputCleanedUp(signal: AbortSignal): void {
+  inputCleanedUp.add(signal);
+}
+
+/** Forget a held input once its release was sent. */
+export function markInputReleased(signal: AbortSignal, key: string): void {
+  heldInput.get(signal)?.delete(key);
+}
+
 function rawCdp(
   method,
   params: any = {},
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
 ) {
+  try {
+    if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
+  } catch (error) {
+    return Promise.reject(error);
+  }
   const runtime = browserEgo();
   bindRuntimeCallbacks(runtime);
   const id = nextMessageId++;
@@ -530,8 +742,22 @@ function rawCdp(
     params,
     ...(sessionId ? { sessionId } : {}),
   });
+  // A request issued by a site plugin is abandoned on the SDK side when that
+  // plugin is cancelled (the browser may still finish it): the operation
+  // awaiting it unwinds at once and frees its gate lease in order.
+  const cancelSignal = ambientAbortSignal();
+  if (cancelSignal?.aborted) {
+    timeoutMs = Math.min(timeoutMs, CLEANUP_AFTER_CANCEL_TIMEOUT_MS);
+  }
   return new Promise<any>((resolve, reject) => {
+    const onCancel = () => {
+      if (!pending.has(id)) return;
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(cancelSignal!.reason);
+    };
     const timer = setTimeout(() => {
+      cancelSignal?.removeEventListener("abort", onCancel);
       pending.delete(id);
       // Commands sent outside browserCdp() skip its dialog check. Name the
       // dialog if one is what stalled this command.
@@ -552,17 +778,21 @@ function rawCdp(
       sessionId,
       resolve: (response) => {
         clearTimeout(timer);
+        cancelSignal?.removeEventListener("abort", onCancel);
         resolve(response);
       },
       reject: (error) => {
         clearTimeout(timer);
+        cancelSignal?.removeEventListener("abort", onCancel);
         reject(error);
       },
     });
+    cancelSignal?.addEventListener("abort", onCancel, { once: true });
     try {
       runtime.sendCDPMessage(payload);
     } catch (error) {
       clearTimeout(timer);
+      cancelSignal?.removeEventListener("abort", onCancel);
       pending.delete(id);
       reject(buildEgoError(error));
     }
@@ -575,17 +805,50 @@ export async function browserCdp(
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
 ) {
+  if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
+  // Once a cancelled plugin's held input was released by its cleanup, its own
+  // late releases are dropped: the Agent may have pressed that key since.
+  const ambient = ambientAbortSignal();
+  if (
+    ambient?.aborted &&
+    inputCleanedUp.has(ambient) &&
+    method.startsWith("Input.")
+  ) {
+    return {};
+  }
+  return sendBrowserCdp(method, params, sessionId, timeoutMs);
+}
+
+async function sendBrowserCdp(
+  method,
+  params: any = {},
+  sessionId = undefined,
+  timeoutMs = responseTimeoutMs(),
+) {
   // Test mock: cdpOverride bypasses everything including session injection.
   // Include the effective timeout so tests can verify timing contracts without
   // waiting for a real CDP deadline.
   if (state.cdpOverride) {
-    return state.cdpOverride(method, params, sessionId, timeoutMs);
+    const released = trackHeldInput(method, params, sessionId);
+    const response = await state.cdpOverride(
+      method,
+      params,
+      sessionId,
+      timeoutMs,
+    );
+    released?.();
+    return response;
   }
   const explicit = sessionId !== undefined;
   let effective = sessionId;
   if (!explicit && !BROWSER_LEVEL(method)) {
     effective = await ensureSession();
   }
+  // Held input is recorded with the session actually used, so cleanup
+  // releases it in that tab even if the default target changes meanwhile.
+  // A press is recorded before it is sent; a release clears the record only
+  // once it was sent, so a failed release is still retried by the cleanup.
+  const released = trackHeldInput(method, params, effective);
   const dialog =
     effective && !DIALOG_SAFE_METHOD(method) ? pendingDialog(effective) : null;
   if (dialog) {
@@ -596,6 +859,7 @@ export async function browserCdp(
   try {
     const response = await rawCdp(method, params, effective, timeoutMs);
     recordCommandState(method, params, effective, response);
+    released?.();
     return response;
   } catch (error) {
     const lost = SESSION_LOST.test(error?.message || "");
@@ -605,8 +869,14 @@ export async function browserCdp(
         : defaultTargetId;
       if (lostTargetId) clearTargetSession(lostTargetId);
       const fresh = await ensureSession(lostTargetId);
+      // The input is re-sent on the fresh session: track it there, or
+      // cleanup would try to release it on the dead one.
+      forgetHeldPress(method, params, effective);
+      const releasedFresh = trackHeldInput(method, params, fresh);
       const response = await rawCdp(method, params, fresh, timeoutMs);
       recordCommandState(method, params, fresh, response);
+      released?.();
+      releasedFresh?.();
       return response;
     }
     throw error;
@@ -690,9 +960,11 @@ export async function ensureSession(
   defaultTargetId = targetId;
   const target = targetState(targetId);
   if (target.sessionInflight) {
-    return target.sessionInflight;
+    return abortableWait(target.sessionInflight);
   }
-  target.sessionInflight = (async () => {
+  // Shared by every caller that needs this session: start it as shared work,
+  // so a cancelled plugin's cleanup cannot unref its timers.
+  target.sessionInflight = runAsSharedWork(async () => {
     try {
       if (!target.sessionId) {
         const attached = await rawCdp(
@@ -718,8 +990,8 @@ export async function ensureSession(
     } finally {
       target.sessionInflight = null;
     }
-  })();
-  return target.sessionInflight;
+  });
+  return abortableWait(target.sessionInflight);
 }
 
 /**
@@ -1070,6 +1342,14 @@ export async function pageNetworkSessions(
 }
 
 /**
+ * Turning interception off is housekeeping, also run by a cancelled site
+ * plugin's cleanup, which waits at most 3 s (runAmbientCleanups). A shorter
+ * timeout lets the request settle within that budget, so no response timer
+ * outlives the cleanup and keeps the round's process alive.
+ */
+const CHOOSER_DISABLE_TIMEOUT_MS = 2_000;
+
+/**
  * Suppress the operating-system file picker and observe the next chooser in
  * one Page session. The caller owns the short-lived interception and must
  * dispose it after setting files or completing an input action.
@@ -1110,39 +1390,62 @@ export function prepareFileChooser(
       if (cancel) {
         // An empty file list completes the intercepted chooser without opening
         // the native picker or changing the input's current selection.
+        // Bounded like the disable below: disposal awaits it, and a stalled
+        // response would otherwise hold the action's gate for the full CDP
+        // timeout, also after a cancelled site plugin reported TIMEOUT.
         interception.cancelPromise = rawCdp(
           "DOM.setFileInputFiles",
           { files: [], backendNodeId: value.backendNodeId },
           sessionId,
+          CHOOSER_DISABLE_TIMEOUT_MS,
         ).catch(() => {});
       }
     },
     peek() {
       return observed;
     },
-    async dispose(reason?: Error) {
-      if (target.fileChooserInterception !== interception) return;
+    dispose(reason?: Error): Promise<void> {
+      // A second call (a cancelled site plugin's cleanup while the action
+      // disposes) waits for the disposal in progress instead of returning
+      // before it finished.
+      if (interception.disposal) return interception.disposal;
+      if (target.fileChooserInterception !== interception) {
+        return Promise.resolve();
+      }
       target.fileChooserInterception = null;
       clearTimeout(interception.timer);
       if (!observed && reason) rejectEvent(reason);
-      await interception.ready.catch(() => {});
-      await interception.cancelPromise;
-      const disable = rawCdp(
-        "Page.setInterceptFileChooserDialog",
-        { enabled: false },
-        sessionId,
-      ).catch(() => {});
-      if (target.pendingDialog) {
-        // Chromium can hold this housekeeping response until the modal dialog
-        // closes. Send it now, but do not keep the triggering action's gate
-        // occupied; Page.handleJavaScriptDialog must be able to run next.
-        void disable;
-        return;
-      }
-      await disable;
+      interception.disposal = (async () => {
+        await interception.ready.catch(() => {});
+        await interception.cancelPromise;
+        const disable = rawCdp(
+          "Page.setInterceptFileChooserDialog",
+          { enabled: false },
+          sessionId,
+          CHOOSER_DISABLE_TIMEOUT_MS,
+        ).catch(() => {});
+        if (target.pendingDialog) {
+          // Chromium can hold this housekeeping response until the modal
+          // dialog closes. Send it now, but do not keep the triggering
+          // action's gate occupied; Page.handleJavaScriptDialog must be able
+          // to run next.
+          void disable;
+          return;
+        }
+        await disable;
+      })();
+      return interception.disposal;
     },
   };
   target.fileChooserInterception = interception;
+  // A cancelled site plugin must not leave the Page intercepting choosers,
+  // also after the chooser opened and before setFiles() disposed it. The
+  // cleanup stays registered until the plugin ends: dispose() waits for a
+  // disposal in progress, and is a no-op once another interception replaced
+  // this one.
+  onAmbientCleanup(() =>
+    interception.dispose(new Error("the site plugin was cancelled")),
+  );
   interception.ready = rawCdp(
     "Page.setInterceptFileChooserDialog",
     { enabled: true },
@@ -1161,6 +1464,7 @@ export function prepareFileChooser(
             "Page.setInterceptFileChooserDialog",
             { enabled: false },
             sessionId,
+            CHOOSER_DISABLE_TIMEOUT_MS,
           ).catch(() => {});
         }
       }, timeoutMs);
@@ -1168,6 +1472,15 @@ export function prepareFileChooser(
     .catch((error) => {
       if (target.fileChooserInterception === interception) {
         target.fileChooserInterception = null;
+        // The enable may have reached the browser although its response did
+        // not (a cancelled site plugin abandons it): turn interception off,
+        // or the native file picker stays suppressed.
+        void rawCdp(
+          "Page.setInterceptFileChooserDialog",
+          { enabled: false },
+          sessionId,
+          CHOOSER_DISABLE_TIMEOUT_MS,
+        ).catch(() => {});
       }
       rejectEvent(error);
       throw error;
@@ -1318,9 +1631,12 @@ function sharedSetupCommand(
 ): Promise<void> {
   let inflight: Promise<void> | null = target[key];
   if (!inflight) {
-    inflight = rawCdp(method, params, sessionId).then(() => {
-      if (target.sessionId === sessionId) onSuccess();
-    });
+    // Shared with later callers: not owned by a plugin that may be cancelled.
+    inflight = runAsSharedWork(() => rawCdp(method, params, sessionId)).then(
+      () => {
+        if (target.sessionId === sessionId) onSuccess();
+      },
+    );
     target[key] = inflight;
     const clear = () => {
       if (target[key] === inflight) target[key] = null;
@@ -1330,7 +1646,11 @@ function sharedSetupCommand(
   return waitForSharedCdpRequest(inflight, method, sessionId, timeoutMs);
 }
 
-/** Bound one caller's wait without cancelling the shared CDP request. */
+/**
+ * Bound one caller's wait without cancelling the shared CDP request. A
+ * cancelled site plugin also stops waiting: it may hold the native gate, and
+ * the request itself keeps running for the other callers.
+ */
 function waitForSharedCdpRequest(
   request: Promise<void>,
   method: string,
@@ -1338,7 +1658,7 @@ function waitForSharedCdpRequest(
   timeoutMs: number,
 ): Promise<void> {
   const callerTimeoutMs = Math.max(1, timeoutMs);
-  return new Promise((resolve, reject) => {
+  const wait = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       // Mirror rawCdp's timeout: name a dialog if one is what stalled it.
       const dialog = DIALOG_SAFE_METHOD(method)
@@ -1352,17 +1672,25 @@ function waitForSharedCdpRequest(
           : new CdpRequestTimeoutError(method, callerTimeoutMs, sessionId),
       );
     }, callerTimeoutMs);
+    const signal = ambientAbortSignal();
+    const stop = () => clearTimeout(timer);
+    signal?.addEventListener("abort", stop, { once: true });
+    const settle = () => {
+      stop();
+      signal?.removeEventListener("abort", stop);
+    };
     request.then(
       () => {
-        clearTimeout(timer);
+        settle();
         resolve();
       },
       (error) => {
-        clearTimeout(timer);
+        settle();
         reject(error);
       },
     );
   });
+  return abortableWait(wait);
 }
 
 function initializeAutoAttachedTarget(

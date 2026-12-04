@@ -23,6 +23,7 @@ import {
   touchTaskSpaceForRound,
   rollbackCreatedTaskSpace,
 } from "./page-model.js";
+import { installPluginRuntime, pluginHelpers } from "./plugins/api.js";
 
 export { NAME } from "./state.js";
 export { cdp, js } from "./cdp-eval.js";
@@ -70,6 +71,13 @@ export {
 } from "./driver/waits.js";
 export { uploadFile } from "./driver/files.js";
 export { browserFetch, serverFetch } from "./http.js";
+export {
+  plugins,
+  installPlugin,
+  updatePlugin,
+  removePlugin,
+  runPluginMaintenance,
+} from "./plugins/api.js";
 
 /**
  * List Agent-owned and user-owned spaces exposed by ego lite.
@@ -665,6 +673,7 @@ export function helperContext(
     handOffTaskSpace,
     takeOverTaskSpace,
     waitForAgentControl,
+    ...pluginHelpers,
     ...extra,
   };
   return {
@@ -702,5 +711,8 @@ export async function loadAgentHelpers() {
   }
   return out;
 }
+
+// Plugins receive the same helper set as an Agent script.
+installPluginRuntime(() => helperContext());
 
 export const __testing = { setOverrides, decodeUnserializableJsValue };

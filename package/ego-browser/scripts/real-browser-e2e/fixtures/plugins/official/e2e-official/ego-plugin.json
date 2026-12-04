@@ -1,0 +1,27 @@
+{
+  "id": "e2e-official",
+  "version": "1.0.0",
+  "description": "Real-browser E2E fixture for the official index.",
+  "engines": { "egoPluginApi": 1 },
+  "domains": ["127.0.0.1"],
+  "commands": {
+    "echo": {
+      "entry": "echo.mjs",
+      "description": "Echoes its text with the caller Page's title.",
+      "readOnly": true,
+      "args": {
+        "type": "object",
+        "required": ["text"],
+        "properties": { "text": { "type": "string", "minLength": 1 } }
+      },
+      "returns": {
+        "type": "object",
+        "required": ["text", "title"],
+        "properties": {
+          "text": { "type": "string" },
+          "title": { "type": "string" }
+        }
+      }
+    }
+  }
+}

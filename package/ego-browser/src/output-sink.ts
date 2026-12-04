@@ -33,6 +33,26 @@ let flushed = false;
 let lifecycleHooked = false;
 let finalizing = false;
 let hardStopsSuppressed = 0;
+let finalizers: RoundFinalizer[] = [];
+let finalizersRun: Promise<void> | null = null;
+let preface: string[] = [];
+
+/**
+ * Async work that runs once after the script settled and before output is
+ * flushed, such as site plugin hints. It may return text, which is written
+ * before the round's own output: hosts that cut long tool output keep its
+ * start, so a hint after a large snapshot would never reach the Agent. A hard
+ * stop or a thrown script skips it.
+ */
+export type RoundFinalizer = () => Promise<RoundFinalizerResult | undefined>;
+
+/**
+ * Text to put before the round's output, and an optional `commit` that runs only once the sink has
+ * accepted the text (a finalizer past its deadline is dropped and never
+ * committed), for example to record a hint as shown.
+ */
+export type RoundFinalizerResult = { text: string; commit?: () => void };
+const FINALIZER_TIMEOUT_MS = 5_000;
 
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 export function bufferOutput(chunk: string): void {
@@ -67,6 +87,60 @@ export function markHardStop(message: string): void {
   }
 }
 
+/** True once this round recorded a hard stop (the user took control, ...). */
+export function hardStopRecorded(): boolean {
+  return hardStopMessage !== null;
+}
+
+/** Register a finalizer for the current round; see RoundFinalizer. */
+export function registerRoundFinalizer(finalizer: RoundFinalizer): void {
+  finalizers.push(finalizer);
+}
+
+/** Run registered finalizers once, each bounded by a short timeout. */
+export function runRoundFinalizers(): Promise<void> {
+  if (finalizersRun) return finalizersRun;
+  const pending = finalizers;
+  finalizers = [];
+  finalizersRun = (async () => {
+    if (hardStopMessage !== null) return;
+    // A finalizer only decorates a finished round. An ego call it makes can
+    // hit a space the round just finished or handed off; that must not mark
+    // the round as hard-stopped and discard its output.
+    hardStopsSuppressed += 1;
+    try {
+      for (const finalizer of pending) {
+        await runFinalizer(finalizer);
+      }
+    } finally {
+      hardStopsSuppressed -= 1;
+    }
+  })();
+  return finalizersRun;
+}
+
+async function runFinalizer(finalizer: RoundFinalizer): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      finalizer(),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(resolve, FINALIZER_TIMEOUT_MS, undefined);
+      }),
+    ]);
+    if (result?.text) {
+      preface.push(
+        result.text.endsWith("\n") ? result.text : `${result.text}\n`,
+      );
+      result.commit?.();
+    }
+  } catch {
+    // Finalizers add hints; their failures must not change the round.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Emit the run's output exactly once.
  *
@@ -91,6 +165,7 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
       );
     }
   } else {
+    if (!thrown) for (const chunk of preface) stream.write(chunk);
     for (const chunk of buffer) stream.write(chunk);
     const status = formatRoundStatus(pageNotices);
     if (status.remainingNotices.length > 0) {
@@ -99,6 +174,7 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
     if (status.line) stream.write(status.line);
   }
   buffer = [];
+  preface = [];
 }
 
 /**
@@ -107,11 +183,16 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
  * the meantime must not turn its output into a hard stop: errors from this
  * read only mark that space `unknown`. Never rejects.
  */
-export async function finalizeRoundStatus(): Promise<void> {
+export async function finalizeRoundStatus({
+  thrown = false,
+}: { thrown?: boolean } = {}): Promise<void> {
   if (hardStopMessage !== null) return;
   hardStopsSuppressed += 1;
   try {
     await refreshRoundStatus();
+    // A thrown round drops its preface, so its finalizers (plugin hints,
+    // which record what they showed) must not run.
+    if (!thrown) await runRoundFinalizers();
   } finally {
     hardStopsSuppressed -= 1;
   }
@@ -122,6 +203,9 @@ export function resetSink(): void {
   buffer = [];
   hardStopMessage = null;
   flushed = false;
+  finalizers = [];
+  finalizersRun = null;
+  preface = [];
   finalizing = false;
   resetPageNotices();
   resetRoundStatus();
@@ -166,7 +250,10 @@ export function installLifecycleFlush(
     : stream;
   lifecycle.on("beforeExit", () => {
     if (flushed || finalizing) return;
-    if (hardStopMessage !== null || !roundStatusNeedsRefresh()) {
+    if (
+      hardStopMessage !== null ||
+      (!roundStatusNeedsRefresh() && finalizers.length === 0)
+    ) {
       flushSink(writer, false);
       return;
     }

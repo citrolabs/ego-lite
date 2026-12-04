@@ -17,6 +17,7 @@ import {
   subscribePageEvents,
   responseTimeoutMs,
 } from "../dist/src/browser-runtime.js";
+import { runWithAbortSignal } from "../dist/src/plugin-hooks.js";
 
 test("browserCdp exposes a typed transport timeout", async () => {
   const previous = globalThis.ego;
@@ -287,6 +288,145 @@ test("frame session discovery fails fast when the page session is lost", async (
       /Session with given id not found/,
     );
     assert.equal(frameTreeAttempts, 1);
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("input a plugin presses again after session loss is tracked on the fresh session", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  const { heldInputEntries } = await import("../dist/src/browser-runtime.js");
+  const previous = globalThis.ego;
+  let attachments = 0;
+  const runtime = {
+    async listTabs() {
+      return { tabs: [{ targetId: "page-input", active: true }] };
+    },
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      let result = {};
+      let error;
+      if (request.method === "Target.getTargets") {
+        result = { targetInfos: [{ targetId: "page-input", type: "page" }] };
+      } else if (request.method === "Target.attachToTarget") {
+        attachments += 1;
+        result = { sessionId: `s${attachments}` };
+      } else if (
+        request.method === "Input.dispatchKeyEvent" &&
+        request.sessionId === "s1"
+      ) {
+        error = { message: "Session with given id not found" };
+      }
+      queueMicrotask(() => {
+        runtime.onCDPMessage(
+          JSON.stringify({
+            id: request.id,
+            ...(error ? { error } : { result }),
+          }),
+        );
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    invalidateSession();
+    const controller = new AbortController();
+    await runWithAbortSignal(controller.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        key: "Shift",
+        code: "ShiftLeft",
+      }),
+    );
+    const held = heldInputEntries(controller.signal);
+    assert.equal(held.length, 1, "one press is held");
+    assert.equal(held[0][1].sessionId, "s2", "on the fresh session");
+    assert.equal(held[0][1].targetId, "page-input");
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("a press by another caller takes the input over from a plugin's cleanup", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  const { heldInputEntries } = await import("../dist/src/browser-runtime.js");
+  const previous = globalThis.ego;
+  let failKeyUp = false;
+  const runtime = {
+    async listTabs() {
+      return { tabs: [{ targetId: "page-owner", active: true }] };
+    },
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      let result = {};
+      if (request.method === "Target.getTargets") {
+        result = { targetInfos: [{ targetId: "page-owner", type: "page" }] };
+      } else if (request.method === "Target.attachToTarget") {
+        result = { sessionId: "s-owner" };
+      }
+      const error =
+        failKeyUp && request.params?.type === "keyUp"
+          ? { message: "keyUp failed" }
+          : undefined;
+      queueMicrotask(() => {
+        runtime.onCDPMessage(
+          JSON.stringify({
+            id: request.id,
+            ...(error ? { error } : { result }),
+          }),
+        );
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    invalidateSession();
+    const shift = { type: "keyDown", key: "Shift", code: "ShiftLeft" };
+    const plugin = new AbortController();
+    await runWithAbortSignal(plugin.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    assert.equal(heldInputEntries(plugin.signal).length, 1);
+    // The Agent presses Shift itself: the plugin's cleanup must not lift it.
+    await browserCdp("Input.dispatchKeyEvent", shift);
+    assert.deepEqual(heldInputEntries(plugin.signal), []);
+
+    // Same for another plugin's press.
+    await runWithAbortSignal(plugin.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    const other = new AbortController();
+    await runWithAbortSignal(other.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    assert.deepEqual(heldInputEntries(plugin.signal), []);
+    assert.equal(heldInputEntries(other.signal).length, 1);
+
+    // The Agent releases a plugin's press and presses again: the plugin's
+    // cleanup must not lift the new press either.
+    const third = new AbortController();
+    await runWithAbortSignal(third.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    await browserCdp("Input.dispatchKeyEvent", { ...shift, type: "keyUp" });
+    assert.deepEqual(heldInputEntries(third.signal), [], "released");
+    await browserCdp("Input.dispatchKeyEvent", shift);
+    assert.deepEqual(heldInputEntries(third.signal), []);
+
+    // A release that fails leaves the press for the plugin's cleanup.
+    const fourth = new AbortController();
+    await runWithAbortSignal(fourth.signal, () =>
+      browserCdp("Input.dispatchKeyEvent", shift),
+    );
+    failKeyUp = true;
+    await assert.rejects(
+      browserCdp("Input.dispatchKeyEvent", { ...shift, type: "keyUp" }),
+    );
+    assert.equal(heldInputEntries(fourth.signal).length, 1, "still held");
   } finally {
     invalidateSession();
     if (previous === undefined) delete globalThis.ego;
@@ -711,6 +851,38 @@ test("Page network session discovery honors its transport timeout", async () => 
   }
 });
 
+test("cleanup sent after a plugin was cancelled waits briefly, not the full timeout", async () => {
+  const previous = globalThis.ego;
+  // The renderer never answers.
+  globalThis.ego = { sendCDPMessage() {} };
+  try {
+    const controller = new AbortController();
+    controller.abort(new Error("plugin cancelled"));
+    const startedAt = performance.now();
+    await assert.rejects(
+      runWithAbortSignal(controller.signal, () =>
+        browserCdp(
+          "Runtime.releaseObject",
+          { objectId: "o-1" },
+          "session:page",
+          15_000,
+        ),
+      ),
+      (error) => {
+        assert(error instanceof CdpRequestTimeoutError);
+        assert.equal(error.method, "Runtime.releaseObject");
+        assert.equal(error.timeoutMs, 1000);
+        return true;
+      },
+    );
+    assert(performance.now() - startedAt < 1500);
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 test("a shorter network-tracking waiter does not cancel shared initialization", async () => {
   const previous = globalThis.ego;
   let delayedNetworkEnable;
@@ -1027,6 +1199,87 @@ test("an OOPIF document request can finish in its child session", async () => {
       networkActivity([mainSession]).inflight,
       0,
       "destroying a reattached OOPIF removes its migrated document request",
+    );
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("a cancelled plugin stops waiting for shared network tracking", async () => {
+  const previous = globalThis.ego;
+  let releaseNetworkEnable;
+  const methods = [];
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      methods.push([request.method, request.sessionId]);
+      let result = {};
+      if (request.method === "Target.attachToTarget") {
+        result = { sessionId: `session:${request.params.targetId}` };
+      } else if (request.method === "Target.getTargets") {
+        result = { targetInfos: [{ targetId: "page-main", type: "page" }] };
+      }
+      const respond = () => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      };
+      if (
+        request.method === "Network.enable" &&
+        request.sessionId === "session:frame-child"
+      ) {
+        // Held, like a Page whose pending navigation has not committed.
+        releaseNetworkEnable = respond;
+        return;
+      }
+      queueMicrotask(respond);
+    },
+  };
+  globalThis.ego = runtime;
+
+  try {
+    const mainSessionId = await ensureSession("page-main");
+    runtime.onCDPMessage(
+      JSON.stringify({
+        sessionId: mainSessionId,
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "session:frame-child",
+          targetInfo: {
+            targetId: "frame-child",
+            type: "iframe",
+            parentFrameId: "page-main",
+          },
+          waitingForDebugger: false,
+        },
+      }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(typeof releaseNetworkEnable, "function");
+
+    // A plugin waits with a long budget, then times out and is cancelled.
+    const controller = new AbortController();
+    const reason = new Error("plugin cancelled");
+    const waiting = runWithAbortSignal(controller.signal, () =>
+      ensureNetworkTracking(["session:frame-child"], 5_000),
+    );
+    const startedAt = performance.now();
+    setTimeout(() => controller.abort(reason), 10);
+    await assert.rejects(waiting, (error) => error === reason);
+    assert(
+      performance.now() - startedAt < 200,
+      "cancellation must end the wait, not the 5 s budget",
+    );
+
+    // The shared request keeps running and completes for later callers.
+    releaseNetworkEnable();
+    await ensureNetworkTracking(["session:frame-child"], 100);
+    assert.equal(
+      methods.filter(
+        ([method, sessionId]) =>
+          method === "Network.enable" && sessionId === "session:frame-child",
+      ).length,
+      1,
     );
   } finally {
     invalidateSession();
@@ -2341,6 +2594,259 @@ test("file chooser interception suppresses the native picker and returns its inp
   }
 });
 
+test("a second file chooser dispose waits for the disposal in progress, and a stalled chooser cancel is bounded", async () => {
+  const previous = globalThis.ego;
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      // The automatic chooser cancel never answers.
+      if (request.method === "DOM.setFileInputFiles") return;
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-stalled-cancel" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-stalled-cancel",
+      flatten: true,
+    });
+    const sessionId = attached.result.sessionId;
+    const interception = prepareFileChooser(sessionId, {
+      timeoutMs: 60_000,
+      cancel: true,
+    });
+    await interception.ready;
+    runtime.onCDPMessage(
+      JSON.stringify({
+        sessionId,
+        method: "Page.fileChooserOpened",
+        params: { backendNodeId: 9, frameId: "frame", mode: "selectSingle" },
+      }),
+    );
+    await interception.event;
+
+    const started = Date.now();
+    const first = interception.dispose();
+    let secondDone = false;
+    const second = interception
+      .dispose(new Error("the site plugin was cancelled"))
+      .then(() => {
+        secondDone = true;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(
+      secondDone,
+      false,
+      "the second dispose waits for the first one's stalled cancel",
+    );
+    await Promise.all([first, second]);
+    assert(
+      Date.now() - started < 5_000,
+      `disposal is bounded by the chooser cancel timeout (${Date.now() - started}ms)`,
+    );
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("a cancelled site plugin's file chooser waiter is disposed by its cleanup", async () => {
+  const { runAmbientCleanups, runWithAbortSignal } =
+    await import("../dist/src/plugin-hooks.js");
+  const previous = globalThis.ego;
+  const calls = [];
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      calls.push(request);
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-plugin-upload" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-plugin-upload",
+      flatten: true,
+    });
+    const sessionId = attached.result.sessionId;
+    const controller = new AbortController();
+    const interception = runWithAbortSignal(controller.signal, () =>
+      prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
+    );
+    await interception.ready;
+    controller.abort(new Error("plugin timed out"));
+    await runAmbientCleanups(controller.signal);
+
+    await assert.rejects(interception.event, /site plugin was cancelled/);
+    assert(
+      calls.some(
+        (call) =>
+          call.method === "Page.setInterceptFileChooserDialog" &&
+          call.params.enabled === false,
+      ),
+      "interception was turned off",
+    );
+    // The caller can wait for a chooser on the same Page again.
+    const next = prepareFileChooser(sessionId, {
+      timeoutMs: 1_000,
+      cancel: false,
+    });
+    await next.ready;
+    await next.dispose();
+
+    // Cancelled after the chooser opened but before setFiles() disposed it.
+    calls.length = 0;
+    const opened = new AbortController();
+    const received = runWithAbortSignal(opened.signal, () =>
+      prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
+    );
+    await received.ready;
+    runtime.onCDPMessage(
+      JSON.stringify({
+        sessionId,
+        method: "Page.fileChooserOpened",
+        params: { backendNodeId: 7, frameId: "frame", mode: "selectSingle" },
+      }),
+    );
+    assert.equal((await received.event).backendNodeId, 7);
+    opened.abort(new Error("plugin timed out"));
+    await runAmbientCleanups(opened.signal);
+    assert(
+      calls.some(
+        (call) =>
+          call.method === "Page.setInterceptFileChooserDialog" &&
+          call.params.enabled === false,
+      ),
+      "interception was turned off after the chooser opened",
+    );
+    const again = prepareFileChooser(sessionId, {
+      timeoutMs: 1_000,
+      cancel: false,
+    });
+    await again.ready;
+    await again.dispose();
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("a site plugin cancelled before the chooser interception is enabled turns it off", async () => {
+  const { runAmbientCleanups, runWithAbortSignal } =
+    await import("../dist/src/plugin-hooks.js");
+  const previous = globalThis.ego;
+  const calls = [];
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      calls.push(request);
+      // The enable is held: its response never arrives.
+      if (
+        request.method === "Page.setInterceptFileChooserDialog" &&
+        request.params.enabled === true
+      ) {
+        return;
+      }
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-enable-held" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-enable-held",
+      flatten: true,
+    });
+    const sessionId = attached.result.sessionId;
+    const controller = new AbortController();
+    const interception = runWithAbortSignal(controller.signal, () =>
+      prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
+    );
+    void interception.ready.catch(() => {});
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort(new Error("plugin timed out"));
+    await interception.ready.catch(() => {});
+    await runAmbientCleanups(controller.signal);
+    assert(
+      calls.some(
+        (call) =>
+          call.method === "Page.setInterceptFileChooserDialog" &&
+          call.params.enabled === false,
+      ),
+      "interception was turned off",
+    );
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("a plugin's chooser cleanup leaves no response timer behind when the browser does not answer", async () => {
+  const { runAmbientCleanups, runWithAbortSignal } =
+    await import("../dist/src/plugin-hooks.js");
+  const previous = globalThis.ego;
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      // The disable is never answered.
+      if (
+        request.method === "Page.setInterceptFileChooserDialog" &&
+        request.params.enabled === false
+      ) {
+        return;
+      }
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-silent-disable" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  const timers = () =>
+    process.getActiveResourcesInfo().filter((kind) => kind === "Timeout")
+      .length;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-silent-disable",
+      flatten: true,
+    });
+    const sessionId = attached.result.sessionId;
+    const controller = new AbortController();
+    const interception = runWithAbortSignal(controller.signal, () =>
+      prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
+    );
+    await interception.ready;
+    controller.abort(new Error("plugin timed out"));
+    const before = timers();
+    await runAmbientCleanups(controller.signal);
+    // The waiter's own timer was cleared; no 15 s response timer remains.
+    assert.ok(timers() < before, "no timer outlives the cleanup");
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 function pageEnableHoldingRuntime(methods) {
   const held = new Map();
   const runtime = {
@@ -2503,5 +3009,53 @@ test("the runtime response timeout defaults to 15 s and honors a test override",
     if (previous === undefined)
       delete process.env.EGO_BROWSER_RESPONSE_TIMEOUT_MS;
     else process.env.EGO_BROWSER_RESPONSE_TIMEOUT_MS = previous;
+  }
+});
+
+test("a cancelled plugin stops waiting for a stalled session attachment others still share", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+  const previous = globalThis.ego;
+  let releaseAttach;
+  const runtime = {
+    async listTabs() {
+      return { tabs: [{ targetId: "page-held", active: true }] };
+    },
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      const answer = (result) =>
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      if (request.method === "Target.attachToTarget") {
+        // Held until the test releases it, like a browser that stalls.
+        releaseAttach = () => answer({ sessionId: "held-session" });
+        return;
+      }
+      queueMicrotask(() => answer({}));
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    invalidateSession();
+    const controller = new AbortController();
+    const pluginWait = runWithAbortSignal(controller.signal, () =>
+      ensureSession("page-held", 10_000),
+    );
+    while (!releaseAttach) await new Promise((r) => setTimeout(r, 5));
+    const reason = new Error("plugin timed out");
+    const started = Date.now();
+    controller.abort(reason);
+    await assert.rejects(pluginWait, (error) => error === reason);
+    assert.ok(
+      Date.now() - started < 1_000,
+      "the cancelled caller stops at once",
+    );
+
+    // The attachment keeps running for everyone else.
+    const later = ensureSession("page-held", 10_000);
+    releaseAttach();
+    assert.equal(await later, "held-session");
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
   }
 });

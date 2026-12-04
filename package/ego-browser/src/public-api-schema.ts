@@ -98,6 +98,36 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
       "Resume an Agent-owned space after user approval and return TaskSpace.",
   },
   {
+    name: "plugins",
+    signature: "await plugins(urlOrHost? | { query?, url? })",
+    summary:
+      "List site plugins (local, installed, and official ones still downloading in the background) with their page.runPlugin calls, arguments, and result shapes.",
+  },
+  {
+    name: "installPlugin",
+    signature: "await installPlugin(source, { allowThirdParty? })",
+    summary:
+      "Install an official plugin id, or a third-party directory, bundle URL, .git URL, or github:owner/repo[/path][#ref]. Third-party plugins run with your script's full access: install one only when the user explicitly asked, with allowThirdParty: true.",
+  },
+  {
+    name: "updatePlugin",
+    signature: "await updatePlugin(id?)",
+    summary:
+      "Update installed plugins to their newest version now; third-party plugins update only this way.",
+  },
+  {
+    name: "runPluginMaintenance",
+    signature: "await runPluginMaintenance()",
+    summary:
+      "Download and update official plugins now, and uninstall ones the official index no longer lists. Ego runs this in the background on its own; call it only when the user asks to refresh plugins.",
+  },
+  {
+    name: "removePlugin",
+    signature: "await removePlugin(id)",
+    summary:
+      "Remove an installed plugin; background maintenance does not reinstall an official one until you install it again.",
+  },
+  {
     name: "TaskSpace.spaceId",
     signature: "task.spaceId",
     summary: "Stable numeric identifier for this task space.",
@@ -561,6 +591,13 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     signature: "await fileChooser.setFiles(pathOrPaths)",
     summary:
       "Set files on an intercepted chooser and return any JavaScript dialog opened by the upload.",
+  },
+  {
+    name: "Page.runPlugin",
+    signature: "await page.runPlugin(ref, args?, { timeout? })",
+    summary:
+      'Run a site plugin command such as "x/timeline" with this Page and return its structured result. Official plugins install and update silently; errors carry a code and a Next: step. timeout defaults to 120000.',
+    options: { timeout },
   },
   {
     name: "Page.close",
