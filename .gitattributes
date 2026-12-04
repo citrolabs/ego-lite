@@ -1,0 +1,4 @@
+# Check text files out with LF on every platform. With Git for Windows'
+# default core.autocrlf=true they would arrive as CRLF, and the build embeds
+# Markdown sources (the usage guide and the Skills) into its output verbatim.
+* text=auto eol=lf
