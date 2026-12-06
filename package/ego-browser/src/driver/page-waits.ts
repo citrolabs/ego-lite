@@ -1,11 +1,12 @@
 import {
   isCdpRequestTimeoutError,
+  isExecutionContextLostError,
   isFrameLifecycleError,
   isSessionLostError,
 } from "../browser-runtime.js";
 import {
   ElementResolutionError,
-  resolveElementObjectId,
+  inspectSelectorState,
 } from "../element-resolver.js";
 import { type RefMap } from "../ref-map.js";
 
@@ -134,9 +135,6 @@ const STOP_PENDING_NAVIGATION_TIMEOUT_MS = 1_000;
 const PREVIOUS_DOCUMENT_PROBE_TIMEOUT_MS = 500;
 const NAVIGATION_DEADLINE_PROBE_TIMEOUT_MS = 250;
 
-const VISIBILITY_FUNCTION =
-  "function(){if(typeof this.checkVisibility==='function')return this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const s=getComputedStyle(this);const r=this.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0'&&r.width>0&&r.height>0;}";
-
 /** Wait for a selector inside one explicit Page session. */
 export async function waitForSelectorInPage(
   services: PageWaitServices,
@@ -153,13 +151,13 @@ export async function waitForSelectorInPage(
   }
   const timeoutMs = options.timeout ?? 10_000;
   const state = options.state ?? "visible";
+  const checkVisibility = state === "visible" || state === "hidden";
 
   const deadline = services.now() + timeoutMs;
   let iframeSessions: Map<string, string> | undefined;
   let refreshFrames = false;
   let nextDiscoveryAt = 0;
   while (true) {
-    let resolved: { objectId: string; sessionId: string } | undefined;
     try {
       if (
         !iframeSessions ||
@@ -171,28 +169,21 @@ export async function waitForSelectorInPage(
         nextDiscoveryAt = services.now() + FRAME_DISCOVERY_REFRESH_INTERVAL_MS;
         refreshFrames = false;
       }
-      resolved = await resolveElementObjectId(
+      const observed = await inspectSelectorState(
         cdpAdapter(services),
         sessionId,
         refMap,
         selector,
         iframeSessions,
+        { checkVisibility },
       );
-      if (state === "attached") return true;
-      if (state !== "detached") {
-        const response = await services.cdp(
-          "Runtime.callFunctionOn",
-          {
-            functionDeclaration: VISIBILITY_FUNCTION,
-            objectId: resolved.objectId,
-            returnByValue: true,
-            awaitPromise: false,
-          },
-          resolved.sessionId,
-        );
-        const visible = response?.result?.value === true;
-        if (state === "visible" ? visible : !visible) return true;
-      }
+      if (state === "attached" && observed.matched > 0) return true;
+      if (state === "detached" && observed.matched === 0) return true;
+      if (state === "visible" && observed.visible > 0) return true;
+      if (state === "hidden" && observed.visible === 0) return true;
+      // The element may appear or disappear in a newly added iframe; refresh
+      // frame sessions at a throttled cadence while polling.
+      refreshFrames = true;
     } catch (error) {
       // Frame discovery is bounded by the remaining budget; a transport timeout
       // at the deadline is this wait's own timeout, not a distinct failure.
@@ -204,23 +195,11 @@ export async function waitForSelectorInPage(
       }
       if (error instanceof ElementResolutionError) {
         if (state === "detached" || state === "hidden") return true;
-        // The element may live in an iframe that appears later; re-enumerate
-        // frames at a throttled cadence while polling.
         refreshFrames = true;
       } else {
         // A frame or its session vanished: rediscover before the next attempt.
         refreshFrames = true;
         nextDiscoveryAt = 0;
-      }
-    } finally {
-      if (resolved?.objectId) {
-        await services
-          .cdp(
-            "Runtime.releaseObject",
-            { objectId: resolved.objectId },
-            resolved.sessionId,
-          )
-          .catch(() => {});
       }
     }
     const remaining = deadline - services.now();
@@ -236,10 +215,7 @@ function isRetryableSelectorWaitError(
   error: unknown,
   pageSessionId: string,
 ): boolean {
-  if (
-    isTransientElementError(error) ||
-    isTransientNavigationContextError(error)
-  )
+  if (isTransientElementError(error) || isExecutionContextLostError(error))
     return true;
   // A lost iframe session is recovered by rediscovery. A lost Page session is
   // terminal: never report a closed page as "hidden" or keep polling it.
@@ -275,7 +251,7 @@ export async function waitForURLInPage(
     } catch (error) {
       if (isRuntimeEvaluateTimeout(error)) {
         if (services.now() >= deadline) break;
-      } else if (!isTransientNavigationContextError(error)) {
+      } else if (!isExecutionContextLostError(error)) {
         throw error;
       }
     }
@@ -922,7 +898,7 @@ function navigationTimeout(
     const where = `${details.url ? ` at ${JSON.stringify(details.url)}` : ""}${details.readyState ? ` with document.readyState=${JSON.stringify(details.readyState)}` : ""}`;
     state = stopped
       ? `; navigation committed${where}, but its loading was stopped at the deadline. Call page.reload({ timeout }) if the rest of the document is required.`
-      : `; navigation committed${where}. ${navigationTimeoutNextStep(waitUntil)}`;
+      : `; navigation committed${where}. ${navigationTimeoutNextStep(waitUntil, details.readyState)}`;
   } else if (stopped || details.pending) {
     state = pendingNavigationNote(
       `the navigation${details.requestedUrl ? ` to ${JSON.stringify(details.requestedUrl)}` : ""}`,
@@ -943,12 +919,21 @@ function navigationTimeout(
   );
 }
 
-function navigationTimeoutNextStep(waitUntil: PageGotoWaitUntil): string {
+function navigationTimeoutNextStep(
+  waitUntil: PageGotoWaitUntil,
+  readyState?: string,
+): string {
   if (waitUntil === "commit") {
     return "Continue on this Page; the requested document has committed.";
   }
   if (waitUntil === "networkidle") {
     return 'Continue when the needed DOM state is observable, or call page.waitForLoadState("networkidle") if network quiescence is required.';
+  }
+  if (
+    waitUntil === "load" &&
+    (readyState === "interactive" || readyState === "complete")
+  ) {
+    return 'Continue on this Page—the DOM is already readable with page.snapshot() or page.evaluate() (do not call page.goto() again); call page.waitForLoadState("load") only if subresources must finish loading.';
   }
   return `Continue on this Page; call page.waitForLoadState(${JSON.stringify(waitUntil)}) if that lifecycle state is still required.`;
 }
@@ -1052,7 +1037,7 @@ async function waitForDocumentReadyState(
       // wait budget instead of leaking a CDP implementation detail.
       if (
         !isRuntimeEvaluateTimeout(error) &&
-        !isTransientNavigationContextError(error)
+        !isExecutionContextLostError(error)
       ) {
         throw error;
       }
@@ -1082,15 +1067,6 @@ function isCdpTimeout(error: unknown, method: string): boolean {
   return (
     error instanceof Error &&
     error.message.includes(`CDP request timed out: ${method}`)
-  );
-}
-
-function isTransientNavigationContextError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return (
-    error.message.includes("Execution context was destroyed") ||
-    error.message.includes("Cannot find context with specified id") ||
-    error.message.includes("Inspected target navigated")
   );
 }
 

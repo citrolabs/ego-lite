@@ -351,6 +351,17 @@ function createFixture(rootDir) {
             },
           };
         }
+        if (params.expression.includes("__egoMatches")) {
+          return {
+            result: {
+              type: "object",
+              value: {
+                matched: elementPresent ? 1 : 0,
+                visible: elementPresent && elementVisible ? 1 : 0,
+              },
+            },
+          };
+        }
         if (
           /return __egoQueryAllOpenShadow\([^;]+\)\.length;/.test(
             params.expression,
@@ -8858,8 +8869,9 @@ test("snapshot names a probably hung renderer when stopping does not help", asyn
         assert.equal(error.stopped, false);
         assert.match(
           error.message,
-          /did not answer Page\.getFrameTree within 15000ms, and still did not answer after Page\.stopLoading, so its renderer is probably hung\./,
+          /did not answer Page\.getFrameTree within 15000ms, and still did not answer after Page\.stopLoading, so its renderer is probably hung or blocked by an open JavaScript dialog\./,
         );
+        assert.match(error.message, /page\.acceptDialog\(\)/);
         assert.match(error.message, /task\.newPage\(\)/);
         return true;
       },
@@ -9284,5 +9296,35 @@ test("a navigation's receipt leaves out tabs another Page opened meanwhile", asy
       .goto("https://example.test/next");
 
     assert.equal(receipt.popups, undefined, "p2's popup is not p1's");
+  });
+});
+
+test("Page actions retry when a navigation invalidates an execution context before input", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-context-retry");
+    const page = await openTestPage(task, "https://example.test/form");
+    const baseCdp = fixture.services.cdp;
+    let lostOnce = false;
+    const wrapped = taskForRound(fixture, "round-context-retry", {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Runtime.evaluate" && !lostOnce) {
+          lostOnce = true;
+          throw new Error("Cannot find context with specified id");
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    });
+
+    await wrapped.page(page.label).click("#submit");
+    assert.equal(lostOnce, true);
+    assert.ok(
+      fixture.calls.some(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Input.dispatchMouseEvent" &&
+          params?.type === "mousePressed",
+      ),
+      "click retries after context loss and dispatches mouse input",
+    );
   });
 });

@@ -31,6 +31,8 @@ const SESSION_LOST =
   /Session (?:with given id )?not found|Target closed|No session/i;
 const FRAME_LIFECYCLE_LOST =
   /Frame with the given frameId is not found|No frame with given id found|No target with given id/i;
+const EXECUTION_CONTEXT_LOST =
+  /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated/i;
 const BROWSER_LEVEL = (method) =>
   method.startsWith("Target.") || method.startsWith("Browser.");
 const OOPIF_AUTO_ATTACH_PARAMS = {
@@ -155,6 +157,11 @@ export function isFrameLifecycleError(
   return error instanceof Error && FRAME_LIFECYCLE_LOST.test(error.message);
 }
 
+/** A document swap invalidated a frame's execution context mid-command. */
+export function isExecutionContextLostError(error: unknown): error is Error {
+  return error instanceof Error && EXECUTION_CONTEXT_LOST.test(error.message);
+}
+
 /**
  * A frame or its session disappeared mid-operation. Callers that have not yet
  * dispatched input may rediscover frame sessions and retry.
@@ -194,7 +201,7 @@ export class PageDialogOpenedError extends Error {
       ? `${method} cannot run while a ${kind}${text} is open`
       : `a ${kind}${text} opened while ${method} was running`;
     super(
-      `${situation}; handle it with page.acceptDialog() or page.dismissDialog() before continuing`,
+      `${situation}; call page.acceptDialog() or page.dismissDialog() first before other page commands`,
     );
     this.name = "PageDialogOpenedError";
     this.method = method;

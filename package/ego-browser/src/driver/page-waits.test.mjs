@@ -14,13 +14,9 @@ test("waitForSelectorInPage refreshes iframe sessions while it polls", async () 
     async cdp(method, _params, sessionId) {
       if (method === "Runtime.evaluate") {
         return sessionId === "session:frame-current"
-          ? { result: { objectId: "object:ready" } }
-          : { result: { type: "undefined" } };
+          ? { result: { value: { matched: 1, visible: 1 } } }
+          : { result: { value: { matched: 0, visible: 0 } } };
       }
-      if (method === "Runtime.callFunctionOn") {
-        return { result: { value: true } };
-      }
-      if (method === "Runtime.releaseObject") return {};
       throw new Error(`unexpected CDP method: ${method}`);
     },
     now: () => now,
@@ -62,13 +58,9 @@ test("waitForSelectorInPage retries when a discovered iframe disappears during r
       }
       if (method === "Runtime.evaluate") {
         return sessionId === "session:frame-current"
-          ? { result: { objectId: "object:ready" } }
-          : { result: { type: "undefined" } };
+          ? { result: { value: { matched: 1, visible: 1 } } }
+          : { result: { value: { matched: 0, visible: 0 } } };
       }
-      if (method === "Runtime.callFunctionOn") {
-        return { result: { value: true } };
-      }
-      if (method === "Runtime.releaseObject") return {};
       throw new Error(`unexpected CDP method: ${method}`);
     },
     now: () => now,
@@ -123,29 +115,26 @@ test("waitForSelectorInPage rethrows a lost page session instead of reporting hi
   );
 });
 
-for (const [state, interruptedMethod] of [
-  ["visible", "Runtime.evaluate"],
-  ["hidden", "Runtime.callFunctionOn"],
-]) {
+for (const state of ["visible", "hidden"]) {
   test(`waitForSelectorInPage retries context changes before reporting ${state}`, async () => {
     let now = 0;
     let discoveries = 0;
     let interrupted = false;
-    let visibilityChecks = 0;
+    let inspections = 0;
     const services = {
       async cdp(method) {
-        if (method === interruptedMethod && !interrupted) {
+        if (method === "Runtime.evaluate" && !interrupted) {
           interrupted = true;
           throw new Error("Cannot find context with specified id");
         }
         if (method === "Runtime.evaluate") {
-          return { result: { objectId: "object:ready" } };
+          inspections += 1;
+          return {
+            result: {
+              value: { matched: 1, visible: state === "visible" ? 1 : 0 },
+            },
+          };
         }
-        if (method === "Runtime.callFunctionOn") {
-          visibilityChecks += 1;
-          return { result: { value: state === "visible" } };
-        }
-        if (method === "Runtime.releaseObject") return {};
         throw new Error(`unexpected CDP method: ${method}`);
       },
       now: () => now,
@@ -169,9 +158,151 @@ for (const [state, interruptedMethod] of [
       true,
     );
     assert.equal(discoveries, 2, "a context change refreshes frame sessions");
-    assert.equal(visibilityChecks, 1, "the wait verifies the requested state");
+    assert.equal(inspections, 1, "the wait verifies the requested state");
   });
 }
+
+test("waitForSelectorInPage accepts multiple matches for all Playwright states", async () => {
+  let now = 0;
+  let stateSequence = [{ matched: 5, visible: 1 }];
+  let index = 0;
+  const services = {
+    async cdp(method) {
+      if (method === "Runtime.evaluate") {
+        const value = stateSequence[Math.min(index, stateSequence.length - 1)];
+        index += 1;
+        return { result: { value } };
+      }
+      throw new Error(`unexpected CDP method: ${method}`);
+    },
+    now: () => now,
+    async sleep(ms) {
+      now += ms;
+    },
+  };
+
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      "text=Official Singles Chart Top 100",
+      { state: "visible", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      "loc=css:path.point",
+      { state: "attached", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+
+  index = 0;
+  stateSequence = [
+    { matched: 3, visible: 1 },
+    { matched: 3, visible: 0 },
+  ];
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      "text=Loading",
+      { state: "hidden", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+  assert.equal(
+    index,
+    2,
+    "hidden keeps polling while any match is still visible",
+  );
+
+  index = 0;
+  stateSequence = [
+    { matched: 2, visible: 0 },
+    { matched: 0, visible: 0 },
+  ];
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      "loc=css:.row",
+      { state: "detached", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+  assert.equal(index, 2, "detached keeps polling until all matches disappear");
+});
+
+test("waitForSelectorInPage accepts multiple role matches without ambiguity error", async () => {
+  let now = 0;
+  const services = {
+    async cdp(method, params) {
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              role: { value: "link" },
+              name: { value: "Details" },
+              backendDOMNodeId: 10,
+            },
+            {
+              role: { value: "link" },
+              name: { value: "Details" },
+              backendDOMNodeId: 11,
+            },
+          ],
+        };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: `obj:${params.backendNodeId}` } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { value: params.objectId === "obj:11" } };
+      }
+      if (method === "Runtime.releaseObject") return {};
+      throw new Error(`unexpected CDP method: ${method}`);
+    },
+    now: () => now,
+    async sleep(ms) {
+      now += ms;
+    },
+  };
+
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      'loc=role:link[name="Details"]',
+      { state: "visible", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      'loc=role:link[name="Details"] >> nth=1',
+      { state: "attached", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+});
 
 test("waitForSelectorInPage bounds repeated context changes by its timeout", async () => {
   let now = 0;

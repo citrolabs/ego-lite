@@ -14,6 +14,7 @@ import {
   isPageUnresponsiveError,
   PageUnresponsiveError,
   isBrowserRuntime,
+  isExecutionContextLostError,
   isPageDialogOpenedError,
   isSessionLostError,
   networkActivity,
@@ -175,6 +176,9 @@ function isRetryableResolutionError(
 ): error is Error {
   if (isTransientElementError(error)) {
     return !error.message.startsWith("Unknown ref:");
+  }
+  if (isExecutionContextLostError(error)) {
+    return true;
   }
   return (
     isSessionLostError(error) &&
@@ -3884,7 +3888,7 @@ class Page {
       ? await this.#stopPendingNavigation(error.sessionId)
       : "unknown";
     if (recovered === "hung") {
-      described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung. Continue on a new Page from task.newPage(), or close this Page and open it again.`;
+      described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung or blocked by an open JavaScript dialog. If a dialog may be open from an earlier step, call page.acceptDialog() or page.dismissDialog(); otherwise continue on a new Page from task.newPage(), or close this Page and open it again.`;
     } else if (recovered === "unknown") {
       described.message =
         `${head}. ` +
@@ -4297,12 +4301,7 @@ function waitForFunctionTimeoutError(
 }
 
 function isRetryablePageEvaluationError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return (
-    error.message.includes("Execution context was destroyed") ||
-    error.message.includes("Cannot find context with specified id") ||
-    error.message.includes("Inspected target navigated")
-  );
+  return isExecutionContextLostError(error);
 }
 
 function isRuntimeEvaluateTransportTimeout(error: unknown): boolean {
@@ -4653,8 +4652,11 @@ async function fetchInPage({
       return { fetchError: `page.fetch timed out after ${timeoutMs}ms` };
     }
     let requestUrl = url;
+    let crossOrigin = false;
     try {
-      requestUrl = new URL(url, window.location.href).href;
+      const resolved = new URL(url, window.location.href);
+      requestUrl = resolved.href;
+      crossOrigin = resolved.origin !== window.location.origin;
     } catch {
       // Keep the caller's URL when it cannot be resolved in the Page.
     }
@@ -4662,10 +4664,13 @@ async function fetchInPage({
       error instanceof Error
         ? `${error.name}: ${error.message}`
         : String(error);
+    const hint = crossOrigin
+      ? ". Navigate to that origin first or open the URL with page.goto() instead."
+      : "";
     return {
       fetchError:
         `page.fetch uses window.fetch and obeys browser CORS. ` +
-        `Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}`,
+        `Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}${hint}`,
     };
   } finally {
     window.clearTimeout(timer);

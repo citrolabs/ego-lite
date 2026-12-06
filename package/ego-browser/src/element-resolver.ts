@@ -269,6 +269,189 @@ export async function resolveElementObjectId(
   );
 }
 
+export type SelectorWaitState = {
+  matched: number;
+  visible: number;
+};
+
+const ELEMENT_VISIBILITY_CALL_FUNCTION =
+  "function(){if(!this||!this.isConnected)return false;if(typeof this.checkVisibility==='function')return this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const s=getComputedStyle(this);const r=this.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0'&&r.width>0&&r.height>0;}";
+
+/**
+ * Inspect how many nodes match a selector and whether at least one is visible,
+ * without enforcing strict single-match ambiguity. Used by waitForSelector.
+ */
+export async function inspectSelectorState(
+  cdp,
+  sessionId: string,
+  refMap,
+  selectorOrRef: string,
+  iframeSessions = new Map(),
+  options: { checkVisibility?: boolean } = {},
+): Promise<SelectorWaitState> {
+  const checkVisibility = Boolean(options.checkVisibility);
+  const refId = parseRef(selectorOrRef);
+  if (refId) {
+    const resolved = await resolveElementObjectId(
+      cdp,
+      sessionId,
+      refMap,
+      selectorOrRef,
+      iframeSessions,
+    );
+    try {
+      if (!checkVisibility) return { matched: 1, visible: 0 };
+      const response = await send(
+        cdp,
+        "Runtime.callFunctionOn",
+        {
+          functionDeclaration: ELEMENT_VISIBILITY_CALL_FUNCTION,
+          objectId: resolved.objectId,
+          returnByValue: true,
+          awaitPromise: false,
+        },
+        resolved.sessionId,
+      );
+      return { matched: 1, visible: response?.result?.value === true ? 1 : 0 };
+    } finally {
+      await send(
+        cdp,
+        "Runtime.releaseObject",
+        { objectId: resolved.objectId },
+        resolved.sessionId,
+      ).catch(() => {});
+    }
+  }
+
+  const locator: any = parseLocatorOrThrow(selectorOrRef);
+  if (locator && isRoleBackedLocator(locator)) {
+    const roleLocator = locator.kind === "nth" ? locator.locator : locator;
+    const { main, frames } = await collectRoleMatches(
+      cdp,
+      pageContexts(sessionId, iframeSessions),
+      roleLocator.role,
+      roleLocator.name,
+      roleLocator.nameMode,
+    );
+    const allMatches = [...main, ...frames];
+    const selected =
+      locator.kind === "nth"
+        ? (() => {
+            const match = selectNthMatch(allMatches, locator.index);
+            return match ? [match] : [];
+          })()
+        : allMatches;
+    if (selected.length === 0) return { matched: 0, visible: 0 };
+    if (!checkVisibility) return { matched: selected.length, visible: 0 };
+    for (const match of selected) {
+      if (await isRoleMatchVisible(cdp, match)) {
+        return { matched: selected.length, visible: 1 };
+      }
+    }
+    return { matched: selected.length, visible: 0 };
+  }
+
+  const elementsExpr = locator
+    ? buildLocatorElementsJs(locator)
+    : buildRawSelectorElementsJs(parseRawSelector(selectorOrRef));
+  const raw = locator ? locator.raw : selectorOrRef;
+  return inspectDomElementsState(
+    cdp,
+    sessionId,
+    iframeSessions,
+    elementsExpr,
+    raw,
+    checkVisibility,
+  );
+}
+
+async function inspectDomElementsState(
+  cdp,
+  sessionId: string,
+  iframeSessions,
+  elementsExpression: string,
+  raw: string,
+  checkVisibility: boolean,
+): Promise<SelectorWaitState> {
+  const contexts = await runtimePageContexts(cdp, sessionId, iframeSessions);
+  const expression = `(() => {
+    const __egoMatches = Array.from(${elementsExpression} || []).filter(Boolean);
+    if (__egoMatches.length === 0) return { matched: 0, visible: 0 };
+    if (!${JSON.stringify(checkVisibility)}) {
+      return { matched: __egoMatches.length, visible: 0 };
+    }
+    const __egoIsVisible = (element) => {
+      if (!element || !element.isConnected) return false;
+      if (typeof element.checkVisibility === "function") {
+        return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+      }
+      const s = getComputedStyle(element);
+      const r = element.getBoundingClientRect();
+      return s.display !== "none" && s.visibility !== "hidden" && s.opacity !== "0" && r.width > 0 && r.height > 0;
+    };
+    return {
+      matched: __egoMatches.length,
+      visible: __egoMatches.some(__egoIsVisible) ? 1 : 0,
+    };
+  })()`;
+  let matched = 0;
+  let visible = 0;
+  for (const context of contexts) {
+    const result = await evaluateInContext(cdp, context, expression, true);
+    if (result.exceptionDetails) {
+      throw invalidSelectorError(raw, result);
+    }
+    const value = result.result?.value;
+    const contextMatched = Number(value?.matched || 0);
+    const contextVisible = Number(value?.visible || 0);
+    matched += contextMatched;
+    visible += contextVisible;
+    if (!checkVisibility && matched > 0) return { matched, visible: 0 };
+    if (checkVisibility && visible > 0) return { matched, visible };
+  }
+  return { matched, visible };
+}
+
+async function isRoleMatchVisible(cdp, match): Promise<boolean> {
+  let objectId;
+  try {
+    const resolved = await send(
+      cdp,
+      "DOM.resolveNode",
+      {
+        backendNodeId: match.backendNodeId,
+        objectGroup: "ego-browser",
+      },
+      match.sessionId,
+    );
+    objectId = resolved.object?.objectId;
+    if (!objectId) return false;
+    const response = await send(
+      cdp,
+      "Runtime.callFunctionOn",
+      {
+        functionDeclaration: ELEMENT_VISIBILITY_CALL_FUNCTION,
+        objectId,
+        returnByValue: true,
+        awaitPromise: false,
+      },
+      match.sessionId,
+    );
+    return response?.result?.value === true;
+  } catch {
+    return false;
+  } finally {
+    if (objectId) {
+      await send(
+        cdp,
+        "Runtime.releaseObject",
+        { objectId },
+        match.sessionId,
+      ).catch(() => {});
+    }
+  }
+}
+
 function staleRefError(refId: string): ElementResolutionError {
   return new ElementResolutionError(
     `Stale ref: @${refId}; take a new snapshot`,
@@ -277,7 +460,7 @@ function staleRefError(refId: string): ElementResolutionError {
 }
 
 function exactRefError(error: unknown, refId: string): unknown {
-  return /(?:no node|could not find node|cannot find node) with given/i.test(
+  return /(?:no node|could not find node|cannot find node) with given|node with given id does not belong to the document/i.test(
     String(error),
   )
     ? staleRefError(refId)
@@ -349,15 +532,20 @@ async function resolveRefObjectIdWithRecoveredFrame(
     );
   }
 
-  const result = await send(
-    cdp,
-    "DOM.resolveNode",
-    {
-      backendNodeId: match.backendNodeId,
-      objectGroup: "ego-browser",
-    },
-    match.sessionId,
-  );
+  let result;
+  try {
+    result = await send(
+      cdp,
+      "DOM.resolveNode",
+      {
+        backendNodeId: match.backendNodeId,
+        objectGroup: "ego-browser",
+      },
+      match.sessionId,
+    );
+  } catch (error) {
+    throw exactRefError(error, refId);
+  }
   const objectId = result.object?.objectId;
   if (!objectId) {
     throw new ElementResolutionError(
@@ -438,10 +626,12 @@ export async function validateLocatorBackendNodes(
       locator: parseLocator(candidate.locator),
     }))
     .filter((entry) => entry.locator);
-  const roleCandidates = parsed.filter(
-    (entry) => entry.locator.kind === "role",
+  const roleCandidates = parsed.filter((entry) =>
+    isRoleBackedLocator(entry.locator),
   );
-  const domCandidates = parsed.filter((entry) => entry.locator.kind !== "role");
+  const domCandidates = parsed.filter(
+    (entry) => !isRoleBackedLocator(entry.locator),
+  );
 
   const [roleMatches, domMatches] = await Promise.all([
     validateRoleLocatorBackendNodes(
@@ -488,16 +678,18 @@ async function validateRoleLocatorBackendNodes(
   ).filter((item) => item !== undefined);
 
   for (const entry of entries) {
+    const roleLocator =
+      entry.locator.kind === "nth" ? entry.locator.locator : entry.locator;
     const rawMatches = available.flatMap(({ context, tree }) =>
       (tree?.nodes || [])
         .filter(
           (node) =>
             !node.ignored &&
-            normalizeRole(extractAxString(node.role)) === entry.locator.role &&
+            normalizeRole(extractAxString(node.role)) === roleLocator.role &&
             roleNameMatches(
               extractAxString(node.name),
-              entry.locator.name,
-              entry.locator.nameMode,
+              roleLocator.name,
+              roleLocator.nameMode,
             ) &&
             Number.isInteger(node.backendDOMNodeId),
         )
@@ -517,11 +709,17 @@ async function validateRoleLocatorBackendNodes(
         match.frameId ||
         !framedNodeKeys.has(`${match.sessionId}\u0000${match.backendNodeId}`),
     );
+    const matched =
+      entry.locator.kind === "nth"
+        ? selectNthMatch(matches, entry.locator.index)
+        : matches.length === 1
+          ? matches[0]
+          : undefined;
     if (
-      matches.length === 1 &&
-      matches[0].backendNodeId === entry.candidate.backendNodeId &&
+      matched &&
+      matched.backendNodeId === entry.candidate.backendNodeId &&
       locatorContextMatchesCandidate(
-        matches[0],
+        matched,
         entry.candidate,
         sessionId,
         iframeSessions,
@@ -1009,14 +1207,12 @@ function evaluateInContext(
 
 async function resolveLocatorCenter(cdp, sessionId, locator, iframeSessions) {
   const sessions = pageSessions(sessionId, iframeSessions);
-  if (locator.kind === "role") {
-    const match = await findUniqueRoleMatch(
+  if (isRoleBackedLocator(locator)) {
+    const match = await findRoleLocatorMatch(
       cdp,
       pageContexts(sessionId, iframeSessions),
-      locator.role,
-      locator.name,
-      locator.raw,
-      { nameMode: locator.nameMode },
+      locator,
+      {},
     );
     const result = await send(
       cdp,
@@ -1080,18 +1276,12 @@ async function resolveLocatorObjectId(
     actionability?: ElementActionability;
   } = {},
 ) {
-  if (locator.kind === "role") {
-    const match = await findUniqueRoleMatch(
+  if (isRoleBackedLocator(locator)) {
+    const match = await findRoleLocatorMatch(
       cdp,
       pageContexts(sessionId, iframeSessions),
-      locator.role,
-      locator.name,
-      locator.raw,
-      {
-        nameMode: locator.nameMode,
-        strictGlobal: options.strictGlobal,
-        actionability: options.actionability,
-      },
+      locator,
+      options,
     );
     const result = await send(
       cdp,
@@ -1247,6 +1437,124 @@ async function findUniqueLocatorContext(
     throw await locatorCountError(cdp, matches, locator, count);
   }
   return matches[0];
+}
+
+function isRoleBackedLocator(locator): boolean {
+  return (
+    locator?.kind === "role" ||
+    (locator?.kind === "nth" && locator.locator?.kind === "role")
+  );
+}
+
+function selectNthMatch<T>(matches: T[], index: number): T | undefined {
+  const resolved = index < 0 ? matches.length + index : index;
+  return resolved >= 0 && resolved < matches.length
+    ? matches[resolved]
+    : undefined;
+}
+
+async function collectRoleMatches(
+  cdp,
+  contexts,
+  role: string,
+  name: string,
+  nameMode: "exact" | "substring" = "exact",
+) {
+  const matchesIn = async (selectedContexts) => {
+    const matches = [];
+    for (const context of selectedContexts) {
+      const result = await send(
+        cdp,
+        "Accessibility.getFullAXTree",
+        context.frameId ? { frameId: context.frameId } : {},
+        context.sessionId,
+      );
+      for (const node of result.nodes || []) {
+        if (
+          !node.ignored &&
+          normalizeRole(extractAxString(node.role)) === normalizeRole(role) &&
+          roleNameMatches(extractAxString(node.name), name, nameMode) &&
+          node.backendDOMNodeId !== undefined &&
+          node.backendDOMNodeId !== null
+        ) {
+          matches.push({
+            backendNodeId: node.backendDOMNodeId,
+            frameId: context.frameId,
+            ownerFrameId: context.ownerFrameId,
+            sessionId: context.sessionId,
+          });
+        }
+      }
+    }
+    return matches;
+  };
+
+  const rawMainMatches = await matchesIn(contexts.slice(0, 1));
+  const frames = await matchesIn(contexts.slice(1));
+  const framedNodeKeys = new Set(
+    frames
+      .filter((match) => match.frameId)
+      .map((match) => `${match.sessionId}\u0000${match.backendNodeId}`),
+  );
+  const main = rawMainMatches.filter(
+    (match) =>
+      !framedNodeKeys.has(`${match.sessionId}\u0000${match.backendNodeId}`),
+  );
+  return { main, frames };
+}
+
+async function findRoleLocatorMatch(
+  cdp,
+  contexts,
+  locator,
+  options: {
+    strictGlobal?: boolean;
+    actionability?: ElementActionability;
+  } = {},
+) {
+  if (locator.kind === "role") {
+    return findUniqueRoleMatch(
+      cdp,
+      contexts,
+      locator.role,
+      locator.name,
+      locator.raw,
+      {
+        nameMode: locator.nameMode,
+        strictGlobal: options.strictGlobal,
+        actionability: options.actionability,
+      },
+    );
+  }
+  const roleLocator = locator.locator;
+  const { main, frames } = await collectRoleMatches(
+    cdp,
+    contexts,
+    roleLocator.role,
+    roleLocator.name,
+    roleLocator.nameMode,
+  );
+  const match = selectNthMatch([...main, ...frames], locator.index);
+  if (!match) {
+    throw new ElementResolutionError(
+      `Locator ${locator.raw} matched 0 elements`,
+      "transient",
+    );
+  }
+  if (options.actionability) {
+    const check = await roleMatchActionability(
+      cdp,
+      match,
+      options.actionability,
+    );
+    if (!check.actionable) {
+      throw new ElementResolutionError(
+        `Locator ${locator.raw} matched 1 elements, but none can receive input${check.blocker ? `; ${check.blocker}` : ""}`,
+        "transient",
+      );
+    }
+  }
+  return match;
 }
 
 async function findUniqueRoleMatch(
@@ -1509,7 +1817,7 @@ async function locatorActionableCount(
 }
 
 async function locatorCountError(cdp, contexts, locator, count) {
-  if (locator.kind === "role") {
+  if (isRoleBackedLocator(locator)) {
     return ambiguityError(`Locator ${locator.raw} matched ${count} elements`);
   }
   return ambiguityError(
@@ -2204,7 +2512,7 @@ function parseLocator(input) {
   const nth = parseTerminalNth(value);
   if (nth?.valid) {
     const locator = parseLocatorCore(nth.base, raw, true);
-    if (!locator || locator.kind === "role" || locator.kind === "nth") {
+    if (!locator || locator.kind === "nth") {
       return null;
     }
     return { kind: "nth", locator, index: nth.index, raw };
@@ -2286,6 +2594,7 @@ function parseLocatorOrThrow(input) {
   if (
     value.startsWith("loc=") ||
     value.startsWith("role:") ||
+    value.startsWith("role=") ||
     value.startsWith("text=") ||
     value.startsWith("css=") ||
     hasPlaywrightCompatibilitySyntax(value)

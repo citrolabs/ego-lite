@@ -1428,3 +1428,129 @@ test("a stale ref still recovers when role and name identify one element", async
   );
   assert.equal(resolved.objectId, "obj-99");
 });
+
+test("role locators compose with terminal >> nth=N", async () => {
+  const cdp = new FakeCDP(async (method, params) => {
+    if (method === "Accessibility.getFullAXTree") {
+      return {
+        nodes: [
+          {
+            role: { value: "link" },
+            name: { value: "Catalogs" },
+            backendDOMNodeId: 41,
+          },
+          {
+            role: { value: "link" },
+            name: { value: "Catalogs" },
+            backendDOMNodeId: 42,
+          },
+          {
+            role: { value: "link" },
+            name: { value: "Catalogs" },
+            backendDOMNodeId: 43,
+          },
+        ],
+      };
+    }
+    if (method === "DOM.resolveNode") {
+      return { object: { objectId: `obj-${params.backendNodeId}` } };
+    }
+    if (method === "DOM.getBoxModel") {
+      return { model: { content: [10, 20, 30, 20, 30, 40, 10, 40] } };
+    }
+    return {};
+  });
+
+  const first = await resolveElementObjectId(
+    cdp,
+    "session:page",
+    new RefMap(),
+    'loc=role:link[name="Catalogs"] >> nth=0',
+    new Map(),
+    { strict: true },
+  );
+  assert.equal(first.objectId, "obj-41");
+
+  const last = await resolveElementObjectId(
+    cdp,
+    "session:page",
+    new RefMap(),
+    'loc=role:link[name="Catalogs"] >> nth=-1',
+    new Map(),
+    { strict: true },
+  );
+  assert.equal(last.objectId, "obj-43");
+
+  const center = await resolveElementCenter(
+    cdp,
+    "session:page",
+    new RefMap(),
+    'loc=role:link[name="Catalogs"] >> nth=1',
+    new Map(),
+  );
+  assert.deepEqual(center, { x: 20, y: 30, sessionId: "session:page" });
+
+  await assert.rejects(
+    () =>
+      resolveElementObjectId(
+        cdp,
+        "session:page",
+        new RefMap(),
+        'loc=role:link[name="Catalogs"] >> nth=5',
+        new Map(),
+        { strict: true },
+      ),
+    (error) =>
+      error instanceof ElementResolutionError &&
+      error.kind === "transient" &&
+      /matched 0 elements/.test(error.message),
+  );
+});
+
+test("Playwright role= syntax fails with a clear Invalid locator error", async () => {
+  const cdp = new FakeCDP(async () => {
+    throw new Error("role= locator must not reach CDP");
+  });
+
+  await assert.rejects(
+    () =>
+      resolveElementObjectId(
+        cdp,
+        "session:page",
+        new RefMap(),
+        'role=button[name="Accept changes"]',
+        new Map(),
+        { strict: true },
+      ),
+    (error) =>
+      error instanceof ElementResolutionError &&
+      error.kind === "permanent" &&
+      /Invalid locator: role=button\[name="Accept changes"\]/.test(
+        error.message,
+      ),
+  );
+  assert.deepEqual(cdp.calls, []);
+});
+
+test("exact ref resolution turns detached-document CDP errors into Stale ref", async () => {
+  const refMap = new RefMap();
+  refMap.allowFallback = false;
+  refMap.add("20", 77, "combobox", "Traveler");
+  const cdp = new FakeCDP(async (method) => {
+    if (method === "DOM.resolveNode") {
+      throw new Error("Node with given id does not belong to the document");
+    }
+    return {};
+  });
+
+  await assert.rejects(
+    () =>
+      resolveElementObjectId(cdp, "session:page", refMap, "@20", new Map(), {
+        strict: true,
+      }),
+    (error) =>
+      error instanceof ElementResolutionError &&
+      error.kind === "permanent" &&
+      /Stale ref: @20/.test(error.message),
+  );
+});

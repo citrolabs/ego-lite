@@ -358,8 +358,8 @@ popups that opened immediately as `{ label, targetId }` entries. Get the Page
 with `task.page(receipt.popups[0].label)` and continue there; when the
 destination matters, also wait for the URL.
 
-Synchronous JavaScript dialogs appear in `receipt.dialog` or `page.info()`.
-Accept or dismiss the dialog before continuing:
+Synchronous JavaScript dialogs appear in `receipt.dialog`. Accept or dismiss the
+dialog before running further commands on that Page:
 
 ```js
 await page.acceptDialog("prompt response");
