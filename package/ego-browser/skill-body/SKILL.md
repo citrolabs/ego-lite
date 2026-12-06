@@ -127,7 +127,9 @@ const page = task.page("p1");
 
 await page.fill("@21", "user@example.com");
 await page.click("loc=role:button[name='Sign in']");
-await page.waitForSelector("loc=css:#account-home", { state: "visible" });
+await page.waitForSelector("loc=role:button[name='Sign in']", {
+  state: "hidden",
+});
 console.log(await page.snapshot());
 ```
 
@@ -218,11 +220,12 @@ Use the refs from that snapshot to act inside the iframe.
 
 ### Waiting for the result
 
-Wait for the expected result: `waitForURL()` for a URL change,
-`waitForSelector()` for an element appearing or disappearing, and
-`waitForFunction()` for any other condition, checked in the page. Do not use
-`waitForTimeout()` in their place, or after `goto()`, which has already waited
-for the page's `load` event. All time parameters are in milliseconds.
+When you need to wait for a page change, wait on a condition you know:
+`waitForURL()` for a URL change, `waitForSelector()` for an element appearing or
+disappearing, and `waitForFunction()` for any other condition, checked in the
+page — do not guess an unseen selector or URL. Do not use `waitForTimeout()` in
+their place, or after `goto()`, which has already waited for the page's `load`
+event. All time parameters are in milliseconds.
 
 `snapshot()` does not wait for the page to settle, and element actions stop
 waiting for a missing target once the page is idle; when the content you expect

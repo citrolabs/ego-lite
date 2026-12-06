@@ -75,7 +75,7 @@ function assertTaskSpaceSafety(skill, label) {
   );
   assert.match(
     text,
-    /Wait for the expected result: `waitForURL\(\)` for a URL change/,
+    /When you need to wait for a page change, wait on a condition you know:\s+`waitForURL\(\)` for a URL change/,
     `${label} must tell the agent to wait for the outcome of an action`,
   );
 }
