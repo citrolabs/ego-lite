@@ -167,7 +167,7 @@ test("versioned guide restores v2 Pages across script rounds", () => {
   );
   assert.match(
     skill,
-    /await taskSpace\("trip"\);\s+const page = task\.page\("p1"\);/,
+    /await useTaskSpace\("trip"\);\s+const page = task\.page\("p1"\);/,
   );
   assert.doesNotMatch(skill, /task\.adopt\(|task\.release\(/);
   assert.match(

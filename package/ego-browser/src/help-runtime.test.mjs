@@ -19,3 +19,18 @@ test("help keeps legacy and unknown names out of the public surface", () => {
   );
   assert.equal(help({}, "missingHelper"), "Unknown helper: missingHelper");
 });
+
+test("default help lists createTaskSpace/useTaskSpace and hides deprecated taskSpace", () => {
+  const defaultEntries = help({});
+  const names = new Set(defaultEntries.map((entry) => entry.name));
+
+  assert.equal(names.has("createTaskSpace"), true);
+  assert.equal(names.has("useTaskSpace"), true);
+  assert.equal(names.has("taskSpace"), false);
+
+  const deprecatedDoc = help({}, "taskSpace");
+  assert.equal(deprecatedDoc.name, "taskSpace");
+  assert.match(deprecatedDoc.description, /Deprecated/i);
+  assert.match(deprecatedDoc.description, /createTaskSpace/);
+  assert.match(deprecatedDoc.description, /useTaskSpace/);
+});

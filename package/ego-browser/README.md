@@ -18,7 +18,7 @@ The build emits a single ESM file `dist/out/index.js`. The ego-browser browser d
 
 ```bash
 ego-browser nodejs <<'EOF'
-const task = await taskSpace('demo')
+const task = await createTaskSpace('demo')
 const page = task.page('p1')
 await page.goto('https://example.com')
 console.log(await page.snapshot())

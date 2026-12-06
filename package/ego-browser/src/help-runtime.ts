@@ -35,7 +35,9 @@ export function help(
 ): HelperDoc | HelperDoc[] | string {
   const docs = getDocsMap();
   if (names.length === 0) {
-    return PUBLIC_API_SCHEMA.map(publicEntryToHelpDoc);
+    return PUBLIC_API_SCHEMA.filter((entry) => !entry.deprecated).map(
+      publicEntryToHelpDoc,
+    );
   }
   if (names[0] === "legacy") {
     if (names.length === 1) {

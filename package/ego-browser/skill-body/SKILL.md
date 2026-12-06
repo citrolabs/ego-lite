@@ -56,7 +56,7 @@ shell.
 
 ```bash
 ego-browser nodejs <<'EOF'
-const task = await taskSpace("inspect example page");
+const task = await createTaskSpace("inspect example page");
 const page = task.page("p1");
 await page.goto("https://example.com");
 
@@ -64,15 +64,15 @@ console.log(await page.snapshot());
 EOF
 ```
 
-`taskSpace()` gets the space, and a new space comes with Page `p1`; navigate
-that Page instead of opening another.
+`createTaskSpace()` creates the space with Page `p1`; navigate that Page instead
+of opening another.
 
-When the output shows the goal is done, start a new round, get the space by the
+When the output shows the goal is done, start a new round, open the space by the
 same name, and finish it:
 
 ```bash
 ego-browser nodejs <<'EOF'
-const task = await taskSpace("inspect example page");
+const task = await useTaskSpace("inspect example page");
 await task.finish({ keep: [] });
 EOF
 ```
@@ -117,12 +117,12 @@ in the current conversation.
 ### Later rounds
 
 JavaScript variables are lost between rounds, but the space, its tabs, and Page
-labels remain. Later rounds must use the exact name the space was created with,
-or they create a duplicate. This example assumes the space is named `"trip"` and
-the previous round's snapshot showed a sign-in form:
+labels remain. Later rounds call `useTaskSpace()` with the exact name the space
+was created with. This example assumes the space is named `"trip"` and the
+previous round's snapshot showed a sign-in form:
 
 ```js
-const task = await taskSpace("trip");
+const task = await useTaskSpace("trip");
 const page = task.page("p1");
 
 await page.fill("@21", "user@example.com");
@@ -167,21 +167,21 @@ the original Page, check this one first.
 ### When the user sends a new message
 
 After a new user message, the first script chooses the space. A message
-unrelated to any earlier goal is a new goal: call `taskSpace()` with a new name.
-A message related to an earlier goal, including one that builds on its result,
-is a follow-up to that goal: find its space by name and continue there if it
-still exists, whatever state it was left in:
+unrelated to any earlier goal is a new goal: call `createTaskSpace()` with a new
+name. A message related to an earlier goal, including one that builds on its
+result, is a follow-up to that goal: find its space by name and continue there
+if it still exists, whatever state it was left in:
 
 ```js
 const NAME = "trip"; // the earlier goal's space name
 const entry = (await listTaskSpaces()).find((s) => s.name === NAME);
 const task = !entry
-  ? await taskSpace(NAME) // the earlier space was closed; create a new one
+  ? await createTaskSpace(NAME) // the earlier space was closed; create a new one
   : entry.ownership === "user"
     ? await claimTaskSpace(NAME) // you finished it and kept Pages
     : entry.ownership === "agentDelegatedToUser"
       ? await takeOverTaskSpace(NAME) // the user has control
-      : await taskSpace(NAME); // still under your control
+      : await useTaskSpace(NAME); // still under your control
 console.log(await task.tabs());
 ```
 
@@ -319,7 +319,7 @@ come back. To claim other spaces, see "Space names and resuming".
 Wait for `finish()` to complete before reporting to the user:
 
 ```js
-const task = await taskSpace("trip");
+const task = await useTaskSpace("trip");
 // Default: close your Pages, including ones kept earlier.
 await task.finish({ keep: [] });
 
@@ -547,7 +547,7 @@ await page.cdp("Browser.setPermission", {
 
 ### Space names and resuming
 
-- **The name is already in use.** When `taskSpace(name)` fails with
+- **The name is already in use.** When `createTaskSpace(name)` fails with
   `EGO_TASK_SPACE_NAME_IN_USE`: if you finished that space earlier for the
   current goal and kept Pages in it, claim it as in "When the user sends a new
   message"; otherwise follow the error.

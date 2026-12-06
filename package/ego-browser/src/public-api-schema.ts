@@ -28,6 +28,11 @@ export type PublicApiEntry = {
    * would stop a script after its earlier actions had already run.
    */
   ignoresLabel?: true;
+  /**
+   * Hidden from default `help()` output, while still available via
+   * `help("<name>")` and option validation for backward compatibility.
+   */
+  deprecated?: true;
 };
 
 const option = (
@@ -74,10 +79,29 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
       "List Agent-owned and user-owned spaces available to reuse or claim.",
   },
   {
+    name: "createTaskSpace",
+    signature: "await createTaskSpace(name, { profileId? })",
+    summary:
+      "Create a new Agent-owned task space starting with managed Page p1; fails with EGO_TASK_SPACE_NAME_IN_USE if a space with that name already exists.",
+    options: {
+      profileId: option(
+        "nonEmptyString",
+        "Browser profile id returned by profiles().",
+      ),
+    },
+  },
+  {
+    name: "useTaskSpace",
+    signature: "await useTaskSpace(nameOrId)",
+    summary:
+      "Return the TaskSpace handle for an existing Agent-owned task space. Never creates a new space; fails with EGO_TASK_SPACE_NOT_FOUND if the space does not exist.",
+  },
+  {
     name: "taskSpace",
     signature: "await taskSpace(nameOrId, { profileId? })",
     summary:
-      "Reuse or create an Agent-owned task space; a name held by a user-owned space fails with EGO_TASK_SPACE_NAME_IN_USE. A new space starts with managed Page p1, and profileId applies only when creating it.",
+      "Deprecated: use createTaskSpace(name, { profileId? }) to create a new space and useTaskSpace(nameOrId) to continue in an existing one. Kept for backward compatibility.",
+    deprecated: true,
     options: {
       profileId: option(
         "nonEmptyString",
