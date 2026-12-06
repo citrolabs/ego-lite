@@ -63,6 +63,17 @@ export type PageGotoWaitUntil =
   | "load"
   | "networkidle";
 
+export type PageNavigationTimings = {
+  /** Time before Page.navigate was dispatched (Page lock, session attach, pre-check). */
+  setupMs: number;
+  /** Subset of setupMs spent before navigateInPage started (Page lookup, lock, session attach). */
+  queueMs: number;
+  /** Time from dispatching Page.navigate until the new document committed (or timeout). */
+  commitMs?: number;
+  /** Time from commit until waitUntil completed (or timeout). */
+  loadMs?: number;
+};
+
 export type PageNavigationOptions = {
   timeoutMs: number;
   waitUntil: PageGotoWaitUntil;
@@ -72,6 +83,11 @@ export type PageNavigationOptions = {
    * so session setup counts against the caller's timeout.
    */
   deadline?: number;
+  /**
+   * Absolute `now()` timestamp when the public call started, used to report
+   * how much of the timeout went to setup/locking vs commit vs load.
+   */
+  startedAt?: number;
 };
 
 export type PageWaitForURLOptions = {
@@ -101,6 +117,8 @@ export class PageNavigationTimeoutError extends Error {
   readonly readyState?: string;
   readonly waitUntil: PageGotoWaitUntil;
   readonly timeoutMs: number;
+  readonly navigateSent?: boolean;
+  readonly timings?: PageNavigationTimings;
 
   constructor(
     message: string,
@@ -111,6 +129,8 @@ export class PageNavigationTimeoutError extends Error {
       readyState?: string;
       waitUntil: PageGotoWaitUntil;
       timeoutMs: number;
+      navigateSent?: boolean;
+      timings?: PageNavigationTimings;
     },
   ) {
     super(message);
@@ -121,6 +141,8 @@ export class PageNavigationTimeoutError extends Error {
     this.readyState = details.readyState;
     this.waitUntil = details.waitUntil;
     this.timeoutMs = details.timeoutMs;
+    this.navigateSent = details.navigateSent;
+    this.timings = details.timings;
   }
 }
 
@@ -429,9 +451,15 @@ export async function navigateInPage(
   options: PageNavigationOptions,
 ): Promise<void> {
   const { timeoutMs, waitUntil, referer } = options;
-  const deadline = options.deadline ?? services.now() + timeoutMs;
+  const enteredAt = services.now();
+  const startedAt =
+    options.startedAt ??
+    (options.deadline !== undefined ? options.deadline - timeoutMs : enteredAt);
+  const deadline = options.deadline ?? startedAt + timeoutMs;
   let committed = false;
   let navigateSent = false;
+  let navigateSentAt: number | undefined;
+  let committedAt: number | undefined;
   let previousFrame: MainFrame = {};
   let navigation: {
     frameId?: string;
@@ -469,6 +497,7 @@ export async function navigateInPage(
       waitUntil,
     );
     navigateSent = true;
+    navigateSentAt = services.now();
     const response = await services.cdp(
       "Page.navigate",
       {
@@ -495,6 +524,7 @@ export async function navigateInPage(
       waitUntil,
     );
     committed = true;
+    committedAt = services.now();
     if (waitUntil === "commit") return;
 
     await waitForLoadStateInPage(services, sessionId, waitUntil, {
@@ -507,14 +537,18 @@ export async function navigateInPage(
     });
   } catch (error) {
     if (services.now() >= deadline || isLoadStateTimeout(error)) {
+      const failedAt = services.now();
       let probe: NavigationProbe = committed ? "committed" : "not-committed";
+      let probedFrame: MainFrame | undefined;
       if (!committed && navigateSent) {
-        probe = await probeNavigation(
+        const result = await probeNavigation(
           services,
           sessionId,
           navigation,
           previousFrame,
         );
+        probe = result.outcome;
+        probedFrame = result.frame;
       }
       // Chromium suspends every renderer-bound command while a main-frame
       // navigation has started but not committed, so leaving it pending would
@@ -540,12 +574,23 @@ export async function navigateInPage(
       const state = committed
         ? await currentDocumentState(services, sessionId)
         : {};
+      const timings = computeNavigationTimings({
+        startedAt,
+        enteredAt,
+        navigateSentAt,
+        committedAt,
+        committed,
+        failedAt,
+      });
       throw navigationTimeout(timeoutMs, waitUntil, {
         committed,
         ...state,
         stopped,
         pending: probe === "unresponsive",
+        navigateSent,
         requestedUrl: url,
+        previousUrl: probedFrame?.url || previousFrame.url,
+        timings,
       });
     }
     throw error;
@@ -588,7 +633,7 @@ async function probeNavigation(
   sessionId: string,
   navigation: { frameId?: string; loaderId?: string },
   previousFrame: MainFrame,
-): Promise<NavigationProbe> {
+): Promise<{ outcome: NavigationProbe; frame?: MainFrame }> {
   let frame: MainFrame;
   try {
     frame = await mainFrame(
@@ -597,13 +642,18 @@ async function probeNavigation(
       NAVIGATION_DEADLINE_PROBE_TIMEOUT_MS,
     );
   } catch (error) {
-    if (isCdpTimeout(error, "Page.getFrameTree")) return "unresponsive";
+    if (isCdpTimeout(error, "Page.getFrameTree")) {
+      return { outcome: "unresponsive" };
+    }
     // Any other failure is not evidence of a pending navigation.
-    return "not-committed";
+    return { outcome: "not-committed" };
   }
-  return frameShowsNavigation(frame, navigation, previousFrame)
-    ? "committed"
-    : "not-committed";
+  return {
+    outcome: frameShowsNavigation(frame, navigation, previousFrame)
+      ? "committed"
+      : "not-committed",
+    frame,
+  };
 }
 
 /** The main frame, or an empty record when the Page does not answer in time. */
@@ -723,8 +773,8 @@ export async function reloadInPage(
       const pending =
         !committed &&
         reloadSent &&
-        (await probeNavigation(services, sessionId, {}, previousFrame)) ===
-          "unresponsive";
+        (await probeNavigation(services, sessionId, {}, previousFrame))
+          .outcome === "unresponsive";
       throw reloadTimeout(
         timeoutMs,
         waitUntil,
@@ -746,7 +796,7 @@ export async function reloadInPage(
   }
 }
 
-type MainFrame = { id?: string; loaderId?: string };
+type MainFrame = { id?: string; loaderId?: string; url?: string };
 
 async function mainFrame(
   services: PageWaitServices,
@@ -877,6 +927,67 @@ function navigationTimeRemaining(
   return remaining;
 }
 
+function computeNavigationTimings(input: {
+  startedAt: number;
+  enteredAt: number;
+  navigateSentAt?: number;
+  committedAt?: number;
+  committed: boolean;
+  failedAt: number;
+}): PageNavigationTimings {
+  const queueMs = Math.max(0, Math.round(input.enteredAt - input.startedAt));
+  if (input.navigateSentAt === undefined) {
+    return {
+      setupMs: Math.max(0, Math.round(input.failedAt - input.startedAt)),
+      queueMs,
+    };
+  }
+  const setupMs = Math.max(
+    0,
+    Math.round(input.navigateSentAt - input.startedAt),
+  );
+  if (!input.committed) {
+    return {
+      setupMs,
+      queueMs,
+      commitMs: Math.max(0, Math.round(input.failedAt - input.navigateSentAt)),
+    };
+  }
+  if (input.committedAt !== undefined) {
+    return {
+      setupMs,
+      queueMs,
+      commitMs: Math.max(
+        0,
+        Math.round(input.committedAt - input.navigateSentAt),
+      ),
+      loadMs: Math.max(0, Math.round(input.failedAt - input.committedAt)),
+    };
+  }
+  return {
+    setupMs,
+    queueMs,
+    commitMs: Math.max(0, Math.round(input.failedAt - input.navigateSentAt)),
+  };
+}
+
+function formatNavigationTimings(
+  waitUntil: PageGotoWaitUntil,
+  timings?: PageNavigationTimings,
+): string {
+  if (!timings) return "";
+  const setup =
+    timings.queueMs > 0 && timings.queueMs < timings.setupMs
+      ? `setup ${timings.setupMs}ms (lock/session ${timings.queueMs}ms)`
+      : `setup ${timings.setupMs}ms`;
+  const parts = [setup];
+  if (timings.commitMs !== undefined)
+    parts.push(`commit ${timings.commitMs}ms`);
+  if (timings.loadMs !== undefined)
+    parts.push(`${waitUntil} ${timings.loadMs}ms`);
+  return ` [timing: ${parts.join(", ")}]`;
+}
+
 function navigationTimeout(
   timeoutMs: number,
   waitUntil: PageGotoWaitUntil,
@@ -888,7 +999,10 @@ function navigationTimeout(
     readyState?: string;
     /** The navigation is still pending; the Page did not answer. */
     pending?: boolean;
+    navigateSent?: boolean;
     requestedUrl?: string;
+    previousUrl?: string;
+    timings?: PageNavigationTimings;
   } = {},
 ): PageNavigationTimeoutError {
   const committed = details.committed === true;
@@ -905,9 +1019,17 @@ function navigationTimeout(
       stopped ? "stopped" : "unresponsive",
       "page.goto(url, { timeout })",
     );
+  } else if (details.navigateSent === false) {
+    state = `; the navigation${details.requestedUrl ? ` to ${JSON.stringify(details.requestedUrl)}` : ""} was never sent before the deadline — task-space concurrency or session setup used the timeout; reduce concurrency or increase timeout.`;
+  } else if (details.navigateSent === true) {
+    const showing = details.previousUrl
+      ? `the Page still shows ${JSON.stringify(details.previousUrl)}`
+      : "the Page still shows its previous document";
+    state = `; the navigation${details.requestedUrl ? ` to ${JSON.stringify(details.requestedUrl)}` : ""} did not commit (${showing}). Retry page.goto(url, { timeout }) with a longer timeout.`;
   }
+  const timingNote = formatNavigationTimings(waitUntil, details.timings);
   return new PageNavigationTimeoutError(
-    `page.goto timed out after ${timeoutMs}ms waiting for ${waitUntil}${state}`,
+    `page.goto timed out after ${timeoutMs}ms waiting for ${waitUntil}${state}${timingNote}`,
     {
       committed,
       stopped,
@@ -915,6 +1037,8 @@ function navigationTimeout(
       readyState: details.readyState,
       waitUntil,
       timeoutMs,
+      navigateSent: details.navigateSent,
+      timings: details.timings,
     },
   );
 }

@@ -571,3 +571,33 @@ test("hit test allows clicks between a label and its associated control", () => 
   const overlay = makeNode({ tagName: "DIV" });
   assert.equal(runHitTest(radio, overlay), overlay);
 });
+
+test("Page click surfaces rect and viewport diagnostics on visibility failures", async () => {
+  const zeroSized = topLevelClickServices({
+    point: {
+      error: "element is not visible",
+      layout: {
+        rect: { x: 12, y: 34, width: 0, height: 0 },
+        viewport: { width: 1280, height: 720 },
+      },
+    },
+  });
+  await assert.rejects(
+    () => clickInPage(zeroSized, "session:page", new RefMap(), "#button"),
+    /page\.click failed: element is not visible \(rect 0x0 at 12,34; viewport 1280x720\)/,
+  );
+
+  const stuckOffscreen = topLevelClickServices({
+    point: {
+      scroll: { x: 80, y: 300, deltaX: 0, deltaY: 600 },
+      layout: {
+        rect: { x: 40, y: 1480, width: 120, height: 36 },
+        viewport: { width: 1280, height: 720 },
+      },
+    },
+  });
+  await assert.rejects(
+    () => clickInPage(stuckOffscreen, "session:page", new RefMap(), "#button"),
+    /page\.click failed: element is not visible in the viewport \(rect 120x36 at 40,1480; viewport 1280x720\)/,
+  );
+});

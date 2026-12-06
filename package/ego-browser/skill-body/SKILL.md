@@ -194,14 +194,14 @@ page changes, take a new snapshot and use the refs from it.
 
 Element actions accept these target forms:
 
-| Form                | Use                         |
-| ------------------- | --------------------------- |
-| `@21`, `ref=21`     | Ref from a snapshot         |
-| `text=...`          | Page text                   |
-| `loc=css:`, raw CSS | CSS selector                |
-| `loc=role:`         | Accessibility role and name |
-| `loc=href:`         | Link address                |
-| `xpath=...`         | XPath                       |
+| Form                | Use                                |
+| ------------------- | ---------------------------------- |
+| `@21`, `ref=21`     | Ref from a snapshot                |
+| `text=...`          | Page text                          |
+| `loc=css:`, raw CSS | CSS selector                       |
+| `loc=role:`         | Accessibility role (optional name) |
+| `loc=href:`         | Link address                       |
+| `xpath=...`         | XPath                              |
 
 Snapshot node names are accessibility roles and work directly in `loc=role:`.
 Use a ref for the current action, and `loc=...` to find the element again later.
@@ -575,10 +575,11 @@ const userPage = task.userPage();
   whitespace, ignores case, and matches substrings; `text="Save changes"` is
   case-sensitive and exact.
 - **Only part of Playwright's selector syntax works.** Supported: `css=...`; a
-  trailing `:has-text("...")` or `:text-is("...")`; `>> nth=N` after a CSS,
-  text, or href selector (`N` is `-1` or a non-negative integer); and
-  `loc=role:...[name*="..."]`, which matches part of the accessible name. No
-  other Playwright selector syntax is supported.
+  trailing `:has-text("...")` or `:text-is("...")`; `>> nth=N` after a role,
+  CSS, text, or href selector (`N` is `-1` or a non-negative integer); and
+  `loc=role:<role>` (with optional `[name="..."]` or `[name*="..."]`, which
+  matches part of the accessible name). No other Playwright selector syntax is
+  supported.
 - **A selector matches both a top-level element and one inside an iframe.** It
   picks the top-level one; use refs from a subtree snapshot to act inside the
   iframe.

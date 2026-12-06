@@ -9,6 +9,7 @@ type ElementActionability =
   | "enabled"
   | "pointer"
   | "pointer-enabled";
+type RoleNameMode = "exact" | "substring" | "any";
 type PageRuntimeContext = {
   sessionId: string;
   frameId?: string;
@@ -267,6 +268,76 @@ export async function resolveElementObjectId(
     `Element not found: ${selectorOrRef}`,
     "transient",
   );
+}
+
+export async function resolveElementBackendNode(
+  cdp,
+  sessionId: string,
+  selectorOrLocator: string,
+  iframeSessions = new Map(),
+): Promise<{ backendNodeId: number; sessionId: string; frameId?: string }> {
+  const locator = parseLocatorOrThrow(selectorOrLocator);
+  if (locator && isRoleBackedLocator(locator)) {
+    const match = await findRoleLocatorMatch(
+      cdp,
+      pageContexts(sessionId, iframeSessions),
+      locator,
+      { strictGlobal: true },
+    );
+    const frameId = match.ownerFrameId || match.frameId;
+    return {
+      backendNodeId: match.backendNodeId,
+      sessionId: match.sessionId,
+      ...(frameId ? { frameId } : {}),
+    };
+  }
+
+  let resolved: { objectId: string; sessionId: string; frameId?: string };
+  if (locator) {
+    resolved = await resolveLocatorObjectId(
+      cdp,
+      sessionId,
+      locator,
+      iframeSessions,
+      { strictGlobal: true },
+    );
+  } else {
+    const contexts = await runtimePageContexts(cdp, sessionId, iframeSessions);
+    resolved = await resolveRawSelectorObjectId(
+      cdp,
+      contexts,
+      parseRawSelector(selectorOrLocator),
+      { strictGlobal: true },
+    );
+  }
+
+  try {
+    const described = await send(
+      cdp,
+      "DOM.describeNode",
+      { objectId: resolved.objectId, depth: 0 },
+      resolved.sessionId,
+    );
+    const backendNodeId = (described?.result || described)?.node?.backendNodeId;
+    if (!Number.isInteger(backendNodeId)) {
+      throw new ElementResolutionError(
+        `No backendNodeId for ${selectorOrLocator}`,
+        "permanent",
+      );
+    }
+    return {
+      backendNodeId,
+      sessionId: resolved.sessionId,
+      ...(resolved.frameId ? { frameId: resolved.frameId } : {}),
+    };
+  } finally {
+    await send(
+      cdp,
+      "Runtime.releaseObject",
+      { objectId: resolved.objectId },
+      resolved.sessionId,
+    ).catch(() => {});
+  }
 }
 
 export type SelectorWaitState = {
@@ -896,9 +967,16 @@ async function resolveRawSelectorObjectId(
   cdp,
   contexts,
   selector,
-  { actionability = undefined }: { actionability?: ElementActionability } = {},
+  {
+    strictGlobal = false,
+    actionability = undefined,
+  }: {
+    strictGlobal?: boolean;
+    actionability?: ElementActionability;
+  } = {},
 ) {
   const match = await findUniqueRawSelectorContext(cdp, contexts, selector, {
+    strictGlobal,
     actionability,
   });
   const result = await evaluateInContext(
@@ -933,7 +1011,13 @@ async function findUniqueRawSelectorContext(
   cdp,
   contexts,
   selector,
-  { actionability = undefined }: { actionability?: ElementActionability } = {},
+  {
+    strictGlobal = false,
+    actionability = undefined,
+  }: {
+    strictGlobal?: boolean;
+    actionability?: ElementActionability;
+  } = {},
 ) {
   if (actionability) {
     const mainCount = await rawSelectorCount(cdp, contexts[0], selector);
@@ -996,14 +1080,18 @@ async function findUniqueRawSelectorContext(
     throw await rawSelectorCountError(cdp, matches, selector, totalCount);
   }
 
-  const mainCount = await rawSelectorCount(cdp, contexts[0], selector);
-  if (mainCount > 1) {
-    throw await rawSelectorCountError(cdp, [contexts[0]], selector, mainCount);
-  }
-  if (mainCount === 1) return contexts[0];
-
   const matches = [];
   let count = 0;
+  const mainCount = await rawSelectorCount(cdp, contexts[0], selector);
+  if (mainCount > 1 && !strictGlobal) {
+    throw await rawSelectorCountError(cdp, [contexts[0]], selector, mainCount);
+  }
+  if (mainCount === 1 && !strictGlobal) return contexts[0];
+  count += mainCount;
+  if (mainCount > 0) {
+    matches.push({ count: mainCount, ...contexts[0] });
+  }
+
   for (const context of contexts.slice(1)) {
     const candidateCount = await rawSelectorCount(cdp, context, selector);
     count += candidateCount;
@@ -1458,7 +1546,7 @@ async function collectRoleMatches(
   contexts,
   role: string,
   name: string,
-  nameMode: "exact" | "substring" = "exact",
+  nameMode: RoleNameMode = "exact",
 ) {
   const matchesIn = async (selectedContexts) => {
     const matches = [];
@@ -1568,7 +1656,7 @@ async function findUniqueRoleMatch(
     strictGlobal = false,
     actionability = undefined,
   }: {
-    nameMode?: "exact" | "substring";
+    nameMode?: RoleNameMode;
     strictGlobal?: boolean;
     actionability?: ElementActionability;
   } = {},
@@ -1723,7 +1811,14 @@ async function roleMatchActionability(
           }
           const rect = this.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) {
-            return { actionable: false, blocker: "element has a zero-sized bounding box" };
+            return {
+              actionable: false,
+              blocker:
+                "element has a zero-sized bounding box (rect " +
+                Math.round(rect.width) + "x" + Math.round(rect.height) +
+                " at " + Math.round(rect.x) + "," + Math.round(rect.y) +
+                "; viewport " + Math.round(view.innerWidth || 0) + "x" + Math.round(view.innerHeight || 0) + ")"
+            };
           }
           const style = view.getComputedStyle(this);
           if (style.display === "none") {
@@ -2117,7 +2212,12 @@ async function firstActionabilityBlocker(
             if (!view) return "element has no browsing context";
             const rect = element.getBoundingClientRect();
             if (rect.width <= 0 || rect.height <= 0) {
-              return "element has a zero-sized bounding box";
+              return (
+                "element has a zero-sized bounding box (rect " +
+                Math.round(rect.width) + "x" + Math.round(rect.height) +
+                " at " + Math.round(rect.x) + "," + Math.round(rect.y) +
+                "; viewport " + Math.round(view.innerWidth || 0) + "x" + Math.round(view.innerHeight || 0) + ")"
+              );
             }
             const style = view.getComputedStyle(element);
             if (style.display === "none") return "element has display: none";
@@ -2551,13 +2651,20 @@ function parseLocatorCore(value, raw, allowRawCss) {
         }
       : null;
   }
-  const roleMatch = /^role:([A-Za-z0-9_-]+)\[name(\*=|=)(.+)\]$/.exec(value);
+  const roleMatch = /^role:([A-Za-z0-9_-]+)(?:\[name(\*=|=)(.+)\])?$/.exec(
+    value,
+  );
   if (roleMatch) {
+    const hasName = roleMatch[2] !== undefined;
     return {
       kind: "role",
       role: normalizeRole(roleMatch[1]),
-      nameMode: roleMatch[2] === "*=" ? "substring" : "exact",
-      name: parseLocatorName(roleMatch[3]),
+      nameMode: !hasName
+        ? "any"
+        : roleMatch[2] === "*="
+          ? "substring"
+          : "exact",
+      name: hasName ? parseLocatorName(roleMatch[3]) : "",
       raw,
     };
   }
@@ -2600,7 +2707,7 @@ function parseLocatorOrThrow(input) {
     hasPlaywrightCompatibilitySyntax(value)
   ) {
     throw new ElementResolutionError(
-      `Invalid locator: ${value}. Expected loc=role:<role>[name="<exact name>"], loc=role:<role>[name*="<name part>"], loc=css:<selector>, loc=href:<substring>, text=..., css=..., a terminal :has-text(...) or :text-is(...), or a terminal >> nth=N`,
+      `Invalid locator: ${value}. Expected loc=role:<role>, loc=role:<role>[name="<exact name>"], loc=role:<role>[name*="<name part>"], loc=css:<selector>, loc=href:<substring>, text=..., css=..., a terminal :has-text(...) or :text-is(...), or a terminal >> nth=N`,
       "permanent",
     );
   }
@@ -2853,7 +2960,8 @@ function normalizeText(value) {
     .trim();
 }
 
-function roleNameMatches(actual, expected, mode = "exact") {
+function roleNameMatches(actual, expected, mode: RoleNameMode = "exact") {
+  if (mode === "any") return true;
   if (mode === "exact") return actual === expected;
   return normalizeText(actual)
     .toLowerCase()

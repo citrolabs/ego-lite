@@ -170,6 +170,18 @@ export function pageClickHitTargetCase() {
       "fill uses the sole visible, enabled duplicate"
     );
 
+    await page.evaluate(() => {
+      const zero = document.createElement("button");
+      zero.id = "zero-sized-target";
+      zero.style.cssText = "display:block;width:0;height:0;padding:0;border:0;overflow:hidden";
+      document.body.append(zero);
+    });
+    await assertRejects(
+      () => page.click("#zero-sized-target", { timeout: 400 }),
+      "viewport",
+      "visibility failure includes rect and viewport diagnostics"
+    );
+
     await page.close();
   `;
 }

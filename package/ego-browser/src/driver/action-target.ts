@@ -236,6 +236,21 @@ const SCROLL_TARGET_FUNCTIONS = `
       deltaY: point.y - view.innerHeight / 2,
     };
   }
+  function elementLayoutDiagnostics(rect, view) {
+    if (!rect || !view) return null;
+    return {
+      rect: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+      viewport: {
+        width: Math.round(view.innerWidth || 0),
+        height: Math.round(view.innerHeight || 0),
+      },
+    };
+  }
 `;
 
 /** Browser-side scroll targeting shared by candidate selection and actions. */

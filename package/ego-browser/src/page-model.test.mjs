@@ -144,6 +144,7 @@ function createFixture(rootDir) {
   const services = {
     gate,
     pageRefs: new PageRefRegistry(),
+    hostNavigationTimeouts: new Map(),
     async createTab(url) {
       assert.equal(selectedSpace, 7);
       const targetId = `target-${nextTarget++}`;
@@ -3445,8 +3446,8 @@ test("snapshot defaults to the viewport, reports its source, and validates optio
       /page\.snapshot root is only supported when scope is subtree/,
     );
     await assert.rejects(
-      () => page.snapshot({ scope: "subtree", root: "css:#target" }),
-      /page\.snapshot root must be a snapshot ref such as @21/,
+      () => page.snapshot({ scope: "subtree", root: "   " }),
+      /page\.snapshot root must be a non-empty snapshot ref or locator/,
     );
     await assert.rejects(
       () => page.snapshot({ scope: "subtree", root: "@999" }),
@@ -3902,6 +3903,239 @@ test("a subtree snapshot rooted in an iframe passes the root frameId to native s
       includeActionMarks: true,
       includeStableLocator: true,
     });
+  });
+});
+
+test("a subtree snapshot accepts unique locator and CSS roots without a prior snapshot", async () => {
+  await withFixture(async (fixture) => {
+    const nativeOptions = [];
+    const baseCdp = fixture.services.cdp;
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId) {
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              {
+                role: { value: "dialog" },
+                name: { value: "Filters" },
+                backendDOMNodeId: 61,
+              },
+              {
+                role: { value: "button" },
+                name: { value: "One" },
+                backendDOMNodeId: 71,
+              },
+              {
+                role: { value: "button" },
+                name: { value: "Two" },
+                backendDOMNodeId: 72,
+              },
+            ],
+          };
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes(".results")) {
+            return params.returnByValue
+              ? { result: { value: 1 } }
+              : { result: { objectId: "obj:results" } };
+          }
+          if (expr.includes("[role=")) {
+            return params.returnByValue
+              ? { result: { value: 1 } }
+              : { result: { objectId: "obj:raw-dialog" } };
+          }
+          if (expr.includes(".missing")) {
+            return { result: { value: 0 } };
+          }
+        }
+        if (method === "DOM.describeNode") {
+          const map = { "obj:results": 62, "obj:raw-dialog": 63 };
+          return { node: { backendNodeId: map[params.objectId] } };
+        }
+        if (method === "Runtime.releaseObject") return {};
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot(options) {
+        nativeOptions.push({ ...options });
+        return {
+          content: `subtree:${options.root}\n  button "Apply" [ref=1]`,
+          refs: [
+            { refId: 1, backendNodeId: 91, role: "button", name: "Apply" },
+          ],
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/locator-root");
+
+    const roleSnap = await page.snapshot({
+      scope: "subtree",
+      root: "loc=role:dialog",
+    });
+    assert.match(roleSnap, /subtree:61/);
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 61,
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+
+    const cssSnap = await page.snapshot({
+      scope: "subtree",
+      root: "loc=css:.results",
+    });
+    assert.match(cssSnap, /subtree:62/);
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 62,
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+
+    const rawSnap = await page.snapshot({
+      scope: "subtree",
+      root: '[role="dialog"]',
+    });
+    assert.match(rawSnap, /subtree:63/);
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 63,
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+
+    const callsBeforeErrors = nativeOptions.length;
+    await assert.rejects(
+      () => page.snapshot({ scope: "subtree", root: "loc=role:button" }),
+      (error) => {
+        assert.equal(error.kind, "permanent");
+        assert.match(error.message, /matched 2 elements/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => page.snapshot({ scope: "subtree", root: "loc=css:.missing" }),
+      (error) => {
+        assert.equal(error.kind, "transient");
+        assert.match(error.message, /matched 0 elements/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => page.snapshot({ scope: "subtree", root: "role=dialog" }),
+      (error) => {
+        assert.equal(error.kind, "permanent");
+        assert.match(error.message, /Invalid locator:/);
+        return true;
+      },
+    );
+    assert.equal(
+      nativeOptions.length,
+      callsBeforeErrors,
+      "rejected locator roots must not invoke native snapshot",
+    );
+  });
+});
+
+test("a subtree snapshot with a locator root inside an iframe passes frameId and frame provenance", async () => {
+  await withFixture(async (fixture) => {
+    const nativeOptions = [];
+    const baseCdp = fixture.services.cdp;
+    const task = taskForRound(fixture, "round-a", {
+      async ensureFrameSessions() {
+        return new Map([["frame-child", "session:target-1"]]);
+      },
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree") {
+          return {
+            frameTree: {
+              frame: { id: "main", loaderId: "loader-main" },
+              childFrames: [
+                { frame: { id: "frame-child", loaderId: "loader-child" } },
+              ],
+            },
+          };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes:
+              params.frameId === "frame-child"
+                ? [
+                    {
+                      role: { value: "dialog" },
+                      name: { value: "Embedded" },
+                      backendDOMNodeId: 8,
+                    },
+                  ]
+                : [],
+          };
+        }
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot(options) {
+        nativeOptions.push({ ...options });
+        return {
+          content: 'dialog "Embedded"\n  button "Confirm" [ref=1]',
+          refs: [
+            { refId: 1, backendNodeId: 33, role: "button", name: "Confirm" },
+          ],
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/frame-locator");
+
+    await page.snapshot({ scope: "subtree", root: "loc=role:dialog" });
+    assert.deepEqual(nativeOptions.at(-1), {
+      scope: "subtree",
+      root: 8,
+      frameId: "frame-child",
+      includeActionMarks: true,
+      includeStableLocator: true,
+    });
+
+    const stored = fixture.services.pageRefs.forTarget(page.targetId).get("1");
+    assert.equal(stored.frameId, "frame-child");
+    assert.equal(stored.frameProvenance, "frame");
+  });
+});
+
+test("a subtree snapshot with a locator root re-resolves when the document commits mid-capture", async () => {
+  await withFixture(async (fixture) => {
+    let loaderId = "before";
+    const requestedRoots = [];
+    const baseCdp = fixture.services.cdp;
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree") {
+          return { frameTree: { frame: { id: "main", loaderId } } };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              {
+                role: { value: "dialog" },
+                name: { value: loaderId },
+                backendDOMNodeId: loaderId === "before" ? 10 : 20,
+              },
+            ],
+          };
+        }
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot(options) {
+        requestedRoots.push(options.root);
+        if (requestedRoots.length === 1) loaderId = "after";
+        return { content: `subtree:${options.root}`, refs: [] };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/commit-retry");
+
+    const text = await page.snapshot({
+      scope: "subtree",
+      root: "loc=role:dialog",
+    });
+    assert.match(text, /subtree:20/);
+    assert.deepEqual(requestedRoots, [10, 20]);
   });
 });
 
@@ -9325,6 +9559,106 @@ test("Page actions retry when a navigation invalidates an execution context befo
           params?.type === "mousePressed",
       ),
       "click retries after context loss and dispatches mouse input",
+    );
+  });
+});
+
+test("Page.goto suggests switching sources after repeated timeouts to the same host and resets on success", async () => {
+  await withFixture(async (fixture) => {
+    const baseCdp = fixture.services.cdp;
+    let shouldStall = true;
+    const baseOverrides = {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Page.navigate" && shouldStall) {
+          return { frameId: "frame-1", loaderId: "loader-stalled" };
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    };
+    const task1 = taskForRound(fixture, "round-1", baseOverrides);
+    const page = await task1.newPage();
+
+    // First timeout on slow.test: no repeated-host hint yet.
+    await assert.rejects(
+      () => page.goto("https://slow.test/first", { timeout: 25 }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.doesNotMatch(error.message, /times in a row/);
+        return true;
+      },
+    );
+
+    // Second consecutive timeout on the same host in a new round: hint appears.
+    const task2 = taskForRound(fixture, "round-2", baseOverrides);
+    await assert.rejects(
+      () =>
+        task2.page(page.label).goto("https://slow.test/second", {
+          timeout: 25,
+        }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.match(
+          error.message,
+          /slow\.test has timed out 2 times in a row; try another source or report the site as unavailable instead of retrying\./,
+        );
+        return true;
+      },
+    );
+
+    // Different host tracks independently (first timeout has no hint).
+    await assert.rejects(
+      () =>
+        task2.page(page.label).goto("https://other.test/page", {
+          timeout: 25,
+        }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.doesNotMatch(error.message, /times in a row/);
+        return true;
+      },
+    );
+
+    // Phase 1 timeout (before Page.navigate is sent) does not increment host count.
+    let now = 1_000;
+    const phase1Task = taskForRound(fixture, "round-phase1", {
+      ...baseOverrides,
+      now: () => now,
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Target.activateTarget") {
+          now += 100;
+        }
+        return baseOverrides.cdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    await assert.rejects(
+      () =>
+        phase1Task.page(page.label).goto("https://other.test/queued", {
+          timeout: 25,
+        }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.equal(error.navigateSent, false);
+        assert.doesNotMatch(error.message, /times in a row/);
+        return true;
+      },
+    );
+
+    // A successful navigation to slow.test clears its consecutive timeout counter.
+    shouldStall = false;
+    await task2.page(page.label).goto("https://slow.test/recovered", {
+      timeout: 500,
+    });
+    shouldStall = true;
+    await assert.rejects(
+      () =>
+        task2.page(page.label).goto("https://slow.test/again", {
+          timeout: 25,
+        }),
+      (error) => {
+        assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+        assert.doesNotMatch(error.message, /times in a row/);
+        return true;
+      },
     );
   });
 });

@@ -260,16 +260,16 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     signature:
       "await page.snapshot({ scope?, root?, includeActionMarks?, includeStableLocator? })",
     summary:
-      "Return a semantic snapshot of the current viewport, full Page, or one snapshot-ref subtree with Page provenance.",
+      "Return a semantic snapshot of the current viewport, full Page, or one subtree rooted at a snapshot ref or unique locator with Page provenance.",
     options: {
       scope: option(
         "string",
-        "Snapshot scope; defaults to only_within_viewport, including visible iframe content returned by the browser. Use subtree with an iframe root ref to focus on that frame.",
+        "Snapshot scope; defaults to only_within_viewport, including visible iframe content returned by the browser. Use subtree with a root ref or unique locator to focus on one region or frame.",
         ["full_page", "only_within_viewport", "subtree"],
       ),
       root: option(
         "nonEmptyString",
-        "Valid Page snapshot ref such as @21; required only when scope is subtree. Partial snapshots preserve existing node identities.",
+        "Snapshot ref (such as @21) or unique locator/selector (such as loc=role:dialog or loc=css:.results); required only when scope is subtree. Partial snapshots preserve existing node identities.",
       ),
       includeActionMarks: option("boolean", "Include action marks."),
       includeStableLocator: option("boolean", "Include stable locators."),
