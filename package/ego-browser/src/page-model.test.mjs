@@ -6341,6 +6341,58 @@ test("an evaluation or any raw CDP command drops the cached activation", async (
   });
 });
 
+test("an evaluation that ends after another Page activated itself still drops the cache", async () => {
+  await withFixture(async (fixture) => {
+    const baseCdp = fixture.services.cdp;
+    let releaseEvaluation;
+    let holdNext = false;
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Runtime.evaluate" && holdNext) {
+          holdNext = false;
+          await new Promise((resolve) => {
+            releaseEvaluation = resolve;
+          });
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const first = await openTestPage(task, "https://example.test/first");
+    const second = await openTestPage(task, "https://example.test/second");
+    const activationsOf = (page) =>
+      fixture.calls.filter(
+        ([kind, method, params]) =>
+          kind === "cdp" &&
+          method === "Target.activateTarget" &&
+          params.targetId === page.targetId,
+      ).length;
+
+    holdNext = true;
+    const pending = first.evaluate("1 + 1");
+    for (let i = 0; i < 50 && !releaseEvaluation; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(
+      typeof releaseEvaluation,
+      "function",
+      "the evaluation is held",
+    );
+    // While the evaluation runs, the other Page activates and caches itself
+    // through a call that shares the space with it.
+    await second.fetch("/api/teapot", { timeout: 250 });
+    const before = activationsOf(second);
+    assert.ok(before >= 1);
+    releaseEvaluation();
+    await pending;
+    await second.snapshot();
+    assert.equal(
+      activationsOf(second),
+      before + 1,
+      "the finished evaluation may have moved the foreground",
+    );
+  });
+});
+
 test("raw CDP input drops the cached activation like the input helpers", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");

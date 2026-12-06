@@ -3375,9 +3375,6 @@ class Page {
     const page = await this.#resolve();
     return this.#sharedPage(page, async ({ sessionId }) => {
       if (activate) await this.#activate(page.targetId);
-      // Page code may focus another tab (a script can carry user activation
-      // over from earlier input); the next call must not trust the cache.
-      invalidateActivation();
       try {
         return await evaluateInSession<T>(
           this.#services,
@@ -3408,6 +3405,13 @@ class Page {
           throw enrichPageCallbackReferenceError(error, "page.evaluate");
         }
         throw error;
+      } finally {
+        // Page code may focus another tab (a script can carry user
+        // activation over from earlier input). Dropped when the evaluation
+        // ends, not before it: evaluations share the space, so another Page
+        // may activate itself and cache that while this one is still
+        // running.
+        invalidateActivation();
       }
     });
   }
