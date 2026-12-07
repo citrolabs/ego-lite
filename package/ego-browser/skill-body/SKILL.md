@@ -226,10 +226,10 @@ condition you know: `waitForURL()` for a URL change, `waitForSelector()` for an
 element appearing or disappearing, or `waitForFunction()` for any other page
 state. All time parameters are in milliseconds.
 
-Do not use `waitForTimeout()` to wait for pages or elements, and do not guess an
-unseen selector or URL. If you do not know what will appear next, call
-`snapshot()` first, then wait for an existing element to disappear
-(`state: "hidden"`) or for new content with `waitForFunction()`.
+Do not use `waitForTimeout()`, and do not guess selectors or URLs inside
+`waitForSelector()` or `waitForURL()`. If the next state is unknown, wait for a
+known element to disappear (`state: "hidden"`), use `waitForFunction()`, or
+inspect the page with `snapshot()` in the same round.
 
 `waitForFunction()` takes a function, an argument, and options; with no
 argument, pass `undefined` before the options. It returns `true`, not the
