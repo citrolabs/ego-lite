@@ -220,16 +220,16 @@ Use the refs from that snapshot to act inside the iframe.
 
 ### Waiting for the result
 
-When you need to wait for a page change, wait on a condition you know:
-`waitForURL()` for a URL change, `waitForSelector()` for an element appearing or
-disappearing, and `waitForFunction()` for any other condition, checked in the
-page — do not guess an unseen selector or URL. Do not use `waitForTimeout()` in
-their place, or after `goto()`, which has already waited for the page's `load`
-event. All time parameters are in milliseconds.
+`goto()` already waits for the page's `load` event, so do not wait after it.
+When you need to wait for a page change or late-loading content, wait on a
+condition you know: `waitForURL()` for a URL change, `waitForSelector()` for an
+element appearing or disappearing, or `waitForFunction()` for any other page
+state. All time parameters are in milliseconds.
 
-`snapshot()` does not wait for the page to settle, and element actions stop
-waiting for a missing target once the page is idle; when the content you expect
-may show up late, wait for it with `waitForSelector()` first.
+Do not use `waitForTimeout()` to wait for pages or elements, and do not guess an
+unseen selector or URL. If you do not know what will appear next, call
+`snapshot()` first, then wait for an existing element to disappear
+(`state: "hidden"`) or for new content with `waitForFunction()`.
 
 `waitForFunction()` takes a function, an argument, and options; with no
 argument, pass `undefined` before the options. It returns `true`, not the
@@ -287,11 +287,12 @@ is shown next to the Agent cursor.
 
 ### Using several Pages
 
-The last line of output lists the open Pages. To open a new URL, **call `goto()`
-on one of your own Pages that you have already used instead of opening a new
-one**, to save precious RAM. For parallel work, you can create blank Pages with
-`await task.newPage()` and navigate them, but try to keep at most five open and
-close them with `page.close()` once used.
+The last line of output lists the open Pages. **When moving to another URL,
+reuse one of your own Pages that you have already read or used with `goto()`
+instead of opening a new one**; extra open tabs consume memory. Open extra Pages
+with `await task.newPage()` only for parallel work across multiple URLs (such as
+with `Promise.all`). Keep at most five Pages open at once, and close extra Pages
+with `await page.close()` as soon as you are done.
 
 `await task.pages()` returns the Pages in the space; `await task.tabs()` lists
 every tab as `{ label?, page, targetId, title, url, active, openedBy }`.
