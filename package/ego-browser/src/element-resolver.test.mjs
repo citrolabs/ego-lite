@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  resolveElementBackendNode,
   resolveElementCenter,
   resolveElementObjectId,
+  inspectSelectorState,
   ElementResolutionError,
 } from "../dist/src/element-resolver.js";
 import { RefMap } from "../dist/src/ref-map.js";
@@ -1427,4 +1429,385 @@ test("a stale ref still recovers when role and name identify one element", async
     { strict: true },
   );
   assert.equal(resolved.objectId, "obj-99");
+});
+
+test("role locators compose with terminal >> nth=N", async () => {
+  const cdp = new FakeCDP(async (method, params) => {
+    if (method === "Accessibility.getFullAXTree") {
+      return {
+        nodes: [
+          {
+            role: { value: "link" },
+            name: { value: "Catalogs" },
+            backendDOMNodeId: 41,
+          },
+          {
+            role: { value: "link" },
+            name: { value: "Catalogs" },
+            backendDOMNodeId: 42,
+          },
+          {
+            role: { value: "link" },
+            name: { value: "Catalogs" },
+            backendDOMNodeId: 43,
+          },
+        ],
+      };
+    }
+    if (method === "DOM.resolveNode") {
+      return { object: { objectId: `obj-${params.backendNodeId}` } };
+    }
+    if (method === "DOM.getBoxModel") {
+      return { model: { content: [10, 20, 30, 20, 30, 40, 10, 40] } };
+    }
+    return {};
+  });
+
+  const first = await resolveElementObjectId(
+    cdp,
+    "session:page",
+    new RefMap(),
+    'loc=role:link[name="Catalogs"] >> nth=0',
+    new Map(),
+    { strict: true },
+  );
+  assert.equal(first.objectId, "obj-41");
+
+  const last = await resolveElementObjectId(
+    cdp,
+    "session:page",
+    new RefMap(),
+    'loc=role:link[name="Catalogs"] >> nth=-1',
+    new Map(),
+    { strict: true },
+  );
+  assert.equal(last.objectId, "obj-43");
+
+  const center = await resolveElementCenter(
+    cdp,
+    "session:page",
+    new RefMap(),
+    'loc=role:link[name="Catalogs"] >> nth=1',
+    new Map(),
+  );
+  assert.deepEqual(center, { x: 20, y: 30, sessionId: "session:page" });
+
+  await assert.rejects(
+    () =>
+      resolveElementObjectId(
+        cdp,
+        "session:page",
+        new RefMap(),
+        'loc=role:link[name="Catalogs"] >> nth=5',
+        new Map(),
+        { strict: true },
+      ),
+    (error) =>
+      error instanceof ElementResolutionError &&
+      error.kind === "transient" &&
+      /matched 0 elements/.test(error.message),
+  );
+});
+
+test("Playwright role= syntax fails with a clear Invalid locator error", async () => {
+  const cdp = new FakeCDP(async () => {
+    throw new Error("role= locator must not reach CDP");
+  });
+
+  await assert.rejects(
+    () =>
+      resolveElementObjectId(
+        cdp,
+        "session:page",
+        new RefMap(),
+        'role=button[name="Accept changes"]',
+        new Map(),
+        { strict: true },
+      ),
+    (error) =>
+      error instanceof ElementResolutionError &&
+      error.kind === "permanent" &&
+      /Invalid locator: role=button\[name="Accept changes"\]/.test(
+        error.message,
+      ),
+  );
+  assert.deepEqual(cdp.calls, []);
+});
+
+test("exact ref resolution turns detached-document CDP errors into Stale ref", async () => {
+  const refMap = new RefMap();
+  refMap.allowFallback = false;
+  refMap.add("20", 77, "combobox", "Traveler");
+  const cdp = new FakeCDP(async (method) => {
+    if (method === "DOM.resolveNode") {
+      throw new Error("Node with given id does not belong to the document");
+    }
+    return {};
+  });
+
+  await assert.rejects(
+    () =>
+      resolveElementObjectId(cdp, "session:page", refMap, "@20", new Map(), {
+        strict: true,
+      }),
+    (error) =>
+      error instanceof ElementResolutionError &&
+      error.kind === "permanent" &&
+      /Stale ref: @20/.test(error.message),
+  );
+});
+
+test("bare role locators match by role alone and stay distinct from empty exact name", async () => {
+  const cdp = new FakeCDP(async (method, params) => {
+    if (method === "Accessibility.getFullAXTree") {
+      return {
+        nodes: [
+          {
+            role: { value: "dialog" },
+            name: { value: "Confirm action" },
+            backendDOMNodeId: 51,
+          },
+          {
+            role: { value: "button" },
+            name: { value: "Save" },
+            backendDOMNodeId: 52,
+          },
+          {
+            role: { value: "button" },
+            name: { value: "" },
+            backendDOMNodeId: 53,
+          },
+        ],
+      };
+    }
+    if (method === "DOM.resolveNode") {
+      return { object: { objectId: `obj-${params.backendNodeId}` } };
+    }
+    if (method === "Runtime.callFunctionOn") {
+      return { result: { value: { actionable: true } } };
+    }
+    if (method === "Runtime.releaseObject") return {};
+    return {};
+  });
+
+  // Bare role matches a unique node regardless of accessible name.
+  const dialog = await resolveElementObjectId(
+    cdp,
+    "session:page",
+    new RefMap(),
+    "loc=role:dialog",
+    new Map(),
+    { strict: true },
+  );
+  assert.equal(dialog.objectId, "obj-51");
+
+  const withoutPrefix = await resolveElementObjectId(
+    cdp,
+    "session:page",
+    new RefMap(),
+    "role:dialog",
+    new Map(),
+    { strict: true },
+  );
+  assert.equal(withoutPrefix.objectId, "obj-51");
+
+  // Explicit name="" matches only the unnamed button, not the named one.
+  const unnamedButton = await resolveElementObjectId(
+    cdp,
+    "session:page",
+    new RefMap(),
+    'loc=role:button[name=""]',
+    new Map(),
+    { strict: true },
+  );
+  assert.equal(unnamedButton.objectId, "obj-53");
+
+  // Bare role with multiple matches throws ambiguity for actions, but composes with >> nth=N.
+  await assert.rejects(
+    () =>
+      resolveElementObjectId(
+        cdp,
+        "session:page",
+        new RefMap(),
+        "loc=role:button",
+        new Map(),
+        { strict: true, actionability: "pointer-enabled" },
+      ),
+    (error) =>
+      error instanceof ElementResolutionError &&
+      error.kind === "permanent" &&
+      /matched 2 elements/.test(error.message),
+  );
+
+  const secondButton = await resolveElementObjectId(
+    cdp,
+    "session:page",
+    new RefMap(),
+    "loc=role:button >> nth=1",
+    new Map(),
+    { strict: true },
+  );
+  assert.equal(secondButton.objectId, "obj-53");
+
+  // inspectSelectorState allows multiple bare-role matches without ambiguity.
+  const state = await inspectSelectorState(
+    cdp,
+    "session:page",
+    new RefMap(),
+    "loc=role:button",
+    new Map(),
+    { checkVisibility: false },
+  );
+  assert.deepEqual(state, { matched: 2, visible: 0 });
+
+  // Malformed role syntax still fails with Invalid locator.
+  for (const invalid of [
+    "loc=role:",
+    "loc=role:button[]",
+    "loc=role:button[name=]",
+    'loc=role:button[foo="bar"]',
+  ]) {
+    await assert.rejects(
+      () =>
+        resolveElementObjectId(
+          cdp,
+          "session:page",
+          new RefMap(),
+          invalid,
+          new Map(),
+          { strict: true },
+        ),
+      (error) =>
+        error instanceof ElementResolutionError &&
+        error.kind === "permanent" &&
+        /Invalid locator:/.test(error.message),
+    );
+  }
+});
+
+test("resolveElementBackendNode resolves role, DOM, and raw selectors without actionability", async () => {
+  const released = [];
+  const cdp = new FakeCDP(async (method, params, sessionId) => {
+    if (method === "Accessibility.getFullAXTree") {
+      if (params.frameId === "frame-child") {
+        return {
+          nodes: [
+            {
+              role: { value: "dialog" },
+              name: { value: "Child dialog" },
+              backendDOMNodeId: 88,
+            },
+          ],
+        };
+      }
+      return {
+        nodes: [
+          {
+            role: { value: "region" },
+            name: { value: "Results" },
+            backendDOMNodeId: 44,
+          },
+          // Same-process iframe node echoed in main AX tree must keep frame provenance.
+          {
+            role: { value: "dialog" },
+            name: { value: "Child dialog" },
+            backendDOMNodeId: 88,
+          },
+        ],
+      };
+    }
+    if (method === "Page.createIsolatedWorld") {
+      return { executionContextId: 7 };
+    }
+    if (method === "Runtime.evaluate") {
+      const expr = params.expression || "";
+      if (expr.includes(".results")) {
+        if (params.returnByValue) {
+          return { result: { value: params.contextId ? 0 : 1 } };
+        }
+        return { result: { objectId: "obj-results" } };
+      }
+      if (expr.includes(".dup")) {
+        return { result: { value: 1 } };
+      }
+      if (expr.includes("[role=")) {
+        if (params.returnByValue) {
+          return { result: { value: params.contextId ? 0 : 1 } };
+        }
+        return { result: { objectId: "obj-raw-dialog" } };
+      }
+      return { result: { value: 0 } };
+    }
+    if (method === "DOM.describeNode") {
+      const map = { "obj-results": 101, "obj-raw-dialog": 102 };
+      return { node: { backendNodeId: map[params.objectId] } };
+    }
+    if (method === "Runtime.releaseObject") {
+      released.push([sessionId, params.objectId]);
+      return {};
+    }
+    return {};
+  });
+
+  const iframeSessions = new Map([["frame-child", "session:page"]]);
+
+  const mainRole = await resolveElementBackendNode(
+    cdp,
+    "session:page",
+    "loc=role:region",
+    iframeSessions,
+  );
+  assert.deepEqual(mainRole, {
+    backendNodeId: 44,
+    sessionId: "session:page",
+  });
+
+  const frameRole = await resolveElementBackendNode(
+    cdp,
+    "session:page",
+    "loc=role:dialog",
+    iframeSessions,
+  );
+  assert.deepEqual(frameRole, {
+    backendNodeId: 88,
+    sessionId: "session:page",
+    frameId: "frame-child",
+  });
+
+  const cssRoot = await resolveElementBackendNode(
+    cdp,
+    "session:page",
+    "loc=css:.results",
+    iframeSessions,
+  );
+  assert.deepEqual(cssRoot, {
+    backendNodeId: 101,
+    sessionId: "session:page",
+  });
+
+  const rawRoot = await resolveElementBackendNode(
+    cdp,
+    "session:page",
+    '[role="dialog"]',
+    iframeSessions,
+  );
+  assert.deepEqual(rawRoot, {
+    backendNodeId: 102,
+    sessionId: "session:page",
+  });
+
+  assert.deepEqual(released, [
+    ["session:page", "obj-results"],
+    ["session:page", "obj-raw-dialog"],
+  ]);
+
+  // Raw CSS matching both main and iframe is rejected as ambiguous (strictGlobal).
+  await assert.rejects(
+    () =>
+      resolveElementBackendNode(cdp, "session:page", ".dup", iframeSessions),
+    (error) =>
+      error instanceof ElementResolutionError &&
+      error.kind === "permanent" &&
+      /matched 2 elements/.test(error.message),
+  );
 });

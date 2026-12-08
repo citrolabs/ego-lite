@@ -236,6 +236,21 @@ const SCROLL_TARGET_FUNCTIONS = `
       deltaY: point.y - view.innerHeight / 2,
     };
   }
+  function elementLayoutDiagnostics(rect, view) {
+    if (!rect || !view) return null;
+    return {
+      rect: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+      viewport: {
+        width: Math.round(view.innerWidth || 0),
+        height: Math.round(view.innerHeight || 0),
+      },
+    };
+  }
 `;
 
 /** Browser-side scroll targeting shared by candidate selection and actions. */
@@ -416,17 +431,46 @@ export const HIT_TARGET_HELPERS = `
     }
     return hitElement;
   }
+  function isSameOrDescendant(node, ancestor) {
+    let current = node;
+    while (current && current !== ancestor) current = composedParent(current);
+    return current === ancestor;
+  }
+  function associatedLabelFor(element, stopBefore) {
+    let current = element;
+    while (current) {
+      if (String(current.tagName || "").toUpperCase() === "LABEL") {
+        return current;
+      }
+      if (current !== stopBefore && isInteractiveElement(current)) {
+        return null;
+      }
+      current = composedParent(current);
+    }
+    return null;
+  }
   function interceptingElementAtPoint(target, point) {
     const hitElement = hitElementAtPoint(target, point);
-    let current = hitElement;
-    while (current && current !== target) current = composedParent(current);
-    if (current === target) return null;
+    if (!hitElement) return document.documentElement;
+    if (isSameOrDescendant(hitElement, target)) return null;
 
-    current = target;
-    while (current && current !== hitElement) current = composedParent(current);
-    if (current === hitElement && isInteractiveElement(hitElement)) return null;
+    if (isSameOrDescendant(target, hitElement) && isInteractiveElement(hitElement)) {
+      return null;
+    }
 
-    return hitElement || document.documentElement;
+    // HTML labels activate their associated control (and clicking that control
+    // activates the same control), unless another interactive element sits on
+    // top inside the label.
+    const hitLabel = associatedLabelFor(hitElement, target);
+    if (hitLabel && hitLabel.control && isSameOrDescendant(target, hitLabel.control)) {
+      return null;
+    }
+    const targetLabel = associatedLabelFor(target, hitElement);
+    if (targetLabel && targetLabel.control && isSameOrDescendant(hitElement, targetLabel.control)) {
+      return null;
+    }
+
+    return hitElement;
   }
   function accessibleName(element) {
     const labelledBy = String(element?.getAttribute?.("aria-labelledby") || "")

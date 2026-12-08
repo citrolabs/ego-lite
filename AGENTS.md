@@ -31,8 +31,10 @@ Data flow: `stdin JS` → `runMain()` → `helperContext()` helpers → browser 
 
 Task spaces are isolated browsing contexts with an ownership model (`agent` / `user`):
 
-- New scripts use `taskSpace(nameOrId)` and operate through the returned
-  `TaskSpace` and labeled `Page` objects.
+- New scripts create spaces with `createTaskSpace(name, { profileId? })` and
+  continue in existing spaces with `useTaskSpace(nameOrId)` (deprecated
+  `taskSpace(nameOrId)` remains for compatibility), operating through the
+  returned `TaskSpace` and labeled `Page` objects.
 - While the agent controls a space, every tab is a labeled Page (no
   `adopt()` step); each Page records `openedBy` (`agent` / `unknown`), and
   `finish()` only closes the agent's own Pages. `task.pages()` returns the

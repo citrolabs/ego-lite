@@ -28,6 +28,11 @@ export type PublicApiEntry = {
    * would stop a script after its earlier actions had already run.
    */
   ignoresLabel?: true;
+  /**
+   * Hidden from default `help()` output, while still available via
+   * `help("<name>")` and option validation for backward compatibility.
+   */
+  deprecated?: true;
 };
 
 const option = (
@@ -78,10 +83,29 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
       "List Agent-owned and user-owned spaces available to reuse or claim.",
   },
   {
+    name: "createTaskSpace",
+    signature: "await createTaskSpace(name, { profileId? })",
+    summary:
+      "Create a new Agent-owned task space starting with managed Page p1; fails with EGO_TASK_SPACE_NAME_IN_USE if a space with that name already exists.",
+    options: {
+      profileId: option(
+        "nonEmptyString",
+        "Browser profile id returned by profiles().",
+      ),
+    },
+  },
+  {
+    name: "useTaskSpace",
+    signature: "await useTaskSpace(nameOrId)",
+    summary:
+      "Return the TaskSpace handle for an existing Agent-owned task space. Never creates a new space; fails with EGO_TASK_SPACE_NOT_FOUND if the space does not exist.",
+  },
+  {
     name: "taskSpace",
     signature: "await taskSpace(nameOrId, { profileId? })",
     summary:
-      "Reuse or create an Agent-owned task space; a name held by a user-owned space fails with EGO_TASK_SPACE_NAME_IN_USE. A new space starts with managed Page p1, and profileId applies only when creating it.",
+      "Deprecated: use createTaskSpace(name, { profileId? }) to create a new space and useTaskSpace(nameOrId) to continue in an existing one. Kept for backward compatibility.",
+    deprecated: true,
     options: {
       profileId: option(
         "nonEmptyString",
@@ -240,16 +264,16 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     signature:
       "await page.snapshot({ scope?, root?, includeActionMarks?, includeStableLocator? })",
     summary:
-      "Return a semantic snapshot of the current viewport, full Page, or one snapshot-ref subtree with Page provenance.",
+      "Return a semantic snapshot of the current viewport, full Page, or one subtree rooted at a snapshot ref or unique locator with Page provenance.",
     options: {
       scope: option(
         "string",
-        "Snapshot scope; defaults to only_within_viewport, including visible iframe content returned by the browser. Use subtree with an iframe root ref to focus on that frame.",
+        "Snapshot scope; defaults to only_within_viewport, including visible iframe content returned by the browser. Use subtree with a root ref or unique locator to focus on one region or frame.",
         ["full_page", "only_within_viewport", "subtree"],
       ),
       root: option(
         "nonEmptyString",
-        "Valid Page snapshot ref such as @21; required only when scope is subtree. Partial snapshots preserve existing node identities.",
+        "Snapshot ref (such as @21) or unique locator/selector (such as loc=role:dialog or loc=css:.results); required only when scope is subtree. Partial snapshots preserve existing node identities.",
       ),
       includeActionMarks: option("boolean", "Include action marks."),
       includeStableLocator: option("boolean", "Include stable locators."),

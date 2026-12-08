@@ -30,7 +30,7 @@ const USAGE = `ego-run: run browser programs in a persistent ego-browser session
 Usage:
   ego-run --session <id> [options] <<'EOF' ...program... EOF
   ego-run --session <id> [options] --file program.mjs
-  ego-run --session <id> [options] -e "await taskSpace('x')"
+  ego-run --session <id> [options] -e "await createTaskSpace('x')"
   ego-run session new [--prefix NAME] | list | close <id> | close --all | reset <id>
   ego-run status
   ego-run daemon start [--detach] | stop | status | logs [--lines N]
@@ -306,7 +306,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   if (response.session.fresh) {
     process.stderr.write(
       response.session.rebuiltReason
-        ? `[ego-run] session "${session}" was rebuilt (${response.session.rebuiltReason}); variables and Page handles from earlier calls are gone, call taskSpace(...) again\n`
+        ? `[ego-run] session "${session}" was rebuilt (${response.session.rebuiltReason}); variables and Page handles from earlier calls are gone, call useTaskSpace(...) again\n`
         : `[ego-run] session "${session}" started with a fresh context\n`,
     );
   }

@@ -1491,16 +1491,22 @@ async function resolveElementPoint(
   const expression = `async function(${position ? "position" : ""}) {
     ${helpers}
     if (!this.isConnected) return { error: "element is not connected" };
+    const view = this.ownerDocument?.defaultView;
     let rect = this.getBoundingClientRect();
     let point = ${pointExpression};
     if (rect.width <= 0 || rect.height <= 0 || !point) {
-      return { error: "element is not visible" };
+      return {
+        error: "element is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     if (${requireEnabled ? "true" : "false"} && isActionTargetDisabled(this)) {
       return { error: "element is disabled" };
     }
     const scroll = scrollRequestForPoint(this, point);
-    if (scroll) return { scroll };
+    if (scroll) {
+      return { scroll, layout: elementLayoutDiagnostics(rect, view) };
+    }
     ${strictStabilityExpression}
     point = ${pointExpression};
     if (${hitTest ? "true" : "false"}) {
@@ -1568,6 +1574,31 @@ async function resolveElementPoint(
 
 type WheelRequest = { x: number; y: number; deltaX: number; deltaY: number };
 
+type LayoutDiagnostics = {
+  rect?: { x?: number; y?: number; width?: number; height?: number };
+  viewport?: { width?: number; height?: number };
+};
+
+function formatLayoutDiagnostics(
+  layout: LayoutDiagnostics | null | undefined,
+): string {
+  const rect = layout?.rect;
+  const viewport = layout?.viewport;
+  if (
+    !rect ||
+    !viewport ||
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    !Number.isFinite(viewport.width) ||
+    !Number.isFinite(viewport.height)
+  ) {
+    return "";
+  }
+  return ` (rect ${rect.width}x${rect.height} at ${rect.x},${rect.y}; viewport ${viewport.width}x${viewport.height})`;
+}
+
 function wheelMotionServices(services: PageActionServices, sessionId: string) {
   let slowEvent = false;
   return {
@@ -1622,7 +1653,11 @@ function sameWheelRequest(a: WheelRequest, b: WheelRequest): boolean {
  * wheel handler cannot run the action far past its timeout.
  */
 async function bringIntoView<
-  T extends { error?: unknown; scroll?: WheelRequest | null },
+  T extends {
+    error?: unknown;
+    scroll?: WheelRequest | null;
+    layout?: LayoutDiagnostics | null;
+  },
 >(
   services: PageActionServices,
   sessionId: string,
@@ -1634,9 +1669,10 @@ async function bringIntoView<
     wheel: (scroll: WheelRequest) => Promise<boolean>;
   },
 ): Promise<T> {
+  let lastLayout: LayoutDiagnostics | null | undefined;
   const notVisible = () =>
     new ElementResolutionError(
-      `${input.actionName} failed: ${input.subject} is not visible in the viewport`,
+      `${input.actionName} failed: ${input.subject} is not visible in the viewport${formatLayoutDiagnostics(lastLayout)}`,
       "transient",
     );
   let previous: WheelRequest | undefined;
@@ -1653,9 +1689,14 @@ async function bringIntoView<
   };
   for (let attempt = 0; attempt <= AUTO_SCROLL_ATTEMPTS; attempt += 1) {
     const result = await input.evaluate();
+    if (result?.layout) lastLayout = result.layout;
     if (typeof result?.error === "string") {
+      const layoutSuffix =
+        result.error === `${input.subject} is not visible`
+          ? formatLayoutDiagnostics(result.layout)
+          : "";
       throw new ElementResolutionError(
-        `${input.actionName} failed: ${result.error}`,
+        `${input.actionName} failed: ${result.error}${layoutSuffix}`,
         "transient",
       );
     }
@@ -1737,13 +1778,25 @@ async function ensureFrameOwnerInView(
   const source = `function() {
     ${SCROLL_TARGET_HELPERS}
     if (!this.isConnected) return { error: "iframe is not connected" };
+    const view = this.ownerDocument?.defaultView;
     const rect = this.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
-      return { error: "iframe is not visible" };
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     const point = actionPointForElement(this);
-    if (!point) return { error: "iframe is not visible" };
-    return { scroll: scrollRequestForPoint(this, point) };
+    if (!point) {
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
+    }
+    return {
+      scroll: scrollRequestForPoint(this, point),
+      layout: elementLayoutDiagnostics(rect, view),
+    };
   }`;
   try {
     await bringIntoView(services, ownerSessionId, objectId, {

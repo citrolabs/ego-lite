@@ -43,7 +43,7 @@ Read the ego-browser skill for the default workflow and examples.
 
 Typical usage:
   ego-browser <<'JS'
-  const task = await taskSpace('demo')
+  const task = await createTaskSpace('demo')
   const page = task.page('p1')
   await page.goto('https://example.com')
   console.log(await page.snapshot())
@@ -54,7 +54,7 @@ Helpers are pre-imported and the browser connection is prepared automatically.
 
 export const USAGE = `Usage:
   ego-browser <<'JS'
-  const task = await taskSpace('demo')
+  const task = await createTaskSpace('demo')
   const page = task.page('p1')
   await page.goto('https://example.com')
   console.log(await page.snapshot())

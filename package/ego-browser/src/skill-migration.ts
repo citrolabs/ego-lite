@@ -28,7 +28,7 @@ export class EgoBrowserSkillStaleError extends Error {
       [
         `${STALE_SKILL_PREFIX} This script uses the old egoBrowser.${member} API.`,
         "Run `ego-browser skill` to read the current usage guide, then retry with the TaskSpace/Page API. Start with:",
-        "  const task = await taskSpace(nameOrId)",
+        "  const task = await createTaskSpace(name) // or useTaskSpace(nameOrId) to continue",
       ].join("\n"),
     );
     this.name = "EgoBrowserSkillStaleError";

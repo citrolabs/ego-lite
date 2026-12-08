@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { clickInPage } from "../dist/src/driver/page-actions.js";
+import { HIT_TARGET_HELPERS } from "../dist/src/driver/action-target.js";
 import { RefMap } from "../dist/src/ref-map.js";
 
 /**
@@ -495,4 +496,108 @@ test("Page click renders an OOPIF cursor when FrameTree omits its ancestor ifram
     "OOPIF input stays in the child target's local viewport",
   );
   assert.deepEqual(cursorPoints, [{ x: 410, y: 620 }]);
+});
+
+test("hit test allows clicks between a label and its associated control", () => {
+  function makeNode({
+    tagName,
+    parentElement = null,
+    control = null,
+    attrs = {},
+    root,
+  }) {
+    return {
+      tagName,
+      parentElement,
+      control,
+      hasAttribute: (name) => Object.prototype.hasOwnProperty.call(attrs, name),
+      getAttribute: (name) => attrs[name] ?? null,
+      getRootNode: () => root,
+    };
+  }
+
+  function runHitTest(target, hitElement) {
+    const root = {
+      nodeType: 9,
+      elementsFromPoint: () => [hitElement],
+      elementFromPoint: () => hitElement,
+    };
+    const attachRoot = (node) => {
+      for (let cur = node; cur; cur = cur.parentElement)
+        cur.getRootNode = () => root;
+    };
+    attachRoot(target);
+    attachRoot(hitElement);
+    const fn = new Function(
+      "target",
+      "point",
+      "document",
+      `${HIT_TARGET_HELPERS}\nreturn interceptingElementAtPoint(target, point);`,
+    );
+    return fn(
+      target,
+      { x: 10, y: 10 },
+      { documentElement: { tagName: "HTML" } },
+    );
+  }
+
+  // Case 1: custom styled <span> inside <label for="sky"> covering <input id="sky">
+  const radio = makeNode({ tagName: "INPUT" });
+  const label = makeNode({ tagName: "LABEL", control: radio });
+  const span = makeNode({ tagName: "SPAN", parentElement: label });
+  assert.equal(runHitTest(radio, span), null);
+
+  // Case 2: clicking <label for="r35"> when <input id="r35"> sits over it
+  const input = makeNode({ tagName: "INPUT" });
+  const forLabel = makeNode({ tagName: "LABEL", control: input });
+  assert.equal(runHitTest(forLabel, input), null);
+
+  // Case 3: <a href="/terms"> inside <label> still intercepts clicking the checkbox
+  const checkbox = makeNode({ tagName: "INPUT" });
+  const termsLabel = makeNode({ tagName: "LABEL", control: checkbox });
+  const termsLink = makeNode({
+    tagName: "A",
+    parentElement: termsLabel,
+    attrs: { href: "/terms" },
+  });
+  const linkSpan = makeNode({ tagName: "SPAN", parentElement: termsLink });
+  assert.equal(runHitTest(checkbox, termsLink), termsLink);
+  assert.equal(runHitTest(checkbox, linkSpan), linkSpan);
+
+  // Case 4: unrelated label or overlay still intercepts
+  const otherRadio = makeNode({ tagName: "INPUT" });
+  const otherLabel = makeNode({ tagName: "LABEL", control: otherRadio });
+  assert.equal(runHitTest(radio, otherLabel), otherLabel);
+  const overlay = makeNode({ tagName: "DIV" });
+  assert.equal(runHitTest(radio, overlay), overlay);
+});
+
+test("Page click surfaces rect and viewport diagnostics on visibility failures", async () => {
+  const zeroSized = topLevelClickServices({
+    point: {
+      error: "element is not visible",
+      layout: {
+        rect: { x: 12, y: 34, width: 0, height: 0 },
+        viewport: { width: 1280, height: 720 },
+      },
+    },
+  });
+  await assert.rejects(
+    () => clickInPage(zeroSized, "session:page", new RefMap(), "#button"),
+    /page\.click failed: element is not visible \(rect 0x0 at 12,34; viewport 1280x720\)/,
+  );
+
+  const stuckOffscreen = topLevelClickServices({
+    point: {
+      scroll: { x: 80, y: 300, deltaX: 0, deltaY: 600 },
+      layout: {
+        rect: { x: 40, y: 1480, width: 120, height: 36 },
+        viewport: { width: 1280, height: 720 },
+      },
+    },
+  });
+  await assert.rejects(
+    () => clickInPage(stuckOffscreen, "session:page", new RefMap(), "#button"),
+    /page\.click failed: element is not visible in the viewport \(rect 120x36 at 40,1480; viewport 1280x720\)/,
+  );
 });

@@ -1928,8 +1928,8 @@ test("an open JavaScript dialog fails renderer commands fast and names the dialo
           assert.equal(
             error.message,
             `${method} cannot run while a JavaScript confirm dialog ` +
-              `("Submit? This cannot be undone.") is open; handle it with ` +
-              "page.acceptDialog() or page.dismissDialog() before continuing",
+              `("Submit? This cannot be undone.") is open; call ` +
+              "page.acceptDialog() or page.dismissDialog() first before other page commands",
           );
           return true;
         },
