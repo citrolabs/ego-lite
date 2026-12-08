@@ -110,6 +110,14 @@ import {
   v1V2ActionParityCase,
   visualWorkflowCase,
 } from "./workflow-chains.mjs";
+import {
+  sitePluginBackgroundFinishCase,
+  sitePluginBackgroundStartCase,
+  sitePluginHintCase,
+  sitePluginHintOnceCase,
+  sitePluginRunCase,
+  sitePluginTimeoutCase,
+} from "./site-plugins.mjs";
 
 export const e2eCases = [
   { name: "environment initialization", body: environmentCase },
@@ -314,4 +322,34 @@ export const e2eCases = [
   { name: "pure CDP workflow", body: pureCdpWorkflowCase },
   { name: "snapshot workflow", body: snapshotWorkflowCase },
   { name: "visual workflow", body: visualWorkflowCase },
+  // Last: they leave the plugin settings in the shared SDK process until the
+  // runner's final reset, and run in this order across rounds.
+  {
+    name: "site plugins: hint on a plugin site",
+    body: sitePluginHintCase,
+    expectedOutput: [
+      "[ego-browser:plugins] Page ",
+      " is on 127.0.0.1. Site plugin ",
+      "e2e-local",
+    ],
+    forbiddenOutput: "e2e-official",
+  },
+  {
+    name: "site plugins: hint once per space",
+    body: sitePluginHintOnceCase,
+    forbiddenOutput: "[ego-browser:plugins]",
+  },
+  {
+    name: "site plugins: background download starts",
+    body: sitePluginBackgroundStartCase,
+  },
+  {
+    name: "site plugins: background download finishes",
+    body: sitePluginBackgroundFinishCase,
+  },
+  { name: "site plugins: run and errors", body: sitePluginRunCase },
+  {
+    name: "site plugins: timeout cancels the plugin",
+    body: sitePluginTimeoutCase,
+  },
 ];

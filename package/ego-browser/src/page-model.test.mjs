@@ -6885,6 +6885,31 @@ test("Page.waitForEvent ignores an older popup and resolves the next one", async
   });
 });
 
+test("a cancelled site plugin's popup waiter leaves later popups to the caller", async () => {
+  const { runWithAbortSignal, runAmbientCleanups } =
+    await import("../dist/src/plugin-hooks.js");
+  await withFixture(async (fixture) => {
+    resetPageNotices();
+    const task = taskForRound(fixture, "round-a");
+    const source = await openTestPage(task, "https://example.test/source");
+    const controller = new AbortController();
+    const waiting = runWithAbortSignal(controller.signal, () =>
+      source.waitForEvent("popup", { timeout: 1_000 }),
+    );
+    controller.abort(new Error("cancelled"));
+    await runAmbientCleanups(controller.signal, 3_000);
+    await assert.rejects(waiting, /the site plugin was cancelled/);
+
+    fixture.openPopupOnNextClick("https://example.test/later-popup");
+    const receipt = await source.click("#open-later-popup");
+    assert.deepEqual(
+      consumeUnhandledPageNotices().map((notice) => notice.targetId),
+      [receipt.popups[0].targetId],
+      "the popup is still reported to the caller",
+    );
+  });
+});
+
 test("Page.waitForEvent rejects unsupported events and times out cleanly", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");

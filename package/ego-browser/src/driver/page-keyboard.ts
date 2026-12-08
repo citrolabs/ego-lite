@@ -1,3 +1,9 @@
+import {
+  ambientAbortSignal,
+  onAmbientInputPressed,
+  throwIfAmbientAborted,
+} from "../plugin-hooks.js";
+
 export type PageKeyboardServices = {
   cdp(
     method: string,
@@ -79,6 +85,8 @@ export class PageKeyboardController {
   ) => Promise<unknown>;
   readonly #pressedCodes = new Set<string>();
   readonly #pressedModifiers = new Set<string>();
+  /** Unregisters the cancellation reset of each pressed key's owner. */
+  readonly #pendingResets = new Map<string, () => void>();
 
   constructor(
     services: PageKeyboardServices,
@@ -178,6 +186,7 @@ export class PageKeyboardController {
   }
 
   async #down(sessionId: string, input: string): Promise<void> {
+    throwIfAmbientAborted();
     const keyName = resolveSmartModifier(input, this.#services.platform);
     const definition = keyDefinitionForString(
       keyName,
@@ -188,6 +197,19 @@ export class PageKeyboardController {
     if (isModifier(definition.key)) {
       this.#pressedModifiers.add(definition.key);
     }
+    // Forget only this key if its (plugin) owner is cancelled; keys the
+    // caller holds stay recorded.
+    this.#pendingResets.get(definition.code)?.();
+    this.#pendingResets.set(
+      definition.code,
+      onAmbientInputPressed(() => {
+        this.#pendingResets.delete(definition.code);
+        this.#pressedCodes.delete(definition.code);
+        if (isModifier(definition.key)) {
+          this.#pressedModifiers.delete(definition.key);
+        }
+      }),
+    );
 
     const text = keyText(definition, this.#pressedModifiers);
     const commands = editingCommands(
@@ -211,6 +233,9 @@ export class PageKeyboardController {
   }
 
   async #up(sessionId: string, input: string): Promise<void> {
+    // A cancelled plugin's key was already released by its cleanup; its own
+    // late key-up must not touch state (or input) the Agent may own by now.
+    if (ambientAbortSignal()?.aborted) return;
     const keyName = resolveSmartModifier(input, this.#services.platform);
     const definition = keyDefinitionForString(
       keyName,
@@ -220,6 +245,8 @@ export class PageKeyboardController {
       this.#pressedModifiers.delete(definition.key);
     }
     this.#pressedCodes.delete(definition.code);
+    this.#pendingResets.get(definition.code)?.();
+    this.#pendingResets.delete(definition.code);
     await dispatchKey(this.#services, sessionId, {
       type: "keyUp",
       modifiers: this.modifierMask(),

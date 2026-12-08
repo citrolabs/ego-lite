@@ -1,5 +1,6 @@
 import { cdp, js } from "../cdp-eval.js";
 import { browserCdp } from "../browser-runtime.js";
+import { abortableSleep } from "../plugin-hooks.js";
 import {
   buildFindElementJs,
   ElementResolutionError,
@@ -240,7 +241,7 @@ export async function dragMouse(
 
 function inputEventDelay(ms = INPUT_EVENT_DELAY_MS) {
   if (!(ms > 0)) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return abortableSleep(ms);
 }
 
 /**
@@ -746,7 +747,7 @@ export async function scrollToBottomUntil(
 
     await scrollBy(step);
     if (waitSeconds > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+      await abortableSleep(waitSeconds * 1000);
     }
     state = await scrollState();
     stalls = state.y === previousY ? stalls + 1 : 0;

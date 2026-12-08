@@ -283,6 +283,15 @@ bulk.
 Give pointer actions a `label` of 3–6 words that says what the action does; it
 is shown next to the Agent cursor.
 
+### Site plugins
+
+Some sites have maintained plugins that return structured data. Open pages as
+usual; on such a site the output starts with an `[ego-browser:plugins]` hint
+showing the call, e.g. `await page.runPlugin('x/timeline', { user: 'nasa' })`.
+Prefer it to hand-written extraction. Plugin errors have a `Next:` line to
+follow. Install third-party plugins only when the user asks:
+`installPlugin(source, { allowThirdParty: true })`.
+
 ## Managing Pages and control
 
 ### Using several Pages
@@ -489,7 +498,7 @@ For exact signatures and less common options, call `help()` or
 | Dialogs                | `acceptDialog(promptText?)`, `dismissDialog()`                                                                                                              |
 | Mouse                  | `mouse.click()`, `mouse.move()`, `mouse.down()`, `mouse.up()`, `mouse.wheel()`                                                                              |
 | Keyboard               | `keyboard.down()`, `keyboard.up()`, `keyboard.press()`, `keyboard.type()`, `keyboard.insertText()`, `keyboard.paste()`                                      |
-| Page code and protocol | `evaluate(fnOrString, argument)`, `fetch(url, options)`, `cdp(method, params, options)`, `events()`                                                         |
+| Page code and protocol | `evaluate(fnOrString, argument)`, `fetch(url, options)`, `cdp(method, params, options)`, `events()`, `runPlugin(ref, args)`                                 |
 
 ## Troubleshooting and special cases
 

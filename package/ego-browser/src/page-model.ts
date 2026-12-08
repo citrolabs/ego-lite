@@ -2,6 +2,12 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 
 import {
+  notifyPageTouched,
+  onAmbientCleanup,
+  onAmbientInputPressed,
+  pluginRunner,
+} from "./plugin-hooks.js";
+import {
   browserCdp,
   browserEgo,
   drainPageEvents,
@@ -732,6 +738,8 @@ class PageMouse {
   #y = 0;
   #buttons = 0;
   #lastButton: MouseButton | "none" = "none";
+  /** Unregisters the cancellation reset of each pressed button's owner. */
+  readonly #pendingResets = new Map<MouseButton, () => void>();
 
   constructor(
     run: RawActionRunner,
@@ -802,6 +810,16 @@ class PageMouse {
     );
     this.#buttons = nextButtons;
     this.#lastButton = button;
+    // Forget only this button if its (plugin) owner is cancelled.
+    this.#pendingResets.get(button)?.();
+    this.#pendingResets.set(
+      button,
+      onAmbientInputPressed(() => {
+        this.#pendingResets.delete(button);
+        this.#buttons &= ~mouseButtonMask(button);
+        if (this.#lastButton === button) this.#lastButton = "none";
+      }),
+    );
   }
 
   async up(options: PageMouseButtonOptions = {}): Promise<void> {
@@ -822,6 +840,8 @@ class PageMouse {
     );
     this.#buttons = nextButtons;
     this.#lastButton = "none";
+    this.#pendingResets.get(button)?.();
+    this.#pendingResets.delete(button);
   }
 
   async wheel(
@@ -1952,6 +1972,7 @@ function readyRoundStatus(
   tabs: RuntimeTab[],
 ): RoundSpaceStatus {
   const titles = new Map(tabs.map((tab) => [tab.targetId, tab.title || ""]));
+  const urls = new Map(tabs.map((tab) => [tab.targetId, tab.url]));
   return {
     state: "ready",
     pages: sortPages(
@@ -1961,6 +1982,7 @@ function readyRoundStatus(
           label,
           title: titles.get(page.targetId)!,
           targetId: page.targetId,
+          url: urls.get(page.targetId) || undefined,
           openedBy: page.openedBy,
           createdInTask: page.createdInTask,
         })),
@@ -2510,6 +2532,7 @@ class Page {
         if (settled) return;
         settled = true;
         unsubscribe();
+        unregister();
         if (timer) clearTimeout(timer);
         operation();
       };
@@ -2526,6 +2549,11 @@ class Page {
         });
       };
       const unsubscribe = subscribeUnhandledPageNotices(onNotice);
+      // A cancelled site plugin's waiter must not take (and mark observed) a
+      // popup the caller opens later.
+      const unregister = onAmbientCleanup(() =>
+        finish(() => reject(new Error("the site plugin was cancelled"))),
+      );
       timer = setTimeout(() => {
         finish(() =>
           reject(
@@ -3170,6 +3198,18 @@ class Page {
     })();
   }
 
+  /**
+   * Run a site plugin command with this Page as its default Page. The plugin
+   * gets the same helpers as an Agent script; see plugins().
+   */
+  async runPlugin(
+    ref: string,
+    args?: Record<string, unknown>,
+    options?: { timeout?: number },
+  ): Promise<any> {
+    return pluginRunner()(this, this.#task, ref, args, options);
+  }
+
   async close(): Promise<void> {
     const page = await this.#resolve();
     await this.#services.gate.withSpace(this.spaceId, async () => {
@@ -3241,6 +3281,7 @@ class Page {
     this.#targetId = entry.targetId;
     this.#openedBy = entry.openedBy;
     markPageObserved(this.spaceId, entry.targetId);
+    notifyPageTouched(this, this.#task);
     return { spaceId: this.spaceId, targetId: entry.targetId };
   }
 
