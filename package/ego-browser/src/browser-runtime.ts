@@ -31,13 +31,15 @@ const SESSION_LOST =
   /Session (?:with given id )?not found|Target closed|No session/i;
 const FRAME_LIFECYCLE_LOST =
   /Frame with the given frameId is not found|No frame with given id found|No target with given id/i;
+const EXECUTION_CONTEXT_LOST =
+  /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated/i;
 const BROWSER_LEVEL = (method) =>
   method.startsWith("Target.") || method.startsWith("Browser.");
 const OOPIF_AUTO_ATTACH_PARAMS = {
   autoAttach: true,
   waitForDebuggerOnStart: true,
   flatten: true,
-  // Ego Lite can pause an excluded related target (dedicated worker,
+  // ego lite can pause an excluded related target (dedicated worker,
   // AudioWorklet, ...) without attaching it, leaving no session through which
   // the harness can resume it. Attach every type; the attach handler resumes
   // and detaches everything except iframes.
@@ -155,6 +157,11 @@ export function isFrameLifecycleError(
   return error instanceof Error && FRAME_LIFECYCLE_LOST.test(error.message);
 }
 
+/** A document swap invalidated a frame's execution context mid-command. */
+export function isExecutionContextLostError(error: unknown): error is Error {
+  return error instanceof Error && EXECUTION_CONTEXT_LOST.test(error.message);
+}
+
 /**
  * A frame or its session disappeared mid-operation. Callers that have not yet
  * dispatched input may rediscover frame sessions and retry.
@@ -194,7 +201,7 @@ export class PageDialogOpenedError extends Error {
       ? `${method} cannot run while a ${kind}${text} is open`
       : `a ${kind}${text} opened while ${method} was running`;
     super(
-      `${situation}; handle it with page.acceptDialog() or page.dismissDialog() before continuing`,
+      `${situation}; call page.acceptDialog() or page.dismissDialog() first before other page commands`,
     );
     this.name = "PageDialogOpenedError";
     this.method = method;
@@ -1176,7 +1183,7 @@ export function prepareFileChooser(
 }
 
 /**
- * Turn on Ego Lite's automation hooks for one renderer session. They keep the
+ * Turn on ego lite's automation hooks for one renderer session. They keep the
  * session's Runtime domain from reporting console messages and capturing call
  * stacks, both of which pages can observe to detect CDP automation. The
  * browser keeps the flag across renderer swaps, so it is sent once per session
@@ -1442,7 +1449,42 @@ function clearIgnoredFaviconRequest(
   return deleted;
 }
 
+/**
+ * Drop in-flight entries left by the document a frame just replaced.
+ *
+ * Chromium can omit both terminal events for requests whose document is
+ * navigated away while they are still loading, so those entries would
+ * otherwise block network idle forever. Only the committed frame is pruned:
+ * requests of other frames and OOPIF targets, requests without a loader, and
+ * the new document's own requests (which carry the new loaderId) stay tracked.
+ */
+function pruneReplacedDocumentRequests(targetId: string, frame): void {
+  const frameId = frame?.id;
+  const loaderId = frame?.loaderId;
+  if (typeof frameId !== "string" || typeof loaderId !== "string") return;
+  const now = state.now();
+  for (const pageTargetId of pageTreeTargetIds(pageRootTargetId(targetId))) {
+    const pageTarget = targetStates.get(pageTargetId);
+    if (!pageTarget) continue;
+    for (const [requestId, request] of pageTarget.inflightNetworkRequests) {
+      if (
+        request.frameId !== frameId ||
+        request.loaderId === undefined ||
+        request.loaderId === loaderId
+      ) {
+        continue;
+      }
+      pageTarget.inflightNetworkRequests.delete(requestId);
+      pageTarget.lastNetworkActivityAt = now;
+    }
+  }
+}
+
 function recordNetworkEvent(targetId: string, target, data): void {
+  if (data.method === "Page.frameNavigated") {
+    pruneReplacedDocumentRequests(targetId, data.params?.frame);
+    return;
+  }
   // A response to Network.disable can be followed by a queued terminal event.
   // Ignore it once tracking is off, while still accepting events that race the
   // response to our own Network.enable request.
@@ -1497,7 +1539,7 @@ function recordNetworkEvent(targetId: string, target, data): void {
 // response. The callback carries no request id, so task-level failures reject
 // every pending request. User-control failures first probe the native task state:
 // the CDP callback does not carry the permission reason, while ordinary native
-// calls may do so on newer Ego Lite builds.
+// calls may do so on newer ego lite builds.
 function handleSendError(message, error_code) {
   if (pending.size === 0) return;
 

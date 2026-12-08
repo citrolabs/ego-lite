@@ -227,11 +227,15 @@ const INPUT_EVENT_DELAY_MS = 25;
 const FILL_VERIFICATION_ATTEMPTS = 5;
 const FILL_VERIFICATION_INTERVAL_MS = 50;
 const AUTO_SCROLL_ATTEMPTS = 6;
+// A renderer acknowledges a wheel event on its next frame. Several frames of
+// delay mean the page draws too slowly (a throttled Task Space, a busy main
+// thread) for a wheel motion to finish within an action's budget.
+const SLOW_WHEEL_EVENT_MS = 200;
 type FillOutcome =
   | "exact"
   | "equivalent"
   | "transformed"
-  | "appended"
+  | "inserted"
   | "unchanged";
 
 /** Click an element through one explicit target session and Page ref map. */
@@ -544,9 +548,11 @@ export async function fillInPage(
       result?.kind === "input" ||
       result?.kind === "textarea"
     ) {
-      // Some controls append because their editing state is not installed
-      // until a real pointer activation. Retry only an unchanged or appended
-      // result so application formatting is never typed twice.
+      // Some controls insert next to the old content (appending, or
+      // prepending at offset 0 like code editors) because their editing
+      // state is not installed until a real pointer activation. Retry only an
+      // unchanged or inserted result so application formatting is never
+      // typed twice.
       await clickResolvedElement(
         services,
         resolved.sessionId,
@@ -892,13 +898,38 @@ function classifyFillOutcome(
       beforeDigits.length > 0 &&
       actualDigits === beforeDigits + integerExpected
     ) {
-      return "appended";
+      return "inserted";
     }
   }
-  if (clearFirst && actual === before + expected && before.length > 0) {
-    return "appended";
+  if (clearFirst && insertedIntoBefore(before, expected, actual)) {
+    return "inserted";
   }
   return actual === before ? "unchanged" : "transformed";
+}
+
+/**
+ * Whether `actual` is `before` with `expected` inserted at some offset. An
+ * editor that ignores the DOM selection until a pointer activation inserts
+ * at its own caret (start, end or anywhere), keeping the old content.
+ */
+function insertedIntoBefore(
+  before: string,
+  expected: string,
+  actual: string,
+): boolean {
+  if (before.length === 0 || expected.length === 0) return false;
+  if (actual.length !== before.length + expected.length) return false;
+  let offset = actual.indexOf(expected);
+  while (offset !== -1 && offset <= before.length) {
+    if (
+      actual.slice(0, offset) === before.slice(0, offset) &&
+      actual.slice(offset + expected.length) === before.slice(offset)
+    ) {
+      return true;
+    }
+    offset = actual.indexOf(expected, offset + 1);
+  }
+  return false;
 }
 
 async function clickResolvedElement(
@@ -1400,16 +1431,22 @@ async function resolveElementPoint(
   const expression = `async function(${position ? "position" : ""}) {
     ${helpers}
     if (!this.isConnected) return { error: "element is not connected" };
+    const view = this.ownerDocument?.defaultView;
     let rect = this.getBoundingClientRect();
     let point = ${pointExpression};
     if (rect.width <= 0 || rect.height <= 0 || !point) {
-      return { error: "element is not visible" };
+      return {
+        error: "element is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     if (${requireEnabled ? "true" : "false"} && isActionTargetDisabled(this)) {
       return { error: "element is disabled" };
     }
     const scroll = scrollRequestForPoint(this, point);
-    if (scroll) return { scroll };
+    if (scroll) {
+      return { scroll, layout: elementLayoutDiagnostics(rect, view) };
+    }
     ${strictStabilityExpression}
     point = ${pointExpression};
     if (${hitTest ? "true" : "false"}) {
@@ -1477,12 +1514,46 @@ async function resolveElementPoint(
 
 type WheelRequest = { x: number; y: number; deltaX: number; deltaY: number };
 
+type LayoutDiagnostics = {
+  rect?: { x?: number; y?: number; width?: number; height?: number };
+  viewport?: { width?: number; height?: number };
+};
+
+function formatLayoutDiagnostics(
+  layout: LayoutDiagnostics | null | undefined,
+): string {
+  const rect = layout?.rect;
+  const viewport = layout?.viewport;
+  if (
+    !rect ||
+    !viewport ||
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    !Number.isFinite(viewport.width) ||
+    !Number.isFinite(viewport.height)
+  ) {
+    return "";
+  }
+  return ` (rect ${rect.width}x${rect.height} at ${rect.x},${rect.y}; viewport ${viewport.width}x${viewport.height})`;
+}
+
 function wheelMotionServices(services: PageActionServices, sessionId: string) {
+  let slowEvent = false;
   return {
-    dispatch: (params: Record<string, unknown>) =>
-      dispatchMouseEvent(services, sessionId, params),
+    dispatch: async (params: Record<string, unknown>) => {
+      const startedAt = services.now?.();
+      await dispatchMouseEvent(services, sessionId, params);
+      if (
+        startedAt !== undefined &&
+        services.now!() - startedAt > SLOW_WHEEL_EVENT_MS
+      ) {
+        slowEvent = true;
+      }
+    },
     sleep: services.sleep,
-    exhausted: () => actionDeadlinePassed(services),
+    exhausted: () => slowEvent || actionDeadlinePassed(services),
   };
 }
 
@@ -1515,12 +1586,18 @@ function sameWheelRequest(a: WheelRequest, b: WheelRequest): boolean {
  * target exactly where it was, the next request is identical, and the loop
  * falls back once to `DOM.scrollIntoViewIfNeeded` (which bypasses a site's
  * patched `Element.prototype.scrollIntoView`) instead of repeating a motion
- * that already proved ineffective. The action deadline is checked before
- * every motion and inside it so a slow wheel handler cannot run the action
- * far past its timeout.
+ * that already proved ineffective. A motion cut short, by a slowly
+ * acknowledged wheel event or by the action deadline, falls back the same
+ * way, so a page that cannot follow wheel input still gets scrolled. The
+ * action deadline is checked before every motion and inside it so a slow
+ * wheel handler cannot run the action far past its timeout.
  */
 async function bringIntoView<
-  T extends { error?: unknown; scroll?: WheelRequest | null },
+  T extends {
+    error?: unknown;
+    scroll?: WheelRequest | null;
+    layout?: LayoutDiagnostics | null;
+  },
 >(
   services: PageActionServices,
   sessionId: string,
@@ -1532,18 +1609,34 @@ async function bringIntoView<
     wheel: (scroll: WheelRequest) => Promise<boolean>;
   },
 ): Promise<T> {
+  let lastLayout: LayoutDiagnostics | null | undefined;
   const notVisible = () =>
     new ElementResolutionError(
-      `${input.actionName} failed: ${input.subject} is not visible in the viewport`,
+      `${input.actionName} failed: ${input.subject} is not visible in the viewport${formatLayoutDiagnostics(lastLayout)}`,
       "transient",
     );
   let previous: WheelRequest | undefined;
   let fellBack = false;
+  const fallBack = async () => {
+    if (fellBack) throw notVisible();
+    fellBack = true;
+    previous = undefined;
+    try {
+      await services.cdp("DOM.scrollIntoViewIfNeeded", { objectId }, sessionId);
+    } catch {
+      throw notVisible();
+    }
+  };
   for (let attempt = 0; attempt <= AUTO_SCROLL_ATTEMPTS; attempt += 1) {
     const result = await input.evaluate();
+    if (result?.layout) lastLayout = result.layout;
     if (typeof result?.error === "string") {
+      const layoutSuffix =
+        result.error === `${input.subject} is not visible`
+          ? formatLayoutDiagnostics(result.layout)
+          : "";
       throw new ElementResolutionError(
-        `${input.actionName} failed: ${result.error}`,
+        `${input.actionName} failed: ${result.error}${layoutSuffix}`,
         "transient",
       );
     }
@@ -1560,22 +1653,11 @@ async function bringIntoView<
       throw notVisible();
     }
     if (previous && sameWheelRequest(previous, scroll)) {
-      if (fellBack) throw notVisible();
-      fellBack = true;
-      previous = undefined;
-      try {
-        await services.cdp(
-          "DOM.scrollIntoViewIfNeeded",
-          { objectId },
-          sessionId,
-        );
-      } catch {
-        throw notVisible();
-      }
+      await fallBack();
       continue;
     }
     previous = scroll;
-    if (!(await input.wheel(scroll))) throw notVisible();
+    if (!(await input.wheel(scroll))) await fallBack();
   }
   throw notVisible();
 }
@@ -1636,13 +1718,25 @@ async function ensureFrameOwnerInView(
   const source = `function() {
     ${SCROLL_TARGET_HELPERS}
     if (!this.isConnected) return { error: "iframe is not connected" };
+    const view = this.ownerDocument?.defaultView;
     const rect = this.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
-      return { error: "iframe is not visible" };
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     const point = actionPointForElement(this);
-    if (!point) return { error: "iframe is not visible" };
-    return { scroll: scrollRequestForPoint(this, point) };
+    if (!point) {
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
+    }
+    return {
+      scroll: scrollRequestForPoint(this, point),
+      layout: elementLayoutDiagnostics(rect, view),
+    };
   }`;
   try {
     await bringIntoView(services, ownerSessionId, objectId, {

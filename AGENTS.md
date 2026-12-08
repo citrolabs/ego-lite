@@ -29,11 +29,19 @@ Data flow: `stdin JS` → `runMain()` → `helperContext()` helpers → browser 
 
 Task spaces are isolated browsing contexts with an ownership model (`agent` / `user`):
 
-- New scripts use `taskSpace(nameOrId)` and operate through the returned
-  `TaskSpace` and labeled `Page` objects.
-- `task.pages()` returns managed Page handles; `task.tabs()` returns the full
-  managed and unmanaged tab inventory.
+- New scripts create spaces with `createTaskSpace(name, { profileId? })` and
+  continue in existing spaces with `useTaskSpace(nameOrId)` (deprecated
+  `taskSpace(nameOrId)` remains for compatibility), operating through the
+  returned `TaskSpace` and labeled `Page` objects.
+- While the agent controls a space, every tab is a labeled Page (no
+  `adopt()` step); each Page records `openedBy` (`agent` / `unknown`), and
+  `finish()` only closes the agent's own Pages. `task.pages()` returns the
+  Pages; `task.tabs()` adds origin, active state and the SDK's blank anchor.
 - Control handoff uses `task.handOff()` and `takeOverTaskSpace(spaceId)`.
+- Each round's output ends with a status line for the spaces the script
+  operated (`src/round-status.ts`): `ready` / `user_control` / `finished` /
+  `closed` / `unknown`, with Page labels and titles. It is refreshed after the
+  script settles and replaces the old unhandled-Page and `finish()` notices.
 - The old global helpers remain available only for v1 script compatibility.
 
 ## Key Directories
@@ -66,6 +74,40 @@ Run from `package/ego-browser/`:
 - Element-resolution failures should use `ElementResolutionError` with an honest `transient`/`permanent` kind — wait loops rely on it.
 - The code prefers the small shared state singleton (`src/state.ts`) over threading connection state through call sites.
 
+## What Belongs in the Browser
+
+Some requirements are a better fit for the ego lite browser than for this SDK. Do not build those in the SDK. Stop, tell the user, and draft the requirement so the user can pass it to the browser (client) team.
+
+A requirement belongs in the browser when the SDK could only meet it by working around the bindings:
+
+- the browser already has the information and the binding does not return it, for example who opened a tab, which document a snapshot ref belongs to, or why control moved to the user;
+- the browser can do the work in one place and the SDK would need extra CDP round trips, polling, retries or timeouts to get the same result;
+- the SDK would re-check or repair what a binding returns, for example validating or rewriting snapshot output;
+- the SDK would keep state on disk, or a placeholder such as a blank tab, only to make up for state the browser does not keep or report.
+
+The reason is cost. A workaround in the SDK runs on every call, has to be kept in step with the browser's own rules, and stays after the browser closes the gap. The SDK once re-validated every snapshot locator over CDP; that took 75–89% of snapshot time on pages with many locators, and it removed nothing once the browser verified locators itself.
+
+The draft for the user states: what the binding returns or does today, with the browser file if you can find it; what the SDK would have to do instead and what that costs per call; the interface you propose; and what SDK code it would remove. The `docs/native-*-requirement.md` files are examples. Check the browser at its latest remote branch, because a local checkout may be out of date.
+
+If the task cannot wait for the browser, say so and let the user decide whether to add a stopgap. Mark a stopgap with a comment that names the missing browser capability, so it can be removed when the browser provides it. Before adding one, also check that the browser has not already closed the gap.
+
+## Writing Skills
+
+These rules apply to every `SKILL.md` in this repo and to the files it points to: the entry Skill (`skills/ego-browser/`), the usage guide (`package/ego-browser/skill-body/SKILL.md`), and project Skills under `.claude/skills/`. They follow the Agent Skills standard (agentskills.io) and the Anthropic, OpenAI, and Google authoring guides.
+
+- **Write only what the agent would get wrong without it.** Skip general knowledge. For each sentence ask "would the agent make a mistake without this?"; if not, cut it, and if unsure, test it.
+- **Keep the body short and layer the rest.** Stay under 500 lines and about 5,000 tokens; the bundled usage guide also has a hard 25,000-character limit (`maxGuideLength` in `render-guide.mjs`). Move detail into a reference file one level down, and say when to read it ("read X when Y happens"), not only that it exists.
+- **One Skill does one job.**
+- **The `description` decides whether the Skill gets used.** State what it does and when to use it, in the words users say. Put the main use first. At most 1,024 characters.
+- **Explain why instead of shouting.** "Do X, because Y causes Z" works better than `MUST` and `NEVER` in capitals, and lets the agent handle cases the text did not cover.
+- **Be exact where a mistake is costly, loose elsewhere.** Give the exact command or script for fragile steps; for the rest, say what to watch for and let the agent choose the steps.
+- **Show a working example or a template** for anything with a fixed shape. Agents copy concrete examples more reliably than they follow descriptions.
+- **Put gotchas in the body, before the step they affect.** A gotcha is a concrete fact that contradicts a reasonable assumption, such as a limit or an API that only looks familiar. When you correct an agent's mistake, add the correction there.
+- **Use one term per thing, and no information that expires.**
+- **Judge by evaluation, not by how the text reads.** Test on every model the Skill must support, compare against the current version, and read the traces as well as the pass rates.
+- **More rules are not better.** Fix the general cause, not one example. When adding rules stops improving the results, try removing some.
+- **What an SDK change can achieve stays out of `SKILL.md`.** Before adding a sentence, check whether the SDK can do the job instead, for example by accepting the input or by making the error message or output say what to do next.
+
 ## Testing & QA
 
 - Framework: Node's built-in runner (`node --test`), assertions via `node:assert/strict`.
@@ -77,7 +119,10 @@ Run from `package/ego-browser/`:
   hook (pre-commit runs only the fast checks against one shared build). It
   builds the current checkout, passes the resulting absolute bundle through
   `--sdk-path`, starts a local fixture server, uses a unique temporary task
-  space, and cleans it up. A full pass records a fingerprint of `dist/out`, the
+  space, and cleans it up. Its test settings live in `process.env` of the Node
+  process that every `ego-browser nodejs` call on the machine shares, and it
+  removes them after the last case; an interrupted run leaves them until ego
+  lite restarts. A full pass records a fingerprint of `dist/out`, the
   suite and the CLI under `node_modules/.cache/`; an unchanged rerun skips, and
   `EGO_BROWSER_REAL_E2E_FORCE=1` overrides that.
   Do not link another runtime, reuse a prior E2E space, or manually take control

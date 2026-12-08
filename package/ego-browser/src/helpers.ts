@@ -20,6 +20,7 @@ import {
   captureTaskSpaceUserBoundary,
   createTaskSpaceHandle,
   initializeTaskSpaceHandle,
+  touchTaskSpaceForRound,
   rollbackCreatedTaskSpace,
 } from "./page-model.js";
 
@@ -71,7 +72,7 @@ export { uploadFile } from "./driver/files.js";
 export { browserFetch, serverFetch } from "./http.js";
 
 /**
- * List Agent-owned and user-owned spaces exposed by Ego Lite.
+ * List Agent-owned and user-owned spaces exposed by ego lite.
  * Use the numeric id as the stable locator; display names may be duplicated.
  * @returns {Promise<Array<{taskId:string,id:number,name:string,createdBy?:string,ownership?:string,profileId?:string,profileName?:string,recentTabTitles?:string[]}>>}
  */
@@ -120,7 +121,11 @@ export async function profiles() {
  * bridge when real commands run, not here. The rows below describe what each helper
  * does when the target space is user-owned:
  *
- *   taskSpace / useOrCreateTaskSpace    -> by name: throws EGO_TASK_SPACE_NAME_IN_USE;
+ *   createTaskSpace                     -> existing name throws EGO_TASK_SPACE_NAME_IN_USE
+ *                                          (never reuses or takes over an existing space)
+ *   useTaskSpace                        -> missing space throws EGO_TASK_SPACE_NOT_FOUND;
+ *                                          user-owned space throws EGO_TASK_SPACE_INACTIVE
+ *   taskSpace / useOrCreateTaskSpace    -> (deprecated compat) by name: throws EGO_TASK_SPACE_NAME_IN_USE;
  *                                          by id: selects it unclaimed (user-control error surfaces)
  *   switchTaskSpace                     -> throws (agent-owned only)
  *   claimTaskSpace                      -> claims it (ownership transfers to the agent), then selects it
@@ -177,26 +182,27 @@ export async function newTaskSpace(name, profileId?: string) {
 async function createTaskSpaceResolution(
   name,
   profileId?: string,
-  options: { select?: boolean } = {},
+  options: { select?: boolean; op?: string } = {},
 ) {
+  const op = options.op ?? "newTaskSpace";
   const ego = globalThis.ego;
   if (!ego || typeof ego.createTaskSpace !== "function") {
-    throw new Error("newTaskSpace requires ego.createTaskSpace");
+    throw new Error(`${op} requires ego.createTaskSpace`);
   }
   // Do not pass an explicit undefined: older native bindings reject extra
   // arguments, while newer builds accept profileId as the second argument.
   const created = normalizeTaskSpace(
-    await invokeEgo("newTaskSpace", () =>
+    await invokeEgo(op, () =>
       profileId === undefined
         ? ego.createTaskSpace(name)
         : ego.createTaskSpace(name, profileId),
     ),
   );
   if (!created) {
-    throw new Error("newTaskSpace returned an invalid task space");
+    throw new Error(`${op} returned an invalid task space`);
   }
-  taskSpaceNumericId(created, "newTaskSpace");
-  // The native create response currently omits ownership on some Ego Lite
+  taskSpaceNumericId(created, op);
+  // The native create response currently omits ownership on some ego lite
   // builds. Creation through this Agent API is itself authoritative.
   const createdByAgent = {
     ...created,
@@ -205,7 +211,7 @@ async function createTaskSpaceResolution(
   const descriptor =
     options.select === false
       ? createdByAgent
-      : await selectTaskSpace(ego, createdByAgent, "newTaskSpace");
+      : await selectTaskSpace(ego, createdByAgent, op);
   return {
     descriptor,
     created: true,
@@ -262,8 +268,8 @@ async function resolveTaskSpace(
       throw buildEgoError(
         {
           error: [
-            `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user (id ${existing.id}).`,
-            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${existing.id}).`,
+            `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user.`,
+            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(nameOrId)}).`,
             "Otherwise use a different task space name.",
           ].join("\n"),
           error_code: "EGO_TASK_SPACE_NAME_IN_USE",
@@ -288,6 +294,115 @@ async function resolveTaskSpace(
   }
   throw new Error(
     `useOrCreateTaskSpace cannot use task space ${JSON.stringify(nameOrId)} with ownership ${JSON.stringify(existing.ownership)}`,
+  );
+}
+
+/**
+ * Create a new Agent-owned task space and return its v2 TaskSpace handle.
+ * Starts with managed Page `p1`. Fails with EGO_TASK_SPACE_NAME_IN_USE if a
+ * space with the same name already exists.
+ * @param {string} name Task space name.
+ * @param {{profileId?:string}} [options] Creation options.
+ * @returns {Promise<import('./page-model.js').TaskSpace>}
+ */
+export async function createTaskSpace(
+  name: string,
+  options: { profileId?: string } = {},
+) {
+  assertTaskSpaceName("createTaskSpace", name);
+  validatePublicApiOptions("createTaskSpace", options);
+  const spaces = await listTaskSpaces();
+  const existing = spaces.find((space) => space.name === name);
+  if (existing) {
+    if (existing.ownership === "user") {
+      throw buildEgoError(
+        {
+          error: [
+            `A task space named ${JSON.stringify(name)} already exists and belongs to the user.`,
+            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(name)}).`,
+            "Otherwise use a different task space name.",
+          ].join("\n"),
+          error_code: "EGO_TASK_SPACE_NAME_IN_USE",
+        },
+        "createTaskSpace",
+      );
+    }
+    if (existing.ownership === "agentDelegatedToUser") {
+      throw buildEgoError(
+        {
+          error: [
+            `A task space named ${JSON.stringify(name)} already exists and is currently under the user's control.`,
+            `Do not take it over on your own. Ask the user before calling takeOverTaskSpace(${JSON.stringify(name)}), or choose a different task space name.`,
+          ].join("\n"),
+          error_code: "EGO_TASK_SPACE_NAME_IN_USE",
+        },
+        "createTaskSpace",
+      );
+    }
+    throw buildEgoError(
+      {
+        error: `A task space named ${JSON.stringify(name)} already exists. Call useTaskSpace(${JSON.stringify(name)}) to continue in it, or choose a different task space name.`,
+        error_code: "EGO_TASK_SPACE_NAME_IN_USE",
+      },
+      "createTaskSpace",
+    );
+  }
+  return initializeResolvedTaskSpace(
+    await createTaskSpaceResolution(name, options.profileId, {
+      select: false,
+      op: "createTaskSpace",
+    }),
+  );
+}
+
+/**
+ * Return the v2 TaskSpace handle for an existing Agent-owned task space.
+ * Never creates a new space. Fails with EGO_TASK_SPACE_NOT_FOUND if missing.
+ * @param {string|number} nameOrId Task space name or numeric id.
+ * @returns {Promise<import('./page-model.js').TaskSpace>}
+ */
+export async function useTaskSpace(nameOrId: string | number, extra?: unknown) {
+  assertTaskSpaceLocator("useTaskSpace", nameOrId);
+  if (extra !== undefined) {
+    throw new TypeError(
+      "useTaskSpace takes only nameOrId; options such as profileId belong on createTaskSpace(name, { profileId })",
+    );
+  }
+  const spaces = await listTaskSpaces();
+  const existing = findMatchingTaskSpace(spaces, nameOrId);
+  if (!existing) {
+    const openNames = spaces
+      .filter((space) => isAgentOwned(space.ownership) && space.name)
+      .map((space) => JSON.stringify(space.name));
+    const available =
+      openNames.length > 0
+        ? ` Open Agent task spaces: ${openNames.join(", ")}.`
+        : "";
+    throw buildEgoError(
+      {
+        error:
+          `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} ` +
+          `useTaskSpace() only opens an existing space (new tasks start with createTaskSpace(name)). ` +
+          `If this space existed earlier in the task, do not recreate it on your own — stop and ask the user how to proceed.`,
+        error_code: "EGO_TASK_SPACE_NOT_FOUND",
+      },
+      "useTaskSpace",
+    );
+  }
+  if (isAgentOwned(existing.ownership)) {
+    return initializeResolvedTaskSpace({
+      descriptor: existing,
+      created: false,
+    });
+  }
+  if (existing.ownership === "user") {
+    throw buildEgoError(
+      { error_code: "EGO_TASK_SPACE_INACTIVE" },
+      "useTaskSpace",
+    );
+  }
+  throw new Error(
+    `useTaskSpace cannot use task space ${describeLocator(nameOrId)} with ownership ${JSON.stringify(existing.ownership)}`,
   );
 }
 
@@ -354,7 +469,12 @@ async function initializeResolvedTaskSpace(resolution) {
 export async function claimTaskSpace(nameOrId) {
   const space = await findTaskSpace(nameOrId, "claimTaskSpace");
   const claimed = await claimResolvedTaskSpace(space, "claimTaskSpace");
-  const task = createTaskSpaceHandle({ ...claimed, ownership: "agent" });
+  const task = createTaskSpaceHandle({
+    // The native claim response omits who created the space; the listing has it.
+    createdBy: space.createdBy,
+    ...claimed,
+    ownership: "agent",
+  });
   await captureTaskSpaceUserBoundary(task);
   await initializeTaskSpaceHandle(task);
   return task;
@@ -498,6 +618,7 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
     // Repeatedly ensuring control over an already agent-controlled space is a
     // no-op, not a user interaction boundary. Only delegated spaces can have
     // gained tabs through user activity since the Agent last controlled them.
+    touchTaskSpaceForRound(task);
     if (descriptor.ownership === "agentDelegatedToUser") {
       await captureTaskSpaceUserBoundary(task);
     }
@@ -656,6 +777,8 @@ export function helperContext(
     listTaskSpaces,
     switchTaskSpace,
     newTaskSpace,
+    createTaskSpace,
+    useTaskSpace,
     taskSpace,
     useOrCreateTaskSpace,
     claimTaskSpace,

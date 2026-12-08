@@ -8,6 +8,7 @@ import * as helperExports from "../dist/src/helpers.js";
 import {
   claimTaskSpace,
   completeTaskSpace,
+  createTaskSpace,
   handOffTaskSpace,
   newTaskSpace,
   helperContext,
@@ -15,6 +16,7 @@ import {
   profiles,
   taskSpace,
   useOrCreateTaskSpace,
+  useTaskSpace,
   switchTaskSpace,
   takeOverTaskSpace,
   waitForAgentControl,
@@ -158,7 +160,7 @@ test("listTaskSpaces throws on binding error objects", async () => {
   );
 });
 
-test("profiles returns the browser profiles exposed by Ego Lite", async () => {
+test("profiles returns the browser profiles exposed by ego lite", async () => {
   const expected = [
     { id: "Default", name: "Personal", isDefault: true },
     { id: "Profile 2", name: "Work", isDefault: false },
@@ -194,6 +196,8 @@ test("profiles rejects malformed native results", async () => {
 test("taskspace helper surface exposes public helpers including claimTaskSpace", () => {
   const context = helperContext();
   assert.equal(context.showTaskState, undefined);
+  assert.equal(typeof context.createTaskSpace, "function");
+  assert.equal(typeof context.useTaskSpace, "function");
   assert.equal(typeof context.taskSpace, "function");
   assert.equal(typeof context.profiles, "function");
   assert.equal(typeof context.listTaskSpaces, "function");
@@ -536,7 +540,7 @@ test("taskSpace rejects profile selection when resuming a numeric space id", asy
   );
 });
 
-test("taskSpace rejects empty profile ids before calling Ego Lite", async () => {
+test("taskSpace rejects empty profile ids before calling ego lite", async () => {
   await withEgo(
     {
       async listTaskSpaces() {
@@ -645,7 +649,7 @@ test("newTaskSpace creates and selects an agent task space", async () => {
     {
       async createTaskSpace(name) {
         calls.push(["createTaskSpace", name]);
-        // Ego Lite's create result may omit ownership even though creation by
+        // ego lite's create result may omit ownership even though creation by
         // this API always produces an Agent-owned space.
         return { taskId: name, id: 7, name };
       },
@@ -806,9 +810,9 @@ test("useOrCreateTaskSpace reports a user-owned name as EGO_TASK_SPACE_NAME_IN_U
           assert.equal(error.error_code, "EGO_TASK_SPACE_NAME_IN_USE");
           assert.match(
             error.message,
-            /^useOrCreateTaskSpace: A task space named "checkout-flow" already exists and belongs to the user \(id 7\)/,
+            /^useOrCreateTaskSpace: A task space named "checkout-flow" already exists and belongs to the user\./,
           );
-          assert.match(error.message, /claimTaskSpace\(7\)/);
+          assert.match(error.message, /claimTaskSpace\("checkout-flow"\)/);
           assert.doesNotMatch(
             error.message,
             /Control of this task space is with the user/,
@@ -873,6 +877,7 @@ test("claimTaskSpace returns a TaskSpace after claiming and selecting", async ()
               taskId: "checkout-flow",
               id: 7,
               name: "checkout-flow",
+              createdBy: "user",
               ownership: "user",
             },
           ],
@@ -880,6 +885,7 @@ test("claimTaskSpace returns a TaskSpace after claiming and selecting", async ()
       },
       async claimTaskSpace(id, name) {
         calls.push(["claimTaskSpace", id, name]);
+        // The native claim response does not say who created the space.
         return { taskId: name, id, name };
       },
       useTaskSpace(taskId) {
@@ -897,6 +903,7 @@ test("claimTaskSpace returns a TaskSpace after claiming and selecting", async ()
         taskId: "checkout-flow",
         id: 7,
         name: "checkout-flow",
+        createdBy: "user",
         ownership: "agent",
       });
       assert.equal(task.spaceId, 7);
@@ -1463,6 +1470,266 @@ test("waitForAgentControl propagates non-user-control snapshot errors", async ()
       await assert.rejects(
         () => waitForAgentControl("t", { interval: 0, timeout: 5 }),
         /snapshot failed/,
+      );
+    },
+  );
+});
+
+test("createTaskSpace creates a new space with p1 and optional profileId", async () => {
+  const calls = [];
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return { taskSpaces: [] };
+      },
+      async createTaskSpace(...args) {
+        calls.push(["createTaskSpace", args]);
+        return { id: 31, name: args[0], ownership: "agent" };
+      },
+      async useTaskSpace(id) {
+        calls.push(["useTaskSpace", id]);
+      },
+      async listTabs() {
+        return {
+          tabs: [
+            {
+              targetId: "T_NEW_31",
+              url: "about:blank",
+              title: "",
+              active: true,
+            },
+          ],
+        };
+      },
+    },
+    async () => {
+      const task = await createTaskSpace("flight search", {
+        profileId: "Profile 2",
+      });
+      assert.equal(task.spaceId, 31);
+      assert.equal(task.name, "flight search");
+      assert.equal(task.ownership, "agent");
+      const pages = await task.pages();
+      assert.deepEqual(
+        pages.map((p) => [p.label, p.targetId]),
+        [["p1", "T_NEW_31"]],
+      );
+      assert.deepEqual(calls[0], [
+        "createTaskSpace",
+        ["flight search", "Profile 2"],
+      ]);
+    },
+  );
+});
+
+test("createTaskSpace rejects invalid names and options before calling ego lite", async () => {
+  let called = false;
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        called = true;
+        return { taskSpaces: [] };
+      },
+      async createTaskSpace() {
+        called = true;
+        return { id: 1, name: "x" };
+      },
+    },
+    async () => {
+      for (const bad of [undefined, null, "", "   ", 42]) {
+        await assert.rejects(
+          () => createTaskSpace(bad),
+          /createTaskSpace expects a non-empty task-space name/,
+        );
+      }
+      await assert.rejects(
+        () => createTaskSpace("trip", { profileId: "" }),
+        /createTaskSpace profileId must be a non-empty string/,
+      );
+      await assert.rejects(
+        () => createTaskSpace("trip", { unknown: true }),
+        /unknown option: unknown/,
+      );
+      assert.equal(called, false);
+    },
+  );
+});
+
+test("createTaskSpace fails with EGO_TASK_SPACE_NAME_IN_USE when name already exists", async () => {
+  let createCalls = 0;
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: [
+            { id: 1, name: "active-agent", ownership: "agent" },
+            {
+              id: 2,
+              name: "user-space",
+              ownership: "user",
+              createdBy: "user",
+            },
+            {
+              id: 3,
+              name: "handed-off",
+              ownership: "agentDelegatedToUser",
+              createdBy: "agent",
+            },
+          ],
+        };
+      },
+      async createTaskSpace() {
+        createCalls += 1;
+        return { id: 99, name: "unexpected" };
+      },
+    },
+    async () => {
+      await assert.rejects(
+        () => createTaskSpace("active-agent"),
+        (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_NAME_IN_USE");
+          assert.match(error.message, /useTaskSpace\("active-agent"\)/);
+          return true;
+        },
+      );
+      await assert.rejects(
+        () => createTaskSpace("user-space"),
+        (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_NAME_IN_USE");
+          assert.match(error.message, /belongs to the user/);
+          assert.match(error.message, /claimTaskSpace\("user-space"\)/);
+          return true;
+        },
+      );
+      await assert.rejects(
+        () => createTaskSpace("handed-off"),
+        (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_NAME_IN_USE");
+          assert.match(error.message, /takeOverTaskSpace\("handed-off"\)/);
+          return true;
+        },
+      );
+      assert.equal(createCalls, 0);
+    },
+  );
+});
+
+test("useTaskSpace resolves an existing space by name or id without creating", async () => {
+  let createCalls = 0;
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: [
+            { id: 14, name: "trip", ownership: "agent", createdBy: "agent" },
+            {
+              id: 15,
+              name: "paused",
+              ownership: "agentDelegatedToUser",
+              createdBy: "agent",
+            },
+          ],
+        };
+      },
+      async createTaskSpace() {
+        createCalls += 1;
+        return { id: 99, name: "unexpected" };
+      },
+      async useTaskSpace() {},
+    },
+    async () => {
+      const byName = await useTaskSpace("trip");
+      assert.equal(byName.spaceId, 14);
+      assert.equal(byName.name, "trip");
+
+      const byId = await useTaskSpace(14);
+      assert.equal(byId.spaceId, 14);
+
+      const delegated = await useTaskSpace("paused");
+      assert.equal(delegated.spaceId, 15);
+      assert.equal(delegated.ownership, "agentDelegatedToUser");
+
+      assert.equal(createCalls, 0);
+    },
+  );
+});
+
+test("useTaskSpace fails with EGO_TASK_SPACE_NOT_FOUND instead of creating when missing", async () => {
+  let createCalls = 0;
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: [{ id: 14, name: "trip", ownership: "agent" }],
+        };
+      },
+      async createTaskSpace() {
+        createCalls += 1;
+        return { id: 99, name: "unexpected" };
+      },
+    },
+    async () => {
+      await assert.rejects(
+        () => useTaskSpace("trpi"),
+        (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_NOT_FOUND");
+          assert.match(error.message, /"trpi" was not found/);
+          assert.match(error.message, /Open Agent task spaces: "trip"/);
+          assert.match(error.message, /createTaskSpace\(name\)/);
+          assert.match(
+            error.message,
+            /do not recreate it on your own — stop and ask the user/,
+          );
+          return true;
+        },
+      );
+      await assert.rejects(
+        () => useTaskSpace("trip", { profileId: "Profile 2" }),
+        /useTaskSpace takes only nameOrId/,
+      );
+      assert.equal(createCalls, 0);
+    },
+  );
+});
+
+test("useTaskSpace rejects user-owned and finished spaces without claiming them", async () => {
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: [
+            {
+              id: 21,
+              name: "personal",
+              ownership: "user",
+              createdBy: "user",
+            },
+            {
+              id: 22,
+              name: "old-task",
+              ownership: "user",
+              createdBy: "agent",
+            },
+          ],
+        };
+      },
+    },
+    async () => {
+      await assert.rejects(
+        () => useTaskSpace("personal"),
+        (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_INACTIVE");
+          assert.match(error.message, /claimTaskSpace/);
+          return true;
+        },
+      );
+      await assert.rejects(
+        () => useTaskSpace("old-task"),
+        (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_INACTIVE");
+          assert.match(error.message, /claimTaskSpace/);
+          return true;
+        },
       );
     },
   );

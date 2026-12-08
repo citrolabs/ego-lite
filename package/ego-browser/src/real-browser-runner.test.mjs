@@ -12,7 +12,7 @@ import {
   parseOnlyCases,
 } from "../scripts/real-browser-e2e/runner.mjs";
 
-test("real-browser E2E honors an explicit Ego Lite CLI", () => {
+test("real-browser E2E honors an explicit ego lite CLI", () => {
   assert.equal(
     resolveEgoBrowserCli({
       configured: "/custom/ego-lite/ego-browser",
@@ -23,7 +23,7 @@ test("real-browser E2E honors an explicit Ego Lite CLI", () => {
   );
 });
 
-test("real-browser E2E prefers the stable Ego Lite app path on macOS", () => {
+test("real-browser E2E prefers the stable ego lite app path on macOS", () => {
   assert.equal(
     resolveEgoBrowserCli({
       configured: "",

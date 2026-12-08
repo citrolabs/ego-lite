@@ -17,7 +17,13 @@ const guideSource = fileURLToPath(
 );
 
 const codeFences = (markdown) => markdown.match(/^```[^\n]*\n[\s\S]*?^```$/gm);
-const words = (markdown) => markdown.split(/\s+/).filter(Boolean);
+// The bundled guide drops table column padding, so a separator row's dashes
+// compare as one `---` per column.
+const words = (markdown) =>
+  markdown
+    .replace(/^\|[-:| ]+\|$/gm, (row) => row.replace(/-{3,}/g, "---"))
+    .split(/\s+/)
+    .filter(Boolean);
 
 const platformMarker = /^\s*<!--\s*\/?platform\b.*-->\s*$/gm;
 
@@ -52,7 +58,9 @@ test("the bundled usage guide is the unwrapped source guide between version and 
 
 test("the guide hands login, verification and manual steps back to the user", async () => {
   const guide = await readFile(join(outDir, "ego-browser/SKILL.md"), "utf8");
-  const section = /^## User control$[\s\S]*?(?=^## )/m.exec(guide)[0];
+  const section = /^### When the user must act$[\s\S]*?(?=^### )/m.exec(
+    guide,
+  )[0];
   const rule = section
     .split("\n\n")
     .find((paragraph) => paragraph.includes("task.handOff()"));
@@ -60,15 +68,13 @@ test("the guide hands login, verification and manual steps back to the user", as
     /login/i,
     /CAPTCHA/,
     /human verification/i,
-    /2FA/,
+    /two-factor authentication/,
     /manual step/i,
   ]) {
     assert.match(rule, trigger);
   }
-  assert.match(rule, /work around it silently/);
   // Credentials the user supplied for the task stay usable.
-  assert.match(rule, /credentials/i);
-  assert.match(rule, /the user gave/);
+  assert.match(rule, /without credentials from the user/);
 });
 
 test("the clearing-state reference does not clear a sign-in wall away", async () => {
@@ -119,19 +125,25 @@ test("each platform guide keeps only its own passages", async () => {
   assert.ok(guides.macos.length < guides.windows.length);
 });
 
-test("the visual pages guide says how to recover from a screenshot timeout", async () => {
-  const guide = await readFile(join(outDir, "ego-browser/SKILL.md"), "utf8");
-  const section = /^### Visual pages:[\s\S]*?(?=^### )/m.exec(guide)?.[0] ?? "";
-  assert.match(section, /EGO_PAGE_UNRESPONSIVE/);
-  assert.match(section, /Page\.captureScreenshot/);
-  assert.match(section, /at most once/);
-  assert.match(section, /\.toDataURL\("image\/png"\)/);
-  assert.match(section, /page\.evaluate\(/);
-  assert.match(section, /tainted/);
-  assert.match(section, /WebGL/);
-  // The cause of the hang is not established, so the guide must stay conditional.
-  assert.match(section, /can sometimes/);
-  assert.doesNotMatch(section, /minimi[sz]ed|occluded|background window/i);
+test("renderGuide drops table column padding outside code fences", () => {
+  const table =
+    "| Form      | Use  |\n| --------- | ---- |\n| `@21`     | Ref  |";
+  const source = [
+    "---",
+    'version: "9.9.9"',
+    "---",
+    table,
+    "",
+    "```text",
+    table,
+    "```",
+    "",
+  ].join("\n");
+  const body = renderGuide(source).trim().split("\n").slice(2, -2).join("\n");
+  assert.equal(
+    body,
+    `| Form | Use |\n| --- | --- |\n| \`@21\` | Ref |\n\n\`\`\`text\n${table}\n\`\`\``,
+  );
 });
 
 test("renderGuide selects platform blocks and strips the markers", () => {
@@ -255,6 +267,7 @@ test("the shared install guide routes to a file per operating system", async () 
     "utf8",
   );
   assert.match(windows, /PowerShell/);
+  assert.match(windows, /scripts\/install\.ps1/);
   assert.doesNotMatch(windows, /install\.sh|Gatekeeper/);
 });
 

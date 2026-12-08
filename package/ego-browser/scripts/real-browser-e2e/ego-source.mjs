@@ -1,3 +1,30 @@
+/**
+ * A script that removes the suite's configuration from the SDK Node process.
+ *
+ * ego lite runs every `ego-browser nodejs` call in one long-lived Node
+ * process, and a value a script writes to process.env stays there. Without
+ * this, every later call on the machine, from any agent, would keep the
+ * suite's three-Page budget, its short response timeout, and a state
+ * directory that no longer exists.
+ *
+ * It runs once after the last case rather than at the end of each one: the
+ * SDK still reads the state directory after a script returns, to report the
+ * round status.
+ */
+export function resetSdkEnvironmentSource() {
+  const names = [
+    "EGO_BROWSER_STATE_DIR",
+    "EGO_BROWSER_PAGE_BUDGET",
+    // Set by the cases that shorten the CDP response timeout.
+    "EGO_BROWSER_RESPONSE_TIMEOUT_MS",
+  ];
+  return `
+    const names = ${JSON.stringify(names)};
+    for (const name of names) delete process.env[name];
+    cliLog(JSON.stringify({ sdkEnvironmentReset: names }));
+  `;
+}
+
 export function egoSource(body, context) {
   const {
     taskName,
@@ -34,14 +61,15 @@ export function egoSource(body, context) {
     // but can take more than the 3 s default.
     const scrollingActionTimeout = 10_000;
 
-    // The Ego Lite launcher does not forward arbitrary environment variables
+    // The ego lite launcher does not forward arbitrary environment variables
     // to the SDK Node process. Set isolated test configuration before the first
-    // taskSpace() call; page-model reads these values lazily.
+    // taskSpace() call; page-model reads these values lazily. The runner
+    // removes them after the last case (see resetSdkEnvironmentSource).
     process.env.EGO_BROWSER_STATE_DIR = join(tempDir, "runtime-state");
     process.env.EGO_BROWSER_PAGE_BUDGET = "3";
 
     // Ledger files are scoped by browser instance (this isolated state
-    // directory belongs to the one Ego Lite instance under test) and
+    // directory belongs to the one ego lite instance under test) and
     // versioned: every SDK write creates space-<id>@<instance>.<n>.json and
     // removes the versions before it. The current ledger is the highest
     // version that parses, and a path listed a moment ago may already be
@@ -303,11 +331,9 @@ export function egoSource(body, context) {
     // Page ledgers persist across cases and the budget is three Pages. Record
     // the Pages each space already had so a failed case can close only the
     // Pages it opened instead of exhausting the budget for every later case.
-    // Read the ledger file: task.pages() can adopt the active tab as a Page.
+    // Read the ledger file: task.pages() would turn every tab into a Page.
     const __pagesBeforeCase = new Map();
-    const __taskSpace = taskSpace;
-    taskSpace = async (...args) => {
-      const task = await __taskSpace(...args);
+    async function __recordSpacePages(task) {
       if (!__pagesBeforeCase.has(task.spaceId)) {
         __pagesBeforeCase.set(task.spaceId, {
           task,
@@ -315,7 +341,13 @@ export function egoSource(body, context) {
         });
       }
       return task;
-    };
+    }
+    const __taskSpace = taskSpace;
+    taskSpace = async (...args) => __recordSpacePages(await __taskSpace(...args));
+    const __createTaskSpace = createTaskSpace;
+    createTaskSpace = async (...args) => __recordSpacePages(await __createTaskSpace(...args));
+    const __useTaskSpace = useTaskSpace;
+    useTaskSpace = async (...args) => __recordSpacePages(await __useTaskSpace(...args));
 
     async function ledgerTargetIds(spaceId) {
       const ledger = await readPageLedger(spaceId).catch(() => ({}));
@@ -328,7 +360,11 @@ export function egoSource(body, context) {
       for (const { task, targetIds } of __pagesBeforeCase.values()) {
         const pages = await task.pages().catch(() => []);
         for (const page of pages) {
-          if (!targetIds.has(page.targetId)) await page.close().catch(() => {});
+          // Tabs that existed before the case are unknown-origin Pages once
+          // listed; only the Pages the case opened are its to close.
+          if (!targetIds.has(page.targetId) && page.openedBy === "agent") {
+            await page.close().catch(() => {});
+          }
         }
       }
     }

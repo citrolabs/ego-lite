@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { e2eCases } from "./cases/index.mjs";
 import { resolveEgoBrowserCli } from "./ego-browser-cli.mjs";
-import { egoSource } from "./ego-source.mjs";
+import { egoSource, resetSdkEnvironmentSource } from "./ego-source.mjs";
 import {
   computeE2eFingerprint,
   isTruthyFlag,
@@ -266,11 +266,36 @@ export async function runRealBrowserE2e() {
     }
   }
 
+  async function resetSdkEnvironment() {
+    try {
+      await runCommand(egoBrowserCli, egoBrowserArgs, {
+        cwd: packageDir,
+        egoBrowserSdkPath,
+        input: resetSdkEnvironmentSource(),
+        timeoutMs: 20000,
+      });
+    } catch (error) {
+      // The suite's limits would now apply to every ego-browser call on this
+      // machine, so a failed reset must not pass unnoticed.
+      console.error(
+        `[cleanup] could not reset the SDK environment: ${error?.message || error}`,
+      );
+      console.error(
+        "[cleanup] restart ego lite before running other ego-browser scripts",
+      );
+      process.exitCode = 1;
+    }
+  }
+
   const totalStartedAt = Date.now();
 
   try {
     console.log("== build ==");
-    await runCommand("npm", ["run", "build"], { cwd: packageDir });
+    // Same as `npm run build`, without spawning npm: on Windows npm is a .cmd
+    // shim that spawn() cannot start without a shell.
+    await runCommand(process.execPath, ["scripts/build.mjs"], {
+      cwd: packageDir,
+    });
     await stat(egoBrowserSdkPath);
 
     const fingerprint = await computeE2eFingerprint({
@@ -331,16 +356,6 @@ export async function runRealBrowserE2e() {
     passed = caseResults.every((r) => r.status !== "fail");
     printSummary(caseResults, Date.now() - totalStartedAt);
 
-    // For callers that act on individual cases (tools/linear-autofix). Written
-    // only when every case ran, so its absence means the suite did not finish.
-    if (process.env.EGO_BROWSER_REAL_E2E_RESULTS) {
-      await writeFile(
-        process.env.EGO_BROWSER_REAL_E2E_RESULTS,
-        JSON.stringify({ cases: caseResults }, null, 2),
-        "utf8",
-      );
-    }
-
     if (!passed) {
       process.exitCode = 1;
     } else if (isFullRun) {
@@ -358,6 +373,8 @@ export async function runRealBrowserE2e() {
       await cleanupTaskSpace().catch((error) => {
         console.error(`[cleanup] ${error?.message || error}`);
       });
+      // After the cleanup case, which sets the environment once more.
+      await resetSdkEnvironment();
     }
     if (server) {
       await closeFixtureServer(server);

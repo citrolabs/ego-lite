@@ -256,6 +256,20 @@ function run(command, args, options = {}) {
   return result.stdout;
 }
 
+// A Skill ships the files Git tracks, as they are on disk. Drafts and files
+// the OS leaves in the directory, such as .DS_Store, stay out of the artifacts.
+function trackedSkillFiles(repositoryRoot, skill) {
+  const files = run("git", ["ls-files", "-z", "--", `skills/${skill}`], {
+    cwd: repositoryRoot,
+  })
+    .split("\0")
+    .filter(Boolean);
+  if (!files.includes(`skills/${skill}/SKILL.md`)) {
+    throw new Error(`Git does not track skills/${skill}/SKILL.md`);
+  }
+  return files;
+}
+
 function readmeSection(readme, heading) {
   const section = readme
     .split(`${heading}\n`)[1]
@@ -297,6 +311,9 @@ async function packagePlugin(repositoryRoot, name, outputRoot) {
   }
 
   const skills = await collectSkills(repositoryRoot, pluginRoot);
+  const skillFiles = skills.flatMap((skill) =>
+    trackedSkillFiles(repositoryRoot, skill),
+  );
   const readme = await readFile(join(pluginRoot, "README.md"), "utf8");
   const requirements = readmeSection(readme, "## Requirements");
   const sourcePackage = JSON.parse(
@@ -330,13 +347,12 @@ async function packagePlugin(repositoryRoot, name, outputRoot) {
           preserveTimestamps: true,
         });
       }
-      for (const skill of skills) {
-        const destination = join(payloadRoot, "skills", skill);
-        await cp(join(repositoryRoot, "skills", skill), destination, {
-          recursive: true,
+      for (const path of skillFiles) {
+        const destination = join(payloadRoot, path);
+        await mkdir(dirname(destination), { recursive: true });
+        await cp(join(repositoryRoot, path), destination, {
           preserveTimestamps: true,
         });
-        await readFile(join(destination, "SKILL.md"), "utf8");
       }
       const installation = readmeSection(readme, `### ${target.title}`);
       const hostReadme = `# ${name} for ${target.title}\n\n## Requirements\n\n${requirements}\n\n## Installation\n\n${installation}\n`;

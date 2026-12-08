@@ -1,8 +1,20 @@
 # Contributing to ego-browser
 
-Thanks for contributing! This repository contains the **JavaScript SDK and agent
-Skill** used by ego lite. The browser application and its native bindings are
-provided separately by the installed ego lite app.
+This repository contains the **JavaScript SDK and agent Skill** used by ego lite.
+The browser application and its native bindings are provided separately by the
+installed ego lite app.
+
+> [!IMPORTANT]
+> This repository is **issues-only** for external contributors. We do not
+> accept pull requests from outside the ego lite team. To report a bug, request
+> a feature, or propose a change,
+> [open a GitHub issue](https://github.com/citrolabs/ego-lite/issues/new). For
+> questions and longer discussions, use
+> [GitHub Discussions](https://github.com/citrolabs/ego-lite/discussions).
+
+The rest of this guide describes how to build, run, and verify the SDK locally.
+You are welcome to use it to build on top of the project or to reproduce an
+issue before reporting it. The pull-request workflow is for the internal team.
 
 ![ego lite architecture: AI agents, the Skill, the Node.js runtime, and isolated task spaces](docs/assets/ego-lite-architecture.png)
 
@@ -78,6 +90,25 @@ EOF
 
 Browser actions still require the native environment provided by ego lite. The
 standalone repository CLI does not take the installed CLI's `nodejs` subcommand.
+
+### Try a checkout with an agent (macOS)
+
+To have agents use this checkout's SDK, usage guide and entry Skill, run from
+the checkout:
+
+```bash
+package/ego-browser/scripts/ego-skill-dev.sh install   # build and install
+package/ego-browser/scripts/ego-skill-dev.sh status    # what ego lite and the agents load now
+package/ego-browser/scripts/ego-skill-dev.sh restore   # back to what the app ships
+```
+
+`install` builds, copies `dist/out/` into the debug SDK path described below
+(moving aside a debug SDK it did not install), and points the `ego-browser`
+entry Skill links under `~/.claude/skills`, `~/.agents/skills` and
+`~/.codex/skills` at this build. It then prints the first lines of
+`ego-browser skill` from the running ego lite to confirm the version. Run it
+again after every change, and start a new agent conversation: a running one
+keeps the Skill it already read.
 
 ### Use the macOS debug SDK path
 
@@ -196,11 +227,15 @@ honestly as transient or permanent because retry behavior depends on them.
 When changing a public API, update its schema, implementation, regression tests,
 and the usage guide together.
 
-## Submit a pull request
+## Submit a pull request (internal team)
 
-Start from the latest branch you intend to target. Current v2 work targets
-`2.0.0-beta-dev`; feature and fix branches should use a descriptive name such as
-`fix/page-ref-lifetime` or `docs/local-sdk-setup`.
+This section applies to ego lite team members only. External contributors
+should [open an issue](https://github.com/citrolabs/ego-lite/issues/new)
+instead; see the note at the top of this guide.
+
+Start from the latest `dev`, which pull requests target. Feature and fix
+branches should use a descriptive name such as `fix/page-ref-lifetime` or
+`docs/local-sdk-setup`.
 
 Use a focused commit message such as `fix(ego-browser): preserve refs across
 input actions`. In the PR, explain the problem, the resulting behavior, and how
@@ -210,10 +245,8 @@ release-note label such as `fix`, `feat`, `docs`, or `ci`.
 The pre-commit hooks select checks based on the staged files: after the
 branch-freshness check and one SDK build, the style check, `npm test`,
 site-skill validation and plugin tests run in parallel against that build. The
-freshness check currently compares against `origin/dev`. For a beta-targeted
-PR, verify that the latest `origin/2.0.0-beta-dev` is an ancestor of your
-branch; if the dev check is inapplicable, exclude only `branch-up-to-date` with
-`LEFTHOOK_EXCLUDE=branch-up-to-date` for that commit. Keep the other checks enabled.
+freshness check requires the latest `origin/dev` to be an ancestor of your
+branch.
 
 The real-browser E2E suite is a pre-push hook rather than a pre-commit one: it
 runs when the commits being pushed touch `package/ego-browser/` or
@@ -224,9 +257,9 @@ pushing browser-behavior changes if you want the result earlier.
 ## CI and releases
 
 [CI](.github/workflows/ci.yml) runs on pull requests, pushes to `dev` and `main`,
-and version tags. It installs dependencies, checks formatting and dependency
-vulnerabilities (`npm audit` runs only here, not in the Git hooks), and runs
-`npm test`. The real-browser E2E suite is a local
+and version tags. It installs dependencies, checks formatting and runtime
+dependency vulnerabilities (`npm audit --omit=dev` runs only here, not in the
+Git hooks; dev dependencies are not audited), and runs `npm test`. The real-browser E2E suite is a local
 pre-push gate and is not run by this GitHub-hosted workflow.
 
 The current release behavior is:

@@ -16,6 +16,7 @@ const claudeSkillSupportPaths = [
   `${claudePluginRoot}/skills/ego-browser/references/install-windows.md`,
   `${claudePluginRoot}/skills/ego-browser/references/clearing-state.md`,
   `${claudePluginRoot}/skills/ego-browser/scripts/install.sh`,
+  `${claudePluginRoot}/skills/ego-browser/scripts/install.ps1`,
 ];
 const runtimeTerms =
   /\b(?:REPL|MCP|Bun)\b|\brepl_(?:start|eval|read|status|interrupt|stop)\b/i;
@@ -35,45 +36,47 @@ function assertPureSkillText(value, label) {
 }
 
 function assertTaskSpaceSafety(skill, label) {
+  // The source guide is hard-wrapped, so compare it with whitespace collapsed.
+  const text = skill.replace(/\s+/g, " ");
   assert.match(
-    skill,
-    /One user goal keeps one TaskSpace across your replies while that space\s+exists/i,
+    text,
+    /\*\*One goal, one space\.\*\*/,
     `${label} must keep one TaskSpace per user goal`,
   );
   assert.match(
-    skill,
-    /continues in that goal's\s+space if it still exists, whatever state your last reply left it in/i,
+    text,
+    /is a follow-up to that goal: find its space by name and continue there if it still exists, whatever state it was left in/,
     `${label} must resume the existing TaskSpace across rounds`,
   );
   assert.match(
-    skill,
-    /Claim any other user-owned or inactive space only when the user explicitly\s+asks/i,
+    text,
+    /another space that belongs to the user or whose task has ended\.\*\* Claim it only when the user explicitly asks/,
     `${label} must not implicitly claim a user-owned TaskSpace`,
   );
   assert.match(
-    skill,
-    /Stop when the user takes control[\s\S]*Do not\s+retry or route around the stop/i,
+    text,
+    /\*\*Stop when the user takes over\.\*\*.*?stop; do not retry or work around it/,
     `${label} must stop when the user takes control`,
   );
   assert.match(
-    skill,
-    /After the user confirms, resume the\s+same space:[\s\S]*takeOverTaskSpace\(7\)/i,
+    text,
+    /After the user confirms it is done, resume the same space:.*?takeOverTaskSpace\("trip"\)/,
     `${label} must wait for user confirmation before resuming a handoff`,
   );
   assert.match(
-    skill,
+    text,
     /task\.finish\(\{ keep: \[\] \}\)/,
     `${label} must document cleanup`,
   );
   assert.match(
-    skill,
-    /End each reply's browser work with one `finish\(\)` in a separate last script,[\s\S]*?wait for it\s+before you report/i,
+    text,
+    /Wait for `finish\(\)` to complete before reporting to the user/,
     `${label} must wait for cleanup before reporting completion`,
   );
   assert.match(
-    skill,
-    /does not verify the resulting application state/i,
-    `${label} must distinguish action receipts from verified outcomes`,
+    text,
+    /When you need to wait for a page change or late-loading content, wait on a condition you know:\s+`waitForURL\(\)` for a URL change/,
+    `${label} must tell the agent to wait for the outcome of an action`,
   );
 }
 
@@ -159,11 +162,18 @@ test("versioned guide restores v2 Pages across script rounds", () => {
   const skill = readRequiredFile(guidePath);
 
   assert.match(
-    skill,
-    /Every invocation starts a new Node\.js process[\s\S]*Page labels\s+persist; JavaScript variables do not/i,
+    skill.replace(/\s+/g, " "),
+    /JavaScript variables are lost between rounds, but the space, its tabs, and Page labels remain/,
   );
-  assert.match(skill, /await taskSpace\(SPACE_ID\);[\s\S]*task\.adopt\(/);
-  assert.match(skill, /After the page changes, take a new snapshot/);
+  assert.match(
+    skill,
+    /await useTaskSpace\("trip"\);\s+const page = task\.page\("p1"\);/,
+  );
+  assert.doesNotMatch(skill, /task\.adopt\(|task\.release\(/);
+  assert.match(
+    skill.replace(/\s+/g, " "),
+    /After the page changes, take a new snapshot/,
+  );
   assert.doesNotMatch(
     skill,
     /switchTaskSpace|completeTaskSpace|closeTaskSpace/,
