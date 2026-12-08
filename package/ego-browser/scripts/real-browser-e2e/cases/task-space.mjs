@@ -104,9 +104,17 @@ export function taskSpaceCase() {
     );
     await completeTaskSpace(handedOffSpaceId, { keep: false });
 
-    const closeTask = await taskSpace(taskName + " v2 close through finish");
+    const closeSpaceName = taskName + " v2 close through finish";
+    const closeTask = await createTaskSpace(closeSpaceName);
     const closeSpaceId = closeTask.spaceId;
-    const closeReceipt = await closeTask.finish({ keep: [] });
+    const reopenedTask = await useTaskSpace(closeSpaceName);
+    assertEqual(reopenedTask.spaceId, closeSpaceId, "useTaskSpace returns the existing created space");
+    await assertRejects(
+      () => createTaskSpace(closeSpaceName),
+      "already exists",
+      "createTaskSpace rejects an existing task space name"
+    );
+    const closeReceipt = await reopenedTask.finish({ keep: [] });
     assertEqual(closeReceipt.spaceId, closeSpaceId, "close receipt identifies its space");
     assertEqual(closeReceipt.closedSpace, true, "empty keep reports that the whole space closed");
     assertEqual(closeReceipt.keptManagedLabels.length, 0, "closed-space receipt reports no retained managed Pages");
@@ -119,6 +127,11 @@ export function taskSpaceCase() {
     assert(
       !(await listTaskSpaces()).some((space) => space.id === closeSpaceId),
       "task.finish with no retained Pages removes the v2 task space"
+    );
+    await assertRejects(
+      () => useTaskSpace(closeSpaceName),
+      "was not found",
+      "useTaskSpace rejects a closed task space instead of recreating it"
     );
 
     const finishTask = await taskSpace(taskName + " v2 finish");

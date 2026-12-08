@@ -206,3 +206,25 @@ test("action targeting chooses a real inline fragment instead of the bounding-bo
 
   assert.deepEqual(actionPointForElement(target), { x: 740, y: 110 });
 });
+
+test("elementLayoutDiagnostics rounds rect and viewport dimensions", () => {
+  const { elementLayoutDiagnostics } = Function(`
+    ${SCROLL_TARGET_HELPERS}
+    return { elementLayoutDiagnostics };
+  `)();
+
+  assert.deepEqual(
+    elementLayoutDiagnostics(
+      { x: 12.4, y: 840.7, width: 119.6, height: 35.2 },
+      { innerWidth: 1280, innerHeight: 720 },
+    ),
+    {
+      rect: { x: 12, y: 841, width: 120, height: 35 },
+      viewport: { width: 1280, height: 720 },
+    },
+  );
+  assert.equal(
+    elementLayoutDiagnostics(null, { innerWidth: 800, innerHeight: 600 }),
+    null,
+  );
+});

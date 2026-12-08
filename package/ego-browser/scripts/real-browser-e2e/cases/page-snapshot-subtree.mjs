@@ -47,10 +47,67 @@ export function pageSnapshotSubtreeCase() {
       "non-subtree scopes reject root"
     );
     await assertRejects(
-      () => page.snapshot({ scope: "subtree", root: "css:#click-button" }),
-      "root must be a snapshot ref",
-      "subtree rejects selectors as roots"
+      () => page.snapshot({ scope: "subtree", root: "   " }),
+      "non-empty snapshot ref or locator",
+      "subtree rejects a whitespace-only root"
     );
+
+    const cssSubtree = await page.snapshot({
+      scope: "subtree",
+      root: "loc=css:#click-button",
+    });
+    assertIncludes(
+      cssSubtree,
+      "Increment counter",
+      "subtree accepts a unique loc=css root"
+    );
+    assert(
+      !cssSubtree.includes("Helper e2e fixture"),
+      "loc=css subtree excludes page siblings"
+    );
+
+    await page.evaluate(() => {
+      const dialog = document.createElement("div");
+      dialog.setAttribute("role", "dialog");
+      dialog.className = "probe-dialog";
+      dialog.innerHTML = "<p>Dialog body</p><button>Close probe</button>";
+      document.body.appendChild(dialog);
+    });
+    const roleSubtree = await page.snapshot({
+      scope: "subtree",
+      root: "loc=role:dialog",
+    });
+    assertIncludes(
+      roleSubtree,
+      "Dialog body",
+      "subtree accepts a bare loc=role container root"
+    );
+    assertIncludes(
+      roleSubtree,
+      "Close probe",
+      "bare loc=role subtree includes descendant controls"
+    );
+    assert(
+      !roleSubtree.includes("Helper e2e fixture"),
+      "bare loc=role subtree excludes page siblings"
+    );
+
+    const rawCssSubtree = await page.snapshot({
+      scope: "subtree",
+      root: '[role="dialog"]',
+    });
+    assertIncludes(
+      rawCssSubtree,
+      "Dialog body",
+      "subtree accepts a unique raw CSS selector root"
+    );
+
+    await assertRejects(
+      () => page.snapshot({ scope: "subtree", root: "loc=role:button" }),
+      "matched",
+      "subtree rejects an ambiguous locator root"
+    );
+
     await page.goto(baseUrl + "/nav-target");
     await assertRejects(
       () => page.snapshot({ scope: "subtree", root }),

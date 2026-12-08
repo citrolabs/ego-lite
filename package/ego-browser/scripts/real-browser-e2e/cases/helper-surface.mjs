@@ -5,6 +5,8 @@ export function helperSurfaceCase() {
       "listTaskSpaces",
       "switchTaskSpace",
       "newTaskSpace",
+      "createTaskSpace",
+      "useTaskSpace",
       "taskSpace",
       "useOrCreateTaskSpace",
       "claimTaskSpace",
@@ -55,11 +57,19 @@ export function helperSurfaceCase() {
     }
     assertEqual(typeof globalThis.newTab, "undefined", "internal newTab is not exposed");
     const defaultHelp = help();
+    assertIncludes(defaultHelp, "createTaskSpace", "default help presents createTaskSpace");
+    assertIncludes(defaultHelp, "useTaskSpace", "default help presents useTaskSpace");
+    assert(!defaultHelp.includes("await taskSpace("), "default help hides deprecated taskSpace");
     assertIncludes(defaultHelp, "TaskSpace.newPage", "default help presents the v2 object API");
     assertIncludes(defaultHelp, "TaskSpace.pages", "default help presents managed Pages");
     assertIncludes(defaultHelp, "TaskSpace.tabs", "default help presents tab inventory");
     assertIncludes(defaultHelp, "profiles", "default help presents browser profile selection");
     assertIncludes(defaultHelp, "Page.waitForTimeout", "default help presents fixed waits");
+    assertIncludes(
+      help("taskSpace"),
+      "Deprecated",
+      "explicit help(taskSpace) documents its deprecation"
+    );
     assertIncludes(
       help("TaskSpace.listPages"),
       "Unknown helper",

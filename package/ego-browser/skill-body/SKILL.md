@@ -34,9 +34,9 @@ date: "2026-11-29"
 - **Do not close the user's Pages.** A Page marked `(user)` in the last line of
   output (`openedBy: "unknown"`) belongs to the user; you may operate it, but
   close it only when the user asks.
-- **When the goal is done, call `task.finish({ keep: [] })` in a new round.** Do
-  not ask whether to keep Pages, and do not call it when you stopped because the
-  user took over or an error occurred. See "Finishing when done".
+- **Every time a goal is done, call `task.finish({ keep: [] })` in a new
+  round.** Do not ask whether to keep Pages, and do not call it when you stopped
+  because the user took over or an error occurred. See "Finishing when done".
 - **Before clearing cookies, cache, or storage, read
   `references/clearing-state.md`** in the ego-browser Skill directory; some
   clearing operations affect the whole browser profile.
@@ -56,7 +56,7 @@ shell.
 
 ```bash
 ego-browser nodejs <<'EOF'
-const task = await taskSpace("inspect example page");
+const task = await createTaskSpace("inspect example page");
 const page = task.page("p1");
 await page.goto("https://example.com");
 
@@ -64,15 +64,15 @@ console.log(await page.snapshot());
 EOF
 ```
 
-`taskSpace()` gets the space, and a new space comes with Page `p1`; navigate
-that Page instead of opening another.
+`createTaskSpace()` creates the space with Page `p1`; navigate that Page instead
+of opening another.
 
-When the output shows the goal is done, start a new round, get the space by the
+When the output shows the goal is done, start a new round, open the space by the
 same name, and finish it:
 
 ```bash
 ego-browser nodejs <<'EOF'
-const task = await taskSpace("inspect example page");
+const task = await useTaskSpace("inspect example page");
 await task.finish({ keep: [] });
 EOF
 ```
@@ -117,17 +117,19 @@ in the current conversation.
 ### Later rounds
 
 JavaScript variables are lost between rounds, but the space, its tabs, and Page
-labels remain. Later rounds must use the exact name the space was created with,
-or they create a duplicate. This example assumes the space is named `"trip"` and
-the previous round's snapshot showed a sign-in form:
+labels remain. Later rounds call `useTaskSpace()` with the exact name the space
+was created with. This example assumes the space is named `"trip"` and the
+previous round's snapshot showed a sign-in form:
 
 ```js
-const task = await taskSpace("trip");
+const task = await useTaskSpace("trip");
 const page = task.page("p1");
 
 await page.fill("@21", "user@example.com");
 await page.click("loc=role:button[name='Sign in']");
-await page.waitForSelector("loc=css:#account-home", { state: "visible" });
+await page.waitForSelector("loc=role:button[name='Sign in']", {
+  state: "hidden",
+});
 console.log(await page.snapshot());
 ```
 
@@ -167,21 +169,21 @@ the original Page, check this one first.
 ### When the user sends a new message
 
 After a new user message, the first script chooses the space. A message
-unrelated to any earlier goal is a new goal: call `taskSpace()` with a new name.
-A message related to an earlier goal, including one that builds on its result,
-is a follow-up to that goal: find its space by name and continue there if it
-still exists, whatever state it was left in:
+unrelated to any earlier goal is a new goal: call `createTaskSpace()` with a new
+name. A message related to an earlier goal, including one that builds on its
+result, is a follow-up to that goal: find its space by name and continue there
+if it still exists, whatever state it was left in:
 
 ```js
 const NAME = "trip"; // the earlier goal's space name
 const entry = (await listTaskSpaces()).find((s) => s.name === NAME);
 const task = !entry
-  ? await taskSpace(NAME) // the earlier space was closed; create a new one
+  ? await createTaskSpace(NAME) // the earlier space was closed; create a new one
   : entry.ownership === "user"
     ? await claimTaskSpace(NAME) // you finished it and kept Pages
     : entry.ownership === "agentDelegatedToUser"
       ? await takeOverTaskSpace(NAME) // the user has control
-      : await taskSpace(NAME); // still under your control
+      : await useTaskSpace(NAME); // still under your control
 console.log(await task.tabs());
 ```
 
@@ -194,14 +196,14 @@ page changes, take a new snapshot and use the refs from it.
 
 Element actions accept these target forms:
 
-| Form                | Use                         |
-| ------------------- | --------------------------- |
-| `@21`, `ref=21`     | Ref from a snapshot         |
-| `text=...`          | Page text                   |
-| `loc=css:`, raw CSS | CSS selector                |
-| `loc=role:`         | Accessibility role and name |
-| `loc=href:`         | Link address                |
-| `xpath=...`         | XPath                       |
+| Form                | Use                                |
+| ------------------- | ---------------------------------- |
+| `@21`, `ref=21`     | Ref from a snapshot                |
+| `text=...`          | Page text                          |
+| `loc=css:`, raw CSS | CSS selector                       |
+| `loc=role:`         | Accessibility role (optional name) |
+| `loc=href:`         | Link address                       |
+| `xpath=...`         | XPath                              |
 
 Snapshot node names are accessibility roles and work directly in `loc=role:`.
 Use a ref for the current action, and `loc=...` to find the element again later.
@@ -218,15 +220,16 @@ Use the refs from that snapshot to act inside the iframe.
 
 ### Waiting for the result
 
-Wait for the expected result: `waitForURL()` for a URL change,
-`waitForSelector()` for an element appearing or disappearing, and
-`waitForFunction()` for any other condition, checked in the page. Do not use
-`waitForTimeout()` in their place, or after `goto()`, which has already waited
-for the page's `load` event. All time parameters are in milliseconds.
+`goto()` already waits for the page's `load` event, so do not wait after it.
+When you need to wait for a page change or late-loading content, wait on a
+condition you know: `waitForURL()` for a URL change, `waitForSelector()` for an
+element appearing or disappearing, or `waitForFunction()` for any other page
+state. All time parameters are in milliseconds.
 
-`snapshot()` does not wait for the page to settle, and element actions stop
-waiting for a missing target once the page is idle; when the content you expect
-may show up late, wait for it with `waitForSelector()` first.
+Do not use `waitForTimeout()`, and do not guess selectors or URLs inside
+`waitForSelector()` or `waitForURL()`. If the next state is unknown, wait for a
+known element to disappear (`state: "hidden"`), use `waitForFunction()`, or
+inspect the page with `snapshot()` in the same round.
 
 `waitForFunction()` takes a function, an argument, and options; with no
 argument, pass `undefined` before the options. It returns `true`, not the
@@ -284,10 +287,12 @@ is shown next to the Agent cursor.
 
 ### Using several Pages
 
-The last line of output lists the open Pages. To open a new URL, call `goto()`
-on one of your own Pages that you are done with; this saves memory. For parallel
-work, create blank Pages with `await task.newPage()` and navigate them, and try
-to keep at most five open.
+The last line of output lists the open Pages. **When moving to another URL,
+reuse one of your own Pages that you have already read or used with `goto()`
+instead of opening a new one**; extra open tabs consume memory. Open extra Pages
+with `await task.newPage()` only for parallel work across multiple URLs (such as
+with `Promise.all`). Keep at most five Pages open at once, and close extra Pages
+with `await page.close()` as soon as you are done.
 
 `await task.pages()` returns the Pages in the space; `await task.tabs()` lists
 every tab as `{ label?, page, targetId, title, url, active, openedBy }`.
@@ -318,7 +323,7 @@ come back. To claim other spaces, see "Space names and resuming".
 Wait for `finish()` to complete before reporting to the user:
 
 ```js
-const task = await taskSpace("trip");
+const task = await useTaskSpace("trip");
 // Default: close your Pages, including ones kept earlier.
 await task.finish({ keep: [] });
 
@@ -357,8 +362,8 @@ popups that opened immediately as `{ label, targetId }` entries. Get the Page
 with `task.page(receipt.popups[0].label)` and continue there; when the
 destination matters, also wait for the URL.
 
-Synchronous JavaScript dialogs appear in `receipt.dialog` or `page.info()`.
-Accept or dismiss the dialog before continuing:
+Synchronous JavaScript dialogs appear in `receipt.dialog`. Accept or dismiss the
+dialog before running further commands on that Page:
 
 ```js
 await page.acceptDialog("prompt response");
@@ -546,7 +551,7 @@ await page.cdp("Browser.setPermission", {
 
 ### Space names and resuming
 
-- **The name is already in use.** When `taskSpace(name)` fails with
+- **The name is already in use.** When `createTaskSpace(name)` fails with
   `EGO_TASK_SPACE_NAME_IN_USE`: if you finished that space earlier for the
   current goal and kept Pages in it, claim it as in "When the user sends a new
   message"; otherwise follow the error.
@@ -574,10 +579,11 @@ const userPage = task.userPage();
   whitespace, ignores case, and matches substrings; `text="Save changes"` is
   case-sensitive and exact.
 - **Only part of Playwright's selector syntax works.** Supported: `css=...`; a
-  trailing `:has-text("...")` or `:text-is("...")`; `>> nth=N` after a CSS,
-  text, or href selector (`N` is `-1` or a non-negative integer); and
-  `loc=role:...[name*="..."]`, which matches part of the accessible name. No
-  other Playwright selector syntax is supported.
+  trailing `:has-text("...")` or `:text-is("...")`; `>> nth=N` after a role,
+  CSS, text, or href selector (`N` is `-1` or a non-negative integer); and
+  `loc=role:<role>` (with optional `[name="..."]` or `[name*="..."]`, which
+  matches part of the accessible name). No other Playwright selector syntax is
+  supported.
 - **A selector matches both a top-level element and one inside an iframe.** It
   picks the top-level one; use refs from a subtree snapshot to act inside the
   iframe.
