@@ -65,6 +65,7 @@ src/
     files.ts             uploadFile
   http.ts                serverFetch, browserFetch
   cdp-eval.ts            cdp() and js() raw eval
+  daemon/                ego-run: persistent REPL sessions (POC, docs/ego-run-daemon.md)
 scripts/
   build.mjs              esbuild bundling
 ```

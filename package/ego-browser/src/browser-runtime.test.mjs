@@ -1508,6 +1508,62 @@ test("a user-control CDP failure probes the native permission reason before reje
   }
 });
 
+test("a program command refused while a cleanup-started probe runs still records the hard stop", async () => {
+  const { runQuietly } = await import("../dist/src/quiet-context.js");
+  const sink = await import("../dist/src/output-sink.js");
+  const previous = globalThis.ego;
+  let answerProbe;
+  const runtime = {
+    setAgentTaskState() {
+      return new Promise((resolve) => {
+        answerProbe = () =>
+          resolve({
+            error: "microphone",
+            error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+          });
+      });
+    },
+    sendCDPMessage() {
+      queueMicrotask(() => {
+        runtime.onSendCDPMessageError(
+          "The task is under user control.",
+          "EGO_TASK_SPACE_USER_IN_CONTROL",
+        );
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  sink.resetSink();
+  try {
+    // Teardown of the previous program is refused first and starts the probe.
+    const cleanup = runQuietly(() =>
+      browserCdp("Browser.getVersion", {}, undefined, 1000),
+    ).catch((error) => error);
+    await new Promise((resolve) => setImmediate(resolve));
+    // The next program's command is refused while that probe is running.
+    const command = browserCdp("Browser.getVersion", {}, undefined, 1000).catch(
+      (error) => error,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    answerProbe();
+    assert.equal((await cleanup).error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+    assert.equal((await command).error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+    sink.bufferOutput("business output\n");
+    const chunks = [];
+    assert.equal(
+      sink.flushRound({ write: (chunk) => chunks.push(chunk) }, false),
+      true,
+      "the program was hard-stopped",
+    );
+    assert.doesNotMatch(chunks.join(""), /business output/);
+  } finally {
+    sink.resetSink();
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 test("concurrent user-control CDP failures share one permission probe", async () => {
   const previous = globalThis.ego;
   let probes = 0;
@@ -2503,5 +2559,62 @@ test("the runtime response timeout defaults to 15 s and honors a test override",
     if (previous === undefined)
       delete process.env.EGO_BROWSER_RESPONSE_TIMEOUT_MS;
     else process.env.EGO_BROWSER_RESPONSE_TIMEOUT_MS = previous;
+  }
+});
+
+test("an activation outside the Page model advances the foreground epoch", async () => {
+  const runtime = await import("../dist/src/browser-runtime.js");
+  const before = runtime.foregroundEpoch();
+  runtime.noteForegroundChange();
+  assert.equal(runtime.foregroundEpoch(), before + 1);
+});
+
+test("frame discovery is cached until a frame event, including a navigation start", async () => {
+  const previous = globalThis.ego;
+  let frameTreeReads = 0;
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      let result = {};
+      if (request.method === "Target.getTargets") {
+        result = { targetInfos: [{ targetId: "page-main", type: "page" }] };
+      } else if (request.method === "Page.getFrameTree") {
+        frameTreeReads += 1;
+        result = { frameTree: { frame: { id: "page-main" } } };
+      } else if (request.method === "Target.attachToTarget") {
+        result = { sessionId: `session:${request.params.targetId}` };
+      }
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+
+  try {
+    await ensureFrameSessions("page-main");
+    assert.equal(frameTreeReads, 1);
+    await ensureFrameSessions("page-main");
+    assert.equal(
+      frameTreeReads,
+      1,
+      "no target or frame event since the last discovery: answered from the cache",
+    );
+    // A main-frame navigation that has started but not committed suspends every
+    // renderer command. The cache must not hide that from the next discovery,
+    // whose Page.getFrameTree timeout is what names the unresponsive Page.
+    runtime.onCDPMessage(
+      JSON.stringify({
+        method: "Page.frameStartedLoading",
+        sessionId: "session:page-main",
+        params: { frameId: "page-main" },
+      }),
+    );
+    await ensureFrameSessions("page-main");
+    assert.equal(frameTreeReads, 2, "a navigation start invalidates the cache");
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
   }
 });
