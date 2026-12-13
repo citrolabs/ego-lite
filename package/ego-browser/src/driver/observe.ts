@@ -15,7 +15,6 @@ import {
 import { invokeEgo } from "../ego-errors.js";
 import { resolveElementCenter } from "../element-resolver.js";
 import { resolveInPageFrames } from "./element-ops.js";
-import { compactSnapshotResult } from "../snapshot-result.js";
 import {
   browserRefMap,
   ensureRefMapForRef,
@@ -56,11 +55,27 @@ export async function drainEvents() {
   return drainBrowserEvents(sessionId);
 }
 
+export async function captureSnapshot(
+  options: SnapshotOptions = {},
+  page?: { targetId: string },
+) {
+  const request = page
+    ? {
+        ...options,
+        ...page,
+        deferRefText: true,
+        ...(options.scope === "only_within_viewport"
+          ? { includeViewportHint: true }
+          : {}),
+      }
+    : options;
+  return invokeEgo("snapshot", () => browserEgo().snapshot(request));
+}
+
 export async function snapshot(options: SnapshotOptions = {}) {
-  const result: any = await invokeEgo("snapshot", () =>
-    browserEgo().snapshot(options),
-  );
-  compactSnapshotResult(result);
+  const result = await captureSnapshot(options);
+  // Only v1 publishes native ids. A Page subtree can reuse those ids for
+  // unrelated nodes before its own registry assigns the public refs.
   browserSnapshotRefsToRefMap(browserRefMap, result.refs || []);
   return result;
 }

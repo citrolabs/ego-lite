@@ -91,6 +91,59 @@ export function pageFillCodeEditorCase() {
       state = await editorState();
       assertEqual(state.text, next, "fill replaces the code in an activated editor");
       assertEqual(state.inserts, 1, "an activated editor needs no retry");
+
+      // An editable child can share its parent's focus while a different
+      // editor owns the insertion point. No trial keystroke may escape.
+      await page.evaluate(() => {
+        document.body.innerHTML =
+          '<article contenteditable><div contenteditable id="body">Draft</div></article>' +
+          '<div contenteditable id="reply">Reply</div>';
+        document.querySelector("#reply").focus();
+      });
+      const replyText = () => page.evaluate(() => document.querySelector("#reply").textContent);
+      await page.focus("#body").then(async () => {
+        assert(await page.evaluate(() => document.querySelector("#body").contains(getSelection().focusNode)),
+          "focus on an outer host must not claim success for another block");
+      }, () => {});
+      await page.focus("#reply");
+      await page.fill("#body", "Extra", { clearFirst: false }).catch(() => {});
+      assertEqual(await replyText(), "Reply", "append never leaks to a sibling");
+      await page.fill("#body", "Replaced");
+      assertEqual(await page.evaluate(() => document.querySelector("#body").textContent),
+        "Replaced", "a range inside a nested target remains writable");
+      assertEqual(await replyText(), "Reply", "sibling unchanged after replacement");
+      await page.fill("#reply", "Intentional");
+      assertEqual(await replyText(), "Intentional", "explicitly targeting a reply still works");
+
+      // Upward resolution still works, bounded by the requested cell.
+      await page.evaluate(() => {
+        document.body.innerHTML =
+          '<div contenteditable id="ordinary"><b id="leaf">Old</b> body</div>' +
+          '<article contenteditable><table><tr>' +
+          '<td id="cell"><b id="bold">Old</b> value</td>' +
+          '<td id="locked" contenteditable="false">Fixed</td>' +
+          '<td id="single"><input value="One"></td>' +
+          '<td id="multiple"><input value="A"><input value="B"></td>' +
+          '</tr></table></article>';
+      });
+      await page.fill("#leaf", "New body");
+      assertEqual(await page.evaluate(() => document.querySelector("#ordinary").textContent),
+        "New body", "a formatting child still resolves to the editor");
+      await page.fill("#bold", "New cell");
+      assertEqual(await page.evaluate(() => document.querySelector("#cell")?.textContent),
+        "New cell", "a formatting child in a cell resolves to that cell");
+      await page.fill("#single", "Two");
+      assertEqual(await page.evaluate(() => document.querySelector("#single input")?.value),
+        "Two", "a single embedded field remains usable");
+      for (const selector of ["#locked", "#multiple"]) {
+        const refused = await page.fill(selector, "Unexpected", { timeout: 1200 })
+          .then(() => false, (error) => /editable|fillable|read.only/i.test(error.message));
+        assert(refused, "read-only or ambiguous target cannot replace the table");
+      }
+      assertEqual(await page.evaluate(() => document.querySelector("#locked")?.textContent),
+        "Fixed", "locked cell and table remain present");
+      assertEqual(await page.evaluate(() => [...document.querySelectorAll("td input")].map(i => i.value).join()),
+        "Two,A,B", "neighbor fields were preserved");
     } finally {
       await page.close();
     }

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  chmod,
   mkdtemp,
   readFile,
   readdir,
@@ -101,6 +102,10 @@ test("Page ref state survives a process restart but not a browser restart or Pag
       browserInstanceId: "browser-a",
     });
     assert.deepEqual((await resumed.getPage(7, "p1")).refs, refs);
+    const copy = await resumed.read(7);
+    copy.pages.p1.refs.refs[0].active = false;
+    copy.pages.p1.refs.nextRef = 1;
+    assert.deepEqual((await resumed.read(7)).pages.p1.refs, refs);
     const restarted = new PageLedgerStore({
       rootDir,
       browserInstanceId: "browser-b",
@@ -411,6 +416,225 @@ test("a superseded version held open by another process is left behind and ignor
   });
 });
 
+test("reconcile returns private mutable data even after writing a new version", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.addPage(5, "target-a");
+    await store.setPageRefs(5, "p1", {
+      nextRef: 2,
+      refs: [{ refId: "1", backendNodeId: 42, active: true }],
+    });
+    const before = await store.read(5, "snapshot");
+    const result = await store.reconcile(5, ["target-a", "target-b"], {
+      assignLabels: true,
+    });
+    const after = await store.read(5, "snapshot");
+    assert.deepEqual(result, after);
+    result.usedLabels.pop();
+    delete result.pages.p2;
+    result.pages.p1.refs.refs[0].active = false;
+    assert.deepEqual(before.usedLabels, ["p1"]);
+    assert.deepEqual(after.usedLabels, ["p1", "p2"]);
+    assert.equal(after.pages.p2.targetId, "target-b");
+    assert.equal(after.pages.p1.refs.refs[0].active, true);
+    assert.deepEqual(await store.read(5), after);
+  });
+});
+
+test("guarded ref writes freeze their export before yielding and keep old ledgers readable", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.addPage(5, "page-a");
+    const path = join(rootDir, "space-5.1.json");
+    const old = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify(old, null, 2));
+    const page = await store.getPage(5, "p1", "snapshot");
+    const exported = {
+      nextRef: 2,
+      refs: [{ refId: "1", backendNodeId: 31, active: true }],
+    };
+    const saving = store.setPageRefs(5, "p1", exported, page);
+    assert.throws(() => (exported.refs[0].backendNodeId = 18), TypeError);
+    assert.throws(() => exported.refs.pop(), TypeError);
+    assert.throws(() => (exported.nextRef = 1), TypeError);
+    await saving;
+    const fresh = new PageLedgerStore({ rootDir });
+    assert.deepEqual((await fresh.getPage(5, "p1")).refs, exported);
+    const copy = structuredClone(exported);
+    await fresh.setPageRefs(5, "p1", copy);
+    copy.refs[0].backendNodeId = 44;
+    assert.deepEqual((await store.getPage(5, "p1")).refs, exported);
+  });
+});
+
+test("guarded ref writes cannot publish over a version still being written", async () => {
+  await withTempLedger(async (rootDir) => {
+    const reader = new PageLedgerStore({ rootDir });
+    await reader.addPage(5, "target-a");
+    const original = await reader.getPage(5, "p1", "snapshot");
+    const next = join(rootDir, "space-5.2.json");
+    const pending = await reader.read(5);
+    const state = (backendNodeId) => ({
+      nextRef: 2,
+      refs: [{ refId: "1", active: true, backendNodeId }],
+    });
+    // A writer has reserved version 2 and has not finished its JSON yet.
+    await writeFile(next, '{"spaceId":5,');
+    assert.deepEqual(await reader.getPage(5, "p1"), original);
+    await assert.rejects(
+      reader.setPageRefs(5, "p1", state(42), original),
+      /Page refs changed/,
+    );
+    assert.equal(await readFile(next, "utf8"), '{"spaceId":5,');
+    pending.pages.p1.refs = state(99);
+    await writeFile(next, JSON.stringify(pending));
+    const current = await reader.getPage(5, "p1", "snapshot");
+    assert.deepEqual(current.refs, state(99));
+    await reader.setPageRefs(5, "p1", state(99), current);
+    assert.deepEqual((await reader.getPage(5, "p1")).refs, state(99));
+  });
+});
+
+test("concurrent ref writers cannot reuse a public id for different nodes", async () => {
+  await withTempLedger(async (rootDir) => {
+    const a = new PageLedgerStore({ rootDir });
+    const b = new PageLedgerStore({ rootDir });
+    await a.addPage(5, "page-a");
+    const initial = await Promise.all(
+      [a, b].map((store) => store.getPage(5, "p1", "snapshot")),
+    );
+    const results = await Promise.allSettled(
+      [a, b].map((store, i) =>
+        store.setPageRefs(
+          5,
+          "p1",
+          {
+            nextRef: 2,
+            refs: [{ refId: "1", active: true, backendNodeId: i + 45 }],
+          },
+          initial[i],
+        ),
+      ),
+    );
+    const failed = results.filter((r) => r.status === "rejected");
+    assert.equal(failed.length, 1);
+    assert.match(failed[0].reason.message, /Page refs changed/);
+    const winner = results.findIndex((r) => r.status === "fulfilled");
+    assert.equal(
+      (await b.getPage(5, "p1")).refs.refs[0].backendNodeId,
+      winner + 45,
+    );
+    assert.ok(initial.every((item) => item.refs === undefined));
+  });
+});
+
+test("ref writes isolate pages and reject a replaced Page or retired mapping", async () => {
+  await withTempLedger(async (rootDir) => {
+    const a = new PageLedgerStore({ rootDir });
+    const b = new PageLedgerStore({ rootDir });
+    await a.addPage(5, "page-a");
+    await a.addPage(5, "page-b");
+    const initial = {
+      nextRef: 2,
+      refs: [
+        { refId: "1", active: true, backendNodeId: 14, rowContext: "order" },
+      ],
+    };
+    await a.setPageRefs(5, "p1", initial);
+    const basis = await a.getPage(5, "p1", "snapshot");
+    const second = await b.getPage(5, "p2", "snapshot");
+    const next = {
+      nextRef: 3,
+      refs: [...initial.refs, { refId: "2", active: true, backendNodeId: 17 }],
+    };
+    await Promise.all([
+      a.setPageRefs(5, "p1", next, basis),
+      b.setPageRefs(5, "p2", initial, second),
+    ]);
+    assert.deepEqual((await a.getPage(5, "p1")).refs, next);
+    assert.deepEqual((await a.getPage(5, "p2")).refs, initial);
+    assert.deepEqual(basis.refs, initial);
+    assert.equal(second.refs, undefined);
+    const published = await a.getPage(5, "p1", "snapshot");
+    const retired = structuredClone(next);
+    retired.refs[0].active = false;
+    retired.refs[0].rowRetired = true;
+    await b.setPageRefs(5, "p1", retired);
+    await assert.rejects(
+      a.setPageRefs(5, "p1", next, published),
+      /Page refs changed/,
+    );
+    assert.deepEqual((await a.getPage(5, "p1")).refs, retired);
+    assert.deepEqual(published.refs, next);
+    await b.initializeCreatedSpace(5, "other-page");
+    await assert.rejects(
+      a.setPageRefs(5, "p1", next, { ...basis, refs: undefined }),
+      /Page refs changed/,
+    );
+    assert.equal((await a.getPage(5, "p1")).refs, undefined);
+  });
+});
+
+test("snapshot readers reuse one immutable version and notice replacement, including sequence reuse", async () => {
+  await withTempLedger(async (rootDir) => {
+    const reader = new PageLedgerStore({ rootDir });
+    const writer = new PageLedgerStore({ rootDir });
+    const latest = () => reader.read(5, "snapshot");
+    await writer.addPage(5, "target-a");
+    const initial = await latest();
+    assert.equal(await latest(), initial);
+    await writer.discard(5);
+    await writer.addPage(5, "target-b");
+    assert.equal((await latest()).pages.p1.targetId, "target-b");
+    const refs = {
+      nextRef: 2,
+      refs: [{ refId: "1", backendNodeId: 42, active: true }],
+    };
+    await writer.setPageRefs(5, "p1", refs);
+    const version = await latest();
+    const page = await reader.getPage(5, "p1", "snapshot");
+    assert.equal(page.refs, version.pages.p1.refs);
+    assert.throws(() => (page.refs.refs[0].active = false), TypeError);
+    assert.throws(() => version.usedLabels.pop(), TypeError);
+    const ordinary = await reader.getPage(5, "p1");
+    ordinary.refs.refs[0].active = false;
+    assert.deepEqual((await latest()).pages.p1.refs, refs);
+    const next = join(rootDir, "space-5.3.json");
+    await writeFile(next, "{");
+    assert.equal(await latest(), version);
+    const updated = await writer.read(5);
+    updated.pages.p1.refs.refs[0].active = false;
+    await writeFile(next, JSON.stringify(updated));
+    assert.equal((await latest()).pages.p1.refs.refs[0].active, false);
+    await writer.closePage(5, "p1");
+    await assert.rejects(reader.getPage(5, "p1", "snapshot"), /closed/);
+    await writer.discard(5);
+    assert.deepEqual((await latest()).pages, {});
+  });
+});
+
+test(
+  "a cached snapshot still reopens its file and reports a denied read",
+  {
+    skip: process.platform === "win32" || process.getuid?.() === 0,
+  },
+  async () => {
+    await withTempLedger(async (rootDir) => {
+      const store = new PageLedgerStore({ rootDir, sleep: async () => {} });
+      await store.addPage(5, "target");
+      const original = await store.read(5, "snapshot");
+      const path = join(rootDir, "space-5.1.json");
+      await chmod(path, 0);
+      try {
+        await assert.rejects(store.read(5, "snapshot"), /EACCES|EPERM/);
+      } finally {
+        await chmod(path, 0o600);
+      }
+      assert.deepEqual(await store.read(5, "snapshot"), original);
+    });
+  },
+);
+
 test("a version that is gone or still being written falls back to the previous one", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
@@ -446,6 +670,22 @@ function lockedStore(rootDir, locked, options = {}) {
   });
   return { store, sleeps };
 }
+
+test("snapshot readers do not read past an inaccessible current version", async () => {
+  await withTempLedger(async (rootDir) => {
+    const locked = {
+      path: undefined,
+      attempts: 0,
+      until: Infinity,
+      code: "EBUSY",
+    };
+    const { store } = lockedStore(rootDir, locked);
+    await store.addPage(5, "target-a");
+    await store.read(5, "snapshot");
+    locked.path = join(rootDir, "space-5.1.json");
+    await assert.rejects(store.read(5, "snapshot"), /EBUSY/);
+  });
+});
 
 test("a current version held open by another process is reported, never replaced", async () => {
   await withTempLedger(async (rootDir) => {
