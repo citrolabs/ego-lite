@@ -1,5 +1,6 @@
 import {
   mkdir,
+  open,
   readFile,
   readdir,
   rm,
@@ -10,6 +11,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runtimeStateDir } from "./env.js";
 import {
+  checkedPageRefState,
   validatePageRefState,
   type PageRefState,
 } from "./page-ref-registry.js";
@@ -30,6 +32,12 @@ export type PageLedgerEntry = {
 export type ManagedPage = PageLedgerEntry & {
   label: string;
 };
+
+function freezePageRefs(state: PageRefState): PageRefState {
+  for (const ref of state.refs) Object.freeze(ref);
+  Object.freeze(state.refs);
+  return Object.freeze(state);
+}
 
 export type PageLedger = {
   browserInstanceId?: string;
@@ -74,6 +82,8 @@ type PageLedgerStoreOptions = {
 
 const DEFAULT_STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_WRITE_CONFLICTS = 8;
+const REF_CONFLICT =
+  "Page refs changed during registration; take a new snapshot";
 const LEDGER_FILE_PATTERN = /^space-\d+(@[A-Za-z0-9_-]+)?(\.\d+)?\.json$/;
 
 /**
@@ -159,7 +169,8 @@ export class PageLedgerStore {
   readonly #staleAfterMs: number;
   readonly #now: () => number;
   readonly #remove: (path: string) => Promise<void>;
-  readonly #read: (path: string) => Promise<string>;
+  readonly #read?: (path: string) => Promise<string>;
+  #snapshot?: { version: string; ledger: PageLedger };
   readonly #sleep: (ms: number) => Promise<unknown>;
   #resolvedBrowserInstanceId?: Promise<string | undefined>;
   #cleanup?: Promise<void>;
@@ -173,17 +184,16 @@ export class PageLedgerStore {
         : options.staleAfterMs;
     this.#now = options.now || Date.now;
     this.#remove = options.remove || ((path) => rm(path, { force: true }));
-    this.#read = options.read || ((path) => readFile(path, "utf8"));
+    this.#read = options.read;
     this.#sleep = options.sleep || sleep;
     if (!Number.isFinite(this.#staleAfterMs) || this.#staleAfterMs < 0) {
       throw new TypeError("staleAfterMs must be a non-negative number");
     }
   }
 
-  async read(spaceId: number): Promise<PageLedger> {
+  async read(spaceId: number, mode?: "snapshot"): Promise<PageLedger> {
     assertSpaceId(spaceId);
-    const ledger = await this.#readCurrent(spaceId);
-    return cloneLedger(ledger);
+    return (await this.#load(spaceId, mode)).ledger;
   }
 
   /** Replace any stale state for a newly created space with its Agent-owned p1. */
@@ -216,6 +226,7 @@ export class PageLedgerStore {
    */
   async discard(spaceId: number): Promise<void> {
     assertSpaceId(spaceId);
+    if (this.#snapshot?.ledger.spaceId === spaceId) this.#snapshot = undefined;
     const browserInstanceId = await this.#currentBrowserInstanceId();
     await this.#removeAll(await this.#listVersions(spaceId, browserInstanceId));
   }
@@ -237,9 +248,13 @@ export class PageLedgerStore {
     });
   }
 
-  async getPage(spaceId: number, label: string): Promise<ManagedPage> {
+  async getPage(
+    spaceId: number,
+    label: string,
+    mode?: "snapshot",
+  ): Promise<ManagedPage> {
     assertLabel(label);
-    const ledger = await this.read(spaceId);
+    const ledger = await this.read(spaceId, mode);
     const entry = ledger.pages[label];
     if (entry) return { label, ...entry };
     if (ledger.releasedLabels.includes(label)) {
@@ -282,17 +297,37 @@ export class PageLedgerStore {
     return added!;
   }
 
+  /** A guarded write takes ownership of the registry's detached export. */
   async setPageRefs(
     spaceId: number,
     label: string,
     refs: PageRefState,
+    expected?: ManagedPage,
   ): Promise<void> {
     assertLabel(label);
-    await this.#update(spaceId, (ledger) => {
-      const page = ledger.pages[label];
-      if (!page) throw new Error(`page label not found: ${label}`);
-      page.refs = validatePageRefState(refs);
-    });
+    const next = expected
+      ? freezePageRefs(checkedPageRefState(refs))
+      : validatePageRefState(refs);
+    await this.#update(
+      spaceId,
+      (ledger) => {
+        const page = ledger.pages[label];
+        if (!page) throw new Error(`page label not found: ${label}`);
+        // A concurrent snapshot may already have assigned the same public id
+        // to another node. Check again on write conflicts, page by page.
+        if (
+          expected &&
+          (expected.targetId !== page.targetId ||
+            (expected.refs !== page.refs &&
+              JSON.stringify(expected.refs) !== JSON.stringify(page.refs)))
+        ) {
+          throw new Error(REF_CONFLICT);
+        }
+        ledger.pages[label] = { ...page, refs: next };
+      },
+      undefined,
+      expected ? "refs" : undefined,
+    );
   }
 
   async closePage(spaceId: number, label: string): Promise<ManagedPage> {
@@ -439,16 +474,23 @@ export class PageLedgerStore {
     spaceId: number,
     mutate: (ledger: PageLedger) => void,
     signal?: AbortSignal,
+    mode?: "refs",
   ): Promise<PageLedger> {
     assertSpaceId(spaceId);
     for (let conflicts = 0; ; conflicts++) {
-      const { ledger, files } = await this.#load(spaceId);
+      const { ledger: current, files } = await this.#load(spaceId, mode);
+      // A ref writer only replaces one page. It can reuse the immutable
+      // read used for registration without parsing all the other pages.
+      const ledger = mode
+        ? { ...current, pages: { ...current.pages } }
+        : current;
       // Loading may wait on a locked version; do not write once aborted.
       signal?.throwIfAborted();
       mutate(ledger);
       try {
         await this.#write(spaceId, ledger, files);
-        return cloneLedger(ledger);
+        // Only the private ref writer shares nested immutable records.
+        return ledger;
       } catch (error) {
         if (
           !(error instanceof LedgerWriteConflict) ||
@@ -460,20 +502,17 @@ export class PageLedgerStore {
     }
   }
 
-  async #readCurrent(spaceId: number): Promise<PageLedger> {
-    return (await this.#load(spaceId)).ledger;
-  }
-
   /**
    * The current ledger plus every version file it was chosen from. A version
    * held open by another process is retried with backoff, then reported.
    */
   async #load(
     spaceId: number,
+    mode?: "snapshot" | "refs",
   ): Promise<{ ledger: PageLedger; files: LedgerFile[] }> {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.#loadOnce(spaceId);
+        return await this.#loadOnce(spaceId, mode);
       } catch (error) {
         if (
           !(error instanceof LedgerLockedError) ||
@@ -490,19 +529,22 @@ export class PageLedgerStore {
 
   async #loadOnce(
     spaceId: number,
+    mode?: "snapshot" | "refs",
   ): Promise<{ ledger: PageLedger; files: LedgerFile[] }> {
     const browserInstanceId = await this.#currentBrowserInstanceId();
     await this.#cleanupExpiredLedgers(browserInstanceId);
     const files = await this.#listVersions(spaceId, browserInstanceId);
     for (const file of files) {
-      const stored = await this.#readLedgerJson(file.path);
-      if (stored === undefined) continue;
-      return {
-        ledger:
-          ownedLedger(stored, spaceId, file.path, browserInstanceId) ||
-          emptyLedger(spaceId, browserInstanceId),
-        files,
-      };
+      const ledger = await this.#readLedger(
+        file.path,
+        spaceId,
+        browserInstanceId,
+        file.seq && mode ? "snapshot" : undefined,
+      );
+      if (ledger) return { ledger, files };
+      // Readers may fall back to an older version. A ref writer must not
+      // publish over a newer mapping that is still being written.
+      if (mode === "refs") throw new Error(REF_CONFLICT);
     }
     if (browserInstanceId === undefined || files.length > 0) {
       return { ledger: emptyLedger(spaceId, browserInstanceId), files };
@@ -512,11 +554,12 @@ export class PageLedgerStore {
     // Move this instance's ledger (or one from before instance ids existed)
     // so an SDK upgrade does not discard live Page labels.
     const legacyPath = this.#legacyPath(spaceId);
-    const legacy = await this.#readLedgerJson(legacyPath);
-    const ledger =
-      legacy === undefined
-        ? undefined
-        : ownedLedger(legacy, spaceId, legacyPath, browserInstanceId);
+    const ledger = await this.#readLedger(
+      legacyPath,
+      spaceId,
+      browserInstanceId,
+      "legacy",
+    );
     if (!ledger) {
       return { ledger: emptyLedger(spaceId, browserInstanceId), files };
     }
@@ -562,7 +605,7 @@ export class PageLedgerStore {
     const seq = (files[0]?.seq ?? 0) + 1;
     const path = `${this.#base(spaceId, await this.#currentBrowserInstanceId())}.${seq}.json`;
     try {
-      await writeFile(path, `${JSON.stringify(ledger, null, 2)}\n`, {
+      await writeFile(path, `${JSON.stringify(ledger)}\n`, {
         encoding: "utf8",
         flag: "wx",
         mode: 0o600,
@@ -680,10 +723,38 @@ export class PageLedgerStore {
    * exists but cannot be opened is reported instead, so a reader never
    * mistakes a locked current version for a missing one.
    */
-  async #readLedgerJson(path: string): Promise<unknown> {
+  async #readLedger(
+    path: string,
+    spaceId: number,
+    browserInstanceId: string | undefined,
+    mode?: "snapshot" | "legacy",
+  ): Promise<PageLedger | undefined> {
     let raw: string;
+    let version: string | undefined;
     try {
-      raw = await this.#read(path);
+      if (mode === "snapshot" && !this.#read) {
+        // Always list and open the newest version. A space can be recreated
+        // with the same sequence number. Stat and read the same open file.
+        const file = await open(path, "r");
+        try {
+          const s = await file.stat({ bigint: true });
+          version = [
+            path,
+            s.dev,
+            s.ino,
+            s.birthtimeNs,
+            s.ctimeNs,
+            s.mtimeNs,
+            s.size,
+          ].join(":");
+          if (this.#snapshot?.version === version) return this.#snapshot.ledger;
+          raw = await file.readFile("utf8");
+        } finally {
+          await file.close();
+        }
+      } else {
+        raw = await (this.#read ? this.#read(path) : readFile(path, "utf8"));
+      }
     } catch (error) {
       if (error?.code === "ENOENT") return undefined;
       if (LOCKED_CODES.has(error?.code)) {
@@ -691,11 +762,28 @@ export class PageLedgerStore {
       }
       throw error;
     }
+    let stored: unknown;
     try {
-      return JSON.parse(raw);
+      stored = JSON.parse(raw);
     } catch {
       return undefined;
     }
+    const ledger = ownedLedger(stored, spaceId, path, browserInstanceId);
+    if (!ledger)
+      return mode === "legacy"
+        ? undefined
+        : emptyLedger(spaceId, browserInstanceId);
+    if (version) {
+      // Share one read-only version. Regular reads and writes still own
+      // freshly parsed data, including when another writer wins a conflict.
+      for (const page of Object.values(ledger.pages)) {
+        if (page.refs) freezePageRefs(page.refs);
+        Object.freeze(page);
+      }
+      Object.values(ledger).forEach(Object.freeze);
+      this.#snapshot = { version, ledger: Object.freeze(ledger) };
+    }
+    return ledger;
   }
 
   #base(spaceId: number, browserInstanceId?: string): string {
@@ -889,7 +977,7 @@ function validateLedger(
         : {}),
       ...(page.refs === undefined
         ? {}
-        : { refs: validatePageRefState(page.refs) }),
+        : { refs: checkedPageRefState(page.refs) }),
     };
   }
   const normalizedUnmanagedTargets = Object.fromEntries(
@@ -917,10 +1005,6 @@ function validateLedger(
 
 function normalizePageOrigin(value: unknown): PageOrigin {
   return value === "agent" ? "agent" : "unknown";
-}
-
-function cloneLedger(ledger: PageLedger): PageLedger {
-  return structuredClone(ledger);
 }
 
 function assertSpaceId(spaceId: number): void {
