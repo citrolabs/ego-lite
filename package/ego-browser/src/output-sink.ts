@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { writeSync } from "node:fs";
 
 import { formatCliLogValue } from "./format.js";
@@ -16,8 +17,7 @@ import {
 /**
  * Round output stays buffered until completion because bytes written before a hard
  * stop cannot be recalled. A hard stop discards business output and Page notices,
- * then emits its owned guidance once. The short-lived process makes this state
- * round-local; reset functions exist only for in-process tests.
+ * then emits its owned guidance once. A round is one script or one host REPL cell.
  */
 
 type WritableLike = { write(chunk: string): unknown; fd?: number };
@@ -34,8 +34,82 @@ let lifecycleHooked = false;
 let finalizing = false;
 let hardStopsSuppressed = 0;
 
+// undefined for one-shot scripts, null between REPL cells. A callback created
+// by an earlier cell may run while the next cell is still evaluating.
+let activeCell: symbol | null | undefined;
+const cellContext = new AsyncLocalStorage<symbol>();
+const wrappedEvaluators = new WeakSet<Function>();
+
+function outsideReplCell(): boolean {
+  if (activeCell === undefined) return false;
+  const origin = cellContext.getStore();
+  return activeCell === null || (origin !== undefined && origin !== activeCell);
+}
+
+export function installReplOutput(target: Record<string, unknown>): boolean {
+  const evaluate = target.__egoEvaluateReplScript;
+  const complete = target.__egoCompleteReplEvaluation;
+  if (typeof evaluate !== "function" || typeof complete !== "function")
+    return false;
+  if (wrappedEvaluators.has(evaluate)) return true;
+
+  // Some hosts expose configurable but read-only globals. Check both before
+  // replacing either so a locked hook cannot leave a half-installed wrapper.
+  for (const key of [
+    "__egoEvaluateReplScript",
+    "__egoCompleteReplEvaluation",
+  ]) {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (descriptor && !descriptor.configurable && !descriptor.writable)
+      return false;
+  }
+  activeCell = null;
+  function finish(cell: symbol, thrown: boolean) {
+    if (cell !== activeCell) return;
+    activeCell = null;
+    // The host collects stdout synchronously in complete(). Leave its capture
+    // intact, including any late output from a previous cell.
+    flushSink(process.stdout, thrown);
+  }
+
+  const wrapped = function (this: unknown, ...args: unknown[]) {
+    resetSink();
+    const cell = Symbol();
+    activeCell = cell;
+    try {
+      const result = cellContext.run(cell, () =>
+        Reflect.apply(evaluate, this, args),
+      );
+      if (result && typeof result.then === "function") {
+        return Promise.resolve(result).catch((error) => {
+          finish(cell, true);
+          throw error;
+        });
+      }
+      return result;
+    } catch (error) {
+      finish(cell, true);
+      throw error;
+    }
+  };
+  const wrappedComplete = function (this: unknown, ...args: unknown[]) {
+    if (activeCell) finish(activeCell, false);
+    return Reflect.apply(complete, this, args);
+  };
+  Object.defineProperties(target, {
+    __egoEvaluateReplScript: { value: wrapped },
+    __egoCompleteReplEvaluation: { value: wrappedComplete },
+  });
+  wrappedEvaluators.add(wrapped);
+  return true;
+}
+
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 export function bufferOutput(chunk: string): void {
+  if (outsideReplCell()) {
+    process.stdout.write(chunk);
+    return;
+  }
   buffer.push(chunk);
 }
 
@@ -61,7 +135,7 @@ export function createRoundConsole(
  * the guidance exactly once.
  */
 export function markHardStop(message: string): void {
-  if (hardStopsSuppressed > 0) return;
+  if (hardStopsSuppressed > 0 || outsideReplCell()) return;
   if (hardStopMessage === null) {
     hardStopMessage = message;
   }
@@ -117,7 +191,7 @@ export async function finalizeRoundStatus(): Promise<void> {
   }
 }
 
-/** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */
+/** Clear sink state. Each REPL cell starts with a fresh sink. */
 export function resetSink(): void {
   buffer = [];
   hardStopMessage = null;

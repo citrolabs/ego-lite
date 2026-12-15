@@ -13,6 +13,7 @@ import {
   bufferOutput,
   createRoundConsole,
   installLifecycleFlush,
+  installReplOutput,
   resetSink,
 } from "./output-sink.js";
 import { runMain } from "./run.js";
@@ -108,7 +109,7 @@ export function installEgoSdk(
     configurable: true,
     enumerable: false,
   });
-  if (usingDefaultCliLog) {
+  if (usingDefaultCliLog && !installReplOutput(target)) {
     // SDK path: the host runs each heredoc in a fresh short-lived process and never
     // calls execute(), so reset the per-run sink and flush it on process teardown.
     resetSink();
@@ -161,7 +162,7 @@ if (isDirectCli()) {
 function createCliLog() {
   return (...args: unknown[]) => {
     // Buffer instead of writing through: a hard stop later in the run must be able to
-    // discard everything logged so far. The buffer is flushed on process teardown.
+    // discard everything logged so far. The buffer is flushed at round end.
     bufferOutput(`${args.map(formatCliLogValue).join(" ")}\n`);
   };
 }
