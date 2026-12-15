@@ -89,7 +89,6 @@ function createFixture(rootDir) {
   let timeoutNextLifecycleEvaluate = false;
   let timeoutNextUrlEvaluate = false;
   let waitFunctionResults = [];
-  let viewportMetrics = { viewportHeight: 600, scrollY: 0, pageHeight: 600 };
   let fetchFailure = null;
   let nowMs = 1_000;
   const pageEvents = new Map();
@@ -378,9 +377,6 @@ function createFixture(rootDir) {
           return {
             result: { type: "number", value: elementPresent ? 1 : 0 },
           };
-        }
-        if (params.expression.includes("viewportHeight")) {
-          return { result: { type: "object", value: viewportMetrics } };
         }
         if (params.expression.includes("innerWidth")) {
           return {
@@ -907,9 +903,6 @@ function createFixture(rootDir) {
       networkSessions.add(sessionId);
       networkLastActivityAt.set(sessionId, lastActivityAt);
     },
-    setViewportMetrics(metrics) {
-      viewportMetrics = metrics;
-    },
     openFileChooserOnNextClick(options = {}) {
       fileChooserOnNextClick = {
         backendNodeId: options.backendNodeId ?? 71,
@@ -1048,14 +1041,60 @@ function createFixture(rootDir) {
   };
 }
 
+/**
+ * Shape a test snapshot like the browser's protocol 2 result: the text is
+ * rendered on first read of `content`, with each ref whose `pageRefIds` slot
+ * is non-zero printed under that public id.
+ */
+function nativeSnapshot(result) {
+  if (!result || !Array.isArray(result.refs)) return result;
+  if ("pageRefIds" in result || result.refs.length === 0) {
+    return result.snapshotVersion === 2
+      ? result
+      : { snapshotVersion: 2, ...result };
+  }
+  const { content: text, ...rest } = result;
+  const nativeIds = result.refs.map((ref) =>
+    String(ref.refId ?? ref.backendNodeId),
+  );
+  let rendered;
+  return {
+    snapshotVersion: 2,
+    ...rest,
+    pageRefIds: null,
+    get content() {
+      if (rendered === undefined && typeof text === "string") {
+        const publicIds = new Map();
+        nativeIds.forEach((id, i) => {
+          if (this.pageRefIds?.[i])
+            publicIds.set(id, String(this.pageRefIds[i]));
+        });
+        // "[ref=1]" inside a quoted name is page text, not metadata.
+        rendered = text.replace(
+          /"(?:\\.|[^"\\])*"|\[ref=([^,\]]+)/g,
+          (match, id) =>
+            publicIds.has(id) ? `[ref=${publicIds.get(id)}` : match,
+        );
+      }
+      return rendered ?? text;
+    },
+  };
+}
+
 function taskForRound(fixture, roundId, overrides = {}) {
+  const services = {
+    ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
+    ...fixture.services,
+    ...overrides,
+  };
+  const snapshot = services.snapshot;
+  if (snapshot) {
+    services.snapshot = async (...args) =>
+      nativeSnapshot(await snapshot(...args));
+  }
   return createTaskSpaceHandle(
     { id: 7, name: "research", ownership: "agent" },
-    {
-      ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
-      ...fixture.services,
-      ...overrides,
-    },
+    services,
   );
 }
 
@@ -3410,13 +3449,12 @@ test("Page subtree native ids do not rebind global v1 snapshot refs", async () =
             frameProvenance: "page",
           }),
         );
-        return {
-          snapshotVersion: 2,
+        return nativeSnapshot({
           refs,
           content: refs
             .map((r) => "button [ref=" + r.refId + '] "' + r.name + '"')
             .join("\n"),
-        };
+        });
       },
     };
     try {
@@ -3513,7 +3551,7 @@ test("snapshot defaults to the viewport, reports its source, and validates optio
   });
 });
 
-test("Page trusts the viewport footer from this capture without another layout read", async () => {
+test("Page returns the browser's viewport footer without reading the layout itself", async () => {
   await withFixture(async (fixture) => {
     const original = globalThis.ego;
     delete fixture.services.snapshot;
@@ -3521,44 +3559,38 @@ test("Page trusts the viewport footer from this capture without another layout r
       taskForRound(fixture, "native-viewport"),
       "https://example.test/viewport",
     );
-    const calls = [];
+    const hints = [];
     const footer =
       '[more content above the viewport: scrollY=500, viewport 500 / page 1000 px; scroll or use snapshot({ scope: "full_page" })]';
     let body = 'root\n  "Last line"\n' + footer;
-    fixture.setViewportMetrics({
-      viewportHeight: 500,
-      scrollY: 0,
-      pageHeight: 5000,
-    });
-    const reads = () =>
-      fixture.calls.filter(
-        ([kind, method, args]) =>
-          kind === "cdp" &&
-          method === "Runtime.evaluate" &&
-          args.expression.includes("viewportHeight"),
-      ).length;
     globalThis.ego = {
       async snapshot(options) {
-        calls.push(options.includeViewportHint);
+        hints.push(options.includeViewportHint);
         return {
           snapshotVersion: 2,
           refs: [],
           content: body,
-          ...(calls.length <= 2 ? { viewportHandled: true } : {}),
+          viewportHandled: true,
         };
       },
     };
     try {
+      const evaluations = fixture.calls.length;
       assert.ok((await page.snapshot()).endsWith(body));
       body = "root\n";
       assert.ok(
         (await page.snapshot({ includeActionMarks: false })).endsWith(body),
       );
       assert.ok((await page.snapshot({ scope: "full_page" })).endsWith(body));
-      assert.equal(reads(), 0);
-      assert.match(await page.snapshot(), /more content below.*page 5000 px/);
-      assert.equal(reads(), 1);
-      assert.deepEqual(calls, [true, true, undefined, true]);
+      assert.deepEqual(hints, [true, true, undefined]);
+      assert(
+        !fixture.calls
+          .slice(evaluations)
+          .some(
+            ([kind, method]) => kind === "cdp" && method === "Runtime.evaluate",
+          ),
+        "the footer comes from the capture, not from a second layout read",
+      );
     } finally {
       if (original === undefined) delete globalThis.ego;
       else globalThis.ego = original;
@@ -3566,86 +3598,28 @@ test("Page trusts the viewport footer from this capture without another layout r
   });
 });
 
-test("a viewport snapshot reports content outside the viewport", async () => {
+test("page.snapshot names the cause when the browser predates snapshot protocol 2", async () => {
   await withFixture(async (fixture) => {
-    const task = taskForRound(fixture, "round-a");
-    const page = await openTestPage(task, "https://example.test/overflow");
-    const lastLine = (text) => text.split("\n").at(-1);
-
-    fixture.setViewportMetrics({
-      viewportHeight: 778,
-      scrollY: 0,
-      pageHeight: 880,
-    });
-    assert.equal(
-      lastLine(await page.snapshot()),
-      '[more content below the viewport: scrollY=0, viewport 778 / page 880 px; scroll or use snapshot({ scope: "full_page" })]',
+    const page = await openTestPage(
+      createTaskSpaceHandle(
+        { id: 7, name: "research", ownership: "agent" },
+        {
+          ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
+          ...fixture.services,
+          // An older browser returns finished text under its own native ids.
+          async snapshot() {
+            return {
+              content: 'button [ref=1] "Run"',
+              refs: [{ refId: 1, backendNodeId: 21, role: "button" }],
+            };
+          },
+        },
+      ),
+      "https://example.test/old-browser",
     );
-
-    fixture.setViewportMetrics({
-      viewportHeight: 778,
-      scrollY: 102,
-      pageHeight: 880,
-    });
-    assert.match(
-      lastLine(await page.snapshot()),
-      /^\[more content above the viewport: scrollY=102, viewport 778 \/ page 880 px;/,
-    );
-
-    fixture.setViewportMetrics({
-      viewportHeight: 778,
-      scrollY: 50,
-      pageHeight: 1600,
-    });
-    assert.match(
-      lastLine(await page.snapshot({ scope: "only_within_viewport" })),
-      /^\[more content above and below the viewport: scrollY=50, viewport 778 \/ page 1600 px;/,
-    );
-
-    for (const scope of ["full_page", "subtree"]) {
-      const calls = fixture.calls.length;
-      const text = await page.snapshot(
-        scope === "subtree" ? { scope, root: "@21" } : { scope },
-      );
-      assert.doesNotMatch(text, /more content/);
-      assert(
-        !fixture.calls
-          .slice(calls)
-          .some(
-            ([kind, method, params]) =>
-              kind === "cdp" &&
-              method === "Runtime.evaluate" &&
-              params.expression.includes("viewportHeight"),
-          ),
-        `${scope} snapshot must not read viewport metrics`,
-      );
-    }
-  });
-});
-
-test("a viewport snapshot stays silent when the document fits the viewport", async () => {
-  await withFixture(async (fixture) => {
-    const task = taskForRound(fixture, "round-a");
-    const page = await openTestPage(task, "https://example.test/fits");
-
-    for (const metrics of [
-      { viewportHeight: 600, scrollY: 0, pageHeight: 600 },
-      { viewportHeight: 600, scrollY: 0, pageHeight: 400 },
-      { viewportHeight: 600, scrollY: 0.5, pageHeight: 600.75 },
-    ]) {
-      fixture.setViewportMetrics(metrics);
-      assert.equal(
-        (await page.snapshot()).split("\n").at(-1),
-        "snapshot:https://example.test/fits",
-        `no hint for ${JSON.stringify(metrics)}`,
-      );
-    }
-
-    fixture.setViewportMetrics("complete");
-    assert.equal(
-      (await page.snapshot()).split("\n").at(-1),
-      "snapshot:https://example.test/fits",
-      "an unreadable metrics result degrades to no hint",
+    await assert.rejects(
+      page.snapshot(),
+      /does not return snapshot protocol 2; update ego lite/,
     );
   });
 });
@@ -3917,11 +3891,7 @@ test("snapshot continues the Page sequence across documents and rounds without p
           .map((r) => "button [ref=" + r.refId + '] "Keep [ref=1]"')
           .join("\n");
         last = { content, targetId };
-        return {
-          snapshotVersion: 2,
-          refs,
-          content,
-        };
+        return nativeSnapshot({ refs, content });
       },
     };
     try {

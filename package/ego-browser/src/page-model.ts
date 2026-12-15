@@ -113,7 +113,6 @@ import {
   pageRefDocumentId,
   type PageRefState,
 } from "./page-ref-registry.js";
-import { rewriteSnapshotRefIds } from "./snapshot-result.js";
 import {
   clearSpacePageNotices,
   firstNoticeThisRound,
@@ -2287,8 +2286,8 @@ class Page {
       );
     }
     const page = await this.#resolve("snapshot");
-    // Keep activation for older clients. New clients also pin the capture
-    // to this Page if the selected tab changes while collecting frames.
+    // The capture is pinned to this Page by targetId, so it stays on it even
+    // if the selected tab changes while the browser collects frames.
     return this.#withPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       let root: number | undefined;
@@ -2505,44 +2504,11 @@ class Page {
           "permanent",
         );
       }
+      // The first read of content renders the ids registered above. The
+      // browser also appends the viewport footer, from the same layout pass.
       const content = result?.content || "";
-      const header = await this.#snapshotHeader(page);
-      const overflow =
-        snapshotScope === "only_within_viewport" &&
-        result?.viewportHandled !== true
-          ? await this.#viewportOverflowHint(sessionId)
-          : "";
-      if (!overflow) return `${header}\n${content}`;
-      // The native content ends with a newline; keep the hint directly below
-      // the last node instead of after a blank line.
-      return `${header}\n${content.replace(/\n+$/, "")}\n${overflow}`;
+      return `${await this.#snapshotHeader(page)}\n${content}`;
     });
-  }
-
-  /**
-   * Compatibility for clients that do not provide their own viewport footer.
-   * The native viewport snapshot silently omits offscreen nodes,
-   * so without this line an agent cannot tell "no result yet" from "the result
-   * is below the fold". Any failure to read the metrics (pending dialog, lost
-   * frame, slow page) degrades to no hint rather than a failed snapshot.
-   */
-  async #viewportOverflowHint(sessionId: string): Promise<string> {
-    if (this.#services.pendingDialog(sessionId)) return "";
-    let metrics: ViewportMetrics | undefined;
-    try {
-      metrics = await evaluateInSession<ViewportMetrics>(
-        this.#services,
-        sessionId,
-        VIEWPORT_METRICS_EXPRESSION,
-        false,
-        undefined,
-        VIEWPORT_METRICS_TIMEOUT_MS,
-        VIEWPORT_METRICS_TIMEOUT_MS,
-      );
-    } catch {
-      return "";
-    }
-    return viewportOverflowHint(metrics);
   }
 
   async url(): Promise<string> {
@@ -4228,26 +4194,24 @@ class Page {
     stored: ManagedPage,
   ): Promise<void> {
     const nativeRefs = result?.refs || [];
-    // A deferred binding formats the text on first read after registration.
-    // Older clients return a completed string and need the compatibility map.
-    const changed =
-      result?.snapshotVersion === 2 && result.pageRefIds === null
-        ? result
-        : new Map<string, string>();
-    const registry = this.#services.pageRefs;
-    const dirty = registry.registerSnapshot(
+    // The browser renders the text on first read of content, after this
+    // registration has stored the public ids in pageRefIds. A result with refs
+    // but no such slot already carries native ids that cannot be corrected.
+    if (
+      result &&
+      (result.snapshotVersion !== 2 ||
+        (nativeRefs.length > 0 && result.pageRefIds !== null))
+    ) {
+      throw new Error(
+        "page.snapshot: this ego lite does not return snapshot protocol 2; update ego lite to the version that matches this SDK",
+      );
+    }
+    const dirty = this.#services.pageRefs.registerSnapshot(
       page.targetId,
       nativeRefs,
       replace,
-      changed,
+      nativeRefs.length > 0 ? result : undefined,
     );
-    if (
-      changed instanceof Map &&
-      changed.size &&
-      typeof result?.content === "string"
-    ) {
-      result.content = rewriteSnapshotRefIds(result.content, changed);
-    }
     if (invalidated || dirty) await this.#saveRefs(stored);
   }
 
@@ -4273,47 +4237,6 @@ class Page {
     await this.#services.cdp("Target.activateTarget", { targetId });
     this.#services.setPreferredTarget(targetId);
   }
-}
-
-type ViewportMetrics = {
-  viewportHeight: number;
-  scrollY: number;
-  pageHeight: number;
-};
-
-const VIEWPORT_METRICS_TIMEOUT_MS = 2_000;
-
-// Keep the field names distinct from page.info() so test doubles and log
-// readers can tell the two reads apart.
-const VIEWPORT_METRICS_EXPRESSION =
-  "({viewportHeight:innerHeight,scrollY:scrollY,pageHeight:document.documentElement.scrollHeight})";
-
-/**
- * Describe scrollable content outside the viewport, or return "" when the
- * viewport already shows the whole document. Sub-pixel differences from
- * fractional layout are ignored so a page that fits never gets a hint.
- */
-export function viewportOverflowHint(metrics: unknown): string {
-  if (!metrics || typeof metrics !== "object") return "";
-  const { viewportHeight, scrollY, pageHeight } = metrics as Record<
-    string,
-    unknown
-  >;
-  if (
-    !Number.isFinite(viewportHeight) ||
-    !Number.isFinite(scrollY) ||
-    !Number.isFinite(pageHeight)
-  ) {
-    return "";
-  }
-  const top = Math.round(scrollY as number);
-  const viewport = Math.round(viewportHeight as number);
-  const page = Math.round(pageHeight as number);
-  const above = top > 1;
-  const below = page - (top + viewport) > 1;
-  if (!above && !below) return "";
-  const where = above && below ? "above and below" : above ? "above" : "below";
-  return `[more content ${where} the viewport: scrollY=${top}, viewport ${viewport} / page ${page} px; scroll or use snapshot({ scope: "full_page" })]`;
 }
 
 function pageSnapshotOptionsError(message: string): TypeError {

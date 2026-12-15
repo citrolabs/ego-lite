@@ -8,7 +8,8 @@ import {
 
 test("only changed ids need rewriting across full and partial snapshots", () => {
   const registry = new PageRefRegistry();
-  const changed = new Map();
+  const slots = () => ({ pageRefIds: null });
+  let changed = slots();
   registry.replace(
     "page",
     [
@@ -17,10 +18,11 @@ test("only changed ids need rewriting across full and partial snapshots", () => 
     ],
     changed,
   );
-  assert.equal(changed.size, 0);
+  assert.equal(changed.pageRefIds, null);
+  changed = slots();
   registry.merge("page", [{ refId: 1, backendNodeId: 35 }], changed);
-  assert.deepEqual([...changed], [["1", "2"]]);
-  changed.clear();
+  assert.deepEqual([...changed.pageRefIds], [2]);
+  changed = slots();
   registry.replace(
     "page",
     [
@@ -30,13 +32,8 @@ test("only changed ids need rewriting across full and partial snapshots", () => 
     ],
     changed,
   );
-  assert.deepEqual(
-    [...changed],
-    [
-      ["1", "2"],
-      ["2", "1"],
-    ],
-  );
+  // Zero keeps the id the browser already rendered.
+  assert.deepEqual([...changed.pageRefIds], [2, 1, 0]);
 });
 
 for (const operation of ["replace", "merge"]) {
@@ -128,7 +125,9 @@ test("snapshot write decisions follow the persisted mapping across rounds", () =
       ...fields,
       refId: i + 1,
     }));
-    const dirty = registry.registerSnapshot("tab", native, replace, new Map());
+    const dirty = registry.registerSnapshot("tab", native, replace, {
+      pageRefIds: null,
+    });
     const next = JSON.parse(JSON.stringify(registry.exportState("tab")));
     assert.equal(dirty, JSON.stringify(next) !== JSON.stringify(saved));
     if (dirty) saved = next;
@@ -209,7 +208,7 @@ test("frozen versions track omissions, reassignment and changed frame documents"
   restore();
   assert.equal(registry.invalidateChangedDocuments("page", docs), false);
   for (const replace of [false, true, false]) {
-    const changed = new Map();
+    const changed = { pageRefIds: null };
     const sample = replace
       ? [{ ...left }, { ...right }]
       : [{ ...right, refId: 1 }];
@@ -217,7 +216,7 @@ test("frozen versions track omissions, reassignment and changed frame documents"
       registry.registerSnapshot("page", sample, replace, changed),
       false,
     );
-    if (!replace) assert.equal(changed.get("1"), "2");
+    if (!replace) assert.deepEqual([...changed.pageRefIds], [2]);
     restore();
   }
   assert.equal(registry.registerSnapshot("page", [{ ...left }], true), true);
@@ -518,23 +517,17 @@ test("rendering from a subtree ref cannot introduce skipped or recycled public i
     refId: i + 1,
     backendNodeId,
   }));
-  const changes = new Map();
+  const changes = { pageRefIds: null };
   registry.registerSnapshot("tab", reordered, false, changes);
   assert.deepEqual(
     reordered.map((r) => r.refId),
     [2, 1, 3],
   );
-  assert.deepEqual(
-    [...changes],
-    [
-      ["1", "2"],
-      ["2", "1"],
-    ],
-  );
+  assert.deepEqual([...changes.pageRefIds], [2, 1, 0]);
   const current = registry.exportState("tab");
   assert.equal(current.nextRef, 4);
   const again = [{ refId: 1, backendNodeId: 55 }];
-  registry.registerSnapshot("tab", again, false, new Map());
+  registry.registerSnapshot("tab", again, false, { pageRefIds: null });
   assert.equal(again[0].refId, 3);
   assert.deepEqual(registry.exportState("tab"), current);
 });

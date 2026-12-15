@@ -21,6 +21,12 @@ type StoredRef = SnapshotRef & {
 };
 export type PageRefState = { nextRef: number; refs: StoredRef[] };
 
+/**
+ * The native snapshot result. The browser renders its text on first read,
+ * replacing the id of each ref whose slot holds a non-zero public id.
+ */
+type RefSlots = { pageRefIds: Float64Array | null };
+
 /** Public Page refs retain node identity even when native snapshot ids restart. */
 export class PageRefRegistry {
   readonly #targets = new Map<string, RefMap>();
@@ -41,18 +47,18 @@ export class PageRefRegistry {
   replace(
     targetId: string,
     snapshotRefs: SnapshotRef[] = [],
-    changed?: Map<string, string>,
+    slots?: RefSlots,
   ): RefMap {
-    this.registerSnapshot(targetId, snapshotRefs, true, changed);
+    this.registerSnapshot(targetId, snapshotRefs, true, slots);
     return this.forTarget(targetId);
   }
 
   merge(
     targetId: string,
     snapshotRefs: SnapshotRef[] = [],
-    changed?: Map<string, string>,
+    slots?: RefSlots,
   ): RefMap {
-    this.registerSnapshot(targetId, snapshotRefs, false, changed);
+    this.registerSnapshot(targetId, snapshotRefs, false, slots);
     return this.forTarget(targetId);
   }
 
@@ -130,7 +136,7 @@ export class PageRefRegistry {
     targetId: string,
     snapshotRefs: SnapshotRef[],
     replace: boolean,
-    changed?: Map<string, string> | { pageRefIds: Float64Array | null },
+    slots?: RefSlots,
   ): boolean {
     assertTargetId(targetId);
     const state = this.#states.get(targetId) || { nextRef: 1, refs: [] };
@@ -203,16 +209,10 @@ export class PageRefRegistry {
         if (!Number.isSafeInteger(state.nextRef))
           throw new Error("Page ref ids exhausted");
       }
-      if (changed) {
-        const nativeId = String(ref.refId ?? ref.backendNodeId);
-        if (nativeId !== refId) {
-          if (changed instanceof Map) changed.set(nativeId, refId);
-          else {
-            // Slots refer only to this response. Zero keeps the rendered id.
-            changed.pageRefIds ??= new Float64Array(snapshotRefs.length);
-            changed.pageRefIds[i] = Number(refId);
-          }
-        }
+      if (slots && String(ref.refId ?? ref.backendNodeId) !== refId) {
+        // Slots refer only to this response. Zero keeps the rendered id.
+        slots.pageRefIds ??= new Float64Array(snapshotRefs.length);
+        slots.pageRefIds[i] = Number(refId);
       }
       ref.refId = Number(refId);
       // A stable partial observation leaves the stored records untouched.
