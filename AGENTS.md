@@ -128,3 +128,7 @@ These rules apply to every `SKILL.md` in this repo and to the files it points to
   `EGO_BROWSER_REAL_E2E_FORCE=1` overrides that.
   Do not link another runtime, reuse a prior E2E space, or manually take control
   while the suite is running.
+  The suite needs `chrome://flags/#allow-ego-node-cdp-extension-targets` enabled
+  in the ego lite it runs against. Without it the browser refuses
+  `Target.attachToTarget` for a task space's first Page (the New Tab page) and
+  for the PDF viewer with `Not allowed`, and about ten cases fail.
