@@ -9,6 +9,7 @@ import {
 import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { runtimeStateDir } from "../env.js";
+import { onAmbientCleanup, runWithoutAbortSignal } from "../plugin-hooks.js";
 
 type DownloadServices = {
   cdp(
@@ -111,7 +112,11 @@ export function preparePageDownload(
   // Decide synchronously whether this waiter was the last one, and send the
   // reset in the same tick, so a `ready()` that follows in this process always
   // sends its setting after the reset.
-  const restoreBehavior = async () => {
+  // Runs outside a cancelled site plugin's context: the restore is
+  // housekeeping for every task space, and its bookkeeping is cleared here,
+  // so a rejected reset could not be retried later.
+  const restoreBehavior = () => runWithoutAbortSignal(restoreBehaviorNow);
+  const restoreBehaviorNow = async () => {
     const sessions = [...configuredSessions];
     configuredSessions.clear();
     if (!releaseSharedBehavior(token)) return;
@@ -148,16 +153,23 @@ export function preparePageDownload(
       )
       .catch(() => {});
   };
-  const finish = async (result: DownloadCompletion) => {
-    if (settled) return;
+  // The teardown in progress (finish, dispose or the start timeout). A later
+  // dispose() awaits it, so a caller that disposes knows the Page is free and
+  // the download behavior restored once its call returns.
+  let teardown: Promise<void> | undefined;
+  const finish = (result: DownloadCompletion): Promise<void> => {
+    if (settled) return teardown ?? Promise.resolve();
     settled = true;
     clearTimeout(timer);
     if (filePollTimer) clearTimeout(filePollTimer);
     unsubscribe();
     activeInterceptions.delete(disposeSynchronously);
-    await restoreBehavior();
-    activeDownloadTargets.delete(targetId);
-    resolveCompletion(result);
+    teardown = (async () => {
+      await restoreBehavior();
+      activeDownloadTargets.delete(targetId);
+      resolveCompletion(result);
+    })();
+    return teardown;
   };
   // Chromium writes `<guid>.crdownload` and renames it to `<guid>` once the
   // download completes, so the final name appearing is the completion signal
@@ -231,17 +243,24 @@ export function preparePageDownload(
     if (filePollTimer) clearTimeout(filePollTimer);
     unsubscribe();
     activeDownloadTargets.delete(targetId);
-    void restoreBehavior();
+    teardown = restoreBehavior();
+    void teardown.catch(() => {});
     rejectEvent(new Error("download waiter was disposed"));
     resolveCompletion({ failure: "download waiter was disposed" });
   };
   activeInterceptions.add(disposeSynchronously);
+  // A cancelled site plugin must not leave the Page waiting for a download or
+  // the shared download behavior changed.
+  const unregister = onAmbientCleanup(() =>
+    interception.dispose(new Error("the site plugin was cancelled")),
+  );
+  void completion.then(unregister);
   const timer = setTimeout(() => {
     if (guid || disposed || settled) return;
     disposed = true;
     unsubscribe();
     activeInterceptions.delete(disposeSynchronously);
-    void (async () => {
+    teardown = (async () => {
       await restoreBehavior();
       activeDownloadTargets.delete(targetId);
       rejectEvent(
@@ -253,7 +272,7 @@ export function preparePageDownload(
     })();
   }, timeoutMs);
 
-  return {
+  const interception: DownloadInterception = {
     async ready(sessionId: string) {
       if (disposed || settled) {
         throw new Error("download waiter is no longer active");
@@ -270,19 +289,23 @@ export function preparePageDownload(
       );
     },
     event,
-    async dispose(reason = new Error("download waiter was disposed")) {
-      if (disposed || settled) return;
+    dispose(reason = new Error("download waiter was disposed")) {
+      if (disposed || settled) return teardown ?? Promise.resolve();
       disposed = true;
       clearTimeout(timer);
       if (filePollTimer) clearTimeout(filePollTimer);
       unsubscribe();
       activeInterceptions.delete(disposeSynchronously);
-      await restoreBehavior();
-      activeDownloadTargets.delete(targetId);
-      rejectEvent(reason);
-      resolveCompletion({ failure: reason.message });
+      teardown = (async () => {
+        await restoreBehavior();
+        activeDownloadTargets.delete(targetId);
+        rejectEvent(reason);
+        resolveCompletion({ failure: reason.message });
+      })();
+      return teardown;
     },
   };
+  return interception;
 }
 
 class PageDownloadArtifact implements DownloadArtifact {

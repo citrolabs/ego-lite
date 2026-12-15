@@ -1,11 +1,15 @@
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { e2eCases } from "./cases/index.mjs";
 import { resolveEgoBrowserCli } from "./ego-browser-cli.mjs";
-import { egoSource, resetSdkEnvironmentSource } from "./ego-source.mjs";
+import {
+  browserFeaturesSource,
+  egoSource,
+  resetSdkEnvironmentSource,
+} from "./ego-source.mjs";
 import {
   computeE2eFingerprint,
   isTruthyFlag,
@@ -95,6 +99,7 @@ export async function runRealBrowserE2e() {
   let passed = false;
   const context = {};
   const caseResults = [];
+  let browserFeatures = {};
 
   function recordResult(name, status, durationMs, assertionCount, message) {
     caseResults.push({ name, status, durationMs, assertionCount, message });
@@ -125,10 +130,10 @@ export async function runRealBrowserE2e() {
       );
       const durationMs = Date.now() - startedAt;
       const output = [stdout, stderr].filter(Boolean).join("\n");
-      if (expectedOutput && !output.includes(expectedOutput)) {
-        throw new Error(
-          `output did not include ${JSON.stringify(expectedOutput)}`,
-        );
+      for (const expected of [expectedOutput].flat().filter(Boolean)) {
+        if (!output.includes(expected)) {
+          throw new Error(`output did not include ${JSON.stringify(expected)}`);
+        }
       }
       if (forbiddenOutput && output.includes(forbiddenOutput)) {
         throw new Error(
@@ -226,6 +231,12 @@ export async function runRealBrowserE2e() {
       recordResult(testCase.name, "skip", 0, 0);
       return;
     }
+    const feature = testCase.requiresFeature;
+    if (feature && browserFeatures[feature.name] !== true) {
+      console.log(`-- ${testCase.name} (skipped: ${feature.skipReason})`);
+      recordResult(testCase.name, "skip", 0, 0, feature.skipReason);
+      return;
+    }
     if (testCase.expectedTermination) {
       await runExpectedTerminationCase(
         testCase.name,
@@ -264,6 +275,25 @@ export async function runRealBrowserE2e() {
     for (const r of cleanupResults) {
       caseResults.splice(caseResults.indexOf(r), 1);
     }
+  }
+
+  /** The browser's feature switches; {} when it reports none. */
+  async function readBrowserFeatures() {
+    const { stdout } = await runCommand(egoBrowserCli, egoBrowserArgs, {
+      cwd: packageDir,
+      egoBrowserSdkPath,
+      input: browserFeaturesSource(),
+      timeoutMs: 20000,
+    });
+    for (const line of String(stdout).split("\n").reverse()) {
+      try {
+        const parsed = JSON.parse(line.trim());
+        if (parsed?.browserFeatures) return parsed.browserFeatures;
+      } catch {
+        // not the report line
+      }
+    }
+    throw new Error(`could not read the browser's features: ${stdout}`);
   }
 
   async function resetSdkEnvironment() {
@@ -337,6 +367,7 @@ export async function runRealBrowserE2e() {
     });
 
     await mkdir(artifactDir, { recursive: true });
+    await preparePluginFixtures(context);
     await writeFile(uploadPath, "ego-browser upload fixture\n", "utf8");
     await writeFile(uploadPathTwo, "second upload fixture\n", "utf8");
 
@@ -351,14 +382,20 @@ export async function runRealBrowserE2e() {
     console.log(`cli: ${egoBrowserCli}`);
     console.log(`sdk: ${egoBrowserSdkPath}`);
 
+    browserFeatures = await readBrowserFeatures();
+    console.log(`browser features: ${JSON.stringify(browserFeatures)}`);
+
     for (const testCase of e2eCases) await maybeRunTestCase(testCase);
 
     passed = caseResults.every((r) => r.status !== "fail");
+    // A run that skipped cases for a browser setting is not a full pass: the
+    // same build must run them once the setting is on.
+    const complete = caseResults.every((r) => r.status !== "skip");
     printSummary(caseResults, Date.now() - totalStartedAt);
 
     if (!passed) {
       process.exitCode = 1;
-    } else if (isFullRun) {
+    } else if (isFullRun && complete) {
       await writeLastPass(lastPassRecordPath, {
         fingerprint,
         passedAt: new Date().toISOString(),
@@ -383,6 +420,31 @@ export async function runRealBrowserE2e() {
       await rm(tempDir, { recursive: true, force: true });
     }
   }
+}
+
+/**
+ * An isolated plugin home with one local plugin, and an official-style index
+ * built from fixtures (scripts/plugin-index.mjs). The site plugin cases point the
+ * SDK at both, with the network index off, so they never touch the user's
+ * plugins or the network.
+ */
+async function preparePluginFixtures(context) {
+  const fixtures = join(runnerDir, "fixtures", "plugins");
+  const pluginHome = join(context.tempDir, "plugin-home");
+  const pluginIndexDir = join(context.tempDir, "official-index");
+  await cp(join(fixtures, "local"), join(pluginHome, "local"), {
+    recursive: true,
+  });
+  // Imported here: the builder reads the SDK build, which the runner makes.
+  const { buildPluginIndex } = await import("../plugin-index.mjs");
+  buildPluginIndex({
+    sourceDir: join(fixtures, "official"),
+    outDir: pluginIndexDir,
+  });
+  Object.assign(context, {
+    pluginHome,
+    pluginIndexPath: join(pluginIndexDir, "index.json"),
+  });
 }
 
 async function initializeE2eEnvironment(context, tempDir) {

@@ -110,6 +110,24 @@ import {
   v1V2ActionParityCase,
   visualWorkflowCase,
 } from "./workflow-chains.mjs";
+import {
+  sitePluginBackgroundFinishCase,
+  sitePluginBackgroundStartCase,
+  sitePluginHintCase,
+  sitePluginHintOnceCase,
+  sitePluginRunCase,
+  sitePluginTimeoutCase,
+} from "./site-plugins.mjs";
+
+/**
+ * Site plugins are off unless the browser's kEgoSitePlugins feature is on;
+ * their cases skip, with this reason, on a browser where it is off.
+ */
+const sitePluginsFeature = {
+  name: "sitePlugins",
+  skipReason:
+    'site plugins are off in this browser; turn on chrome://flags "ego site plugins" (or start it with --enable-features=EgoSitePlugins) and restart it',
+};
 
 export const e2eCases = [
   { name: "environment initialization", body: environmentCase },
@@ -314,4 +332,43 @@ export const e2eCases = [
   { name: "pure CDP workflow", body: pureCdpWorkflowCase },
   { name: "snapshot workflow", body: snapshotWorkflowCase },
   { name: "visual workflow", body: visualWorkflowCase },
+  // Last: they leave the plugin settings in the shared SDK process until the
+  // runner's final reset, and run in this order across rounds.
+  {
+    requiresFeature: sitePluginsFeature,
+    name: "site plugins: hint on a plugin site",
+    body: sitePluginHintCase,
+    expectedOutput: [
+      "[ego-browser:plugins] Page ",
+      " is on 127.0.0.1. Site plugin ",
+      "e2e-local",
+    ],
+    forbiddenOutput: "e2e-official",
+  },
+  {
+    requiresFeature: sitePluginsFeature,
+    name: "site plugins: hint once per space",
+    body: sitePluginHintOnceCase,
+    forbiddenOutput: "[ego-browser:plugins]",
+  },
+  {
+    requiresFeature: sitePluginsFeature,
+    name: "site plugins: background download starts",
+    body: sitePluginBackgroundStartCase,
+  },
+  {
+    requiresFeature: sitePluginsFeature,
+    name: "site plugins: background download finishes",
+    body: sitePluginBackgroundFinishCase,
+  },
+  {
+    requiresFeature: sitePluginsFeature,
+    name: "site plugins: run and errors",
+    body: sitePluginRunCase,
+  },
+  {
+    requiresFeature: sitePluginsFeature,
+    name: "site plugins: timeout cancels the plugin",
+    body: sitePluginTimeoutCase,
+  },
 ];

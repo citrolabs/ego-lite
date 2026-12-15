@@ -1,0 +1,49 @@
+{
+  "id": "e2e-local",
+  "version": "0.0.1",
+  "description": "Real-browser E2E fixture plugin.",
+  "engines": { "egoPluginApi": 1 },
+  "domains": ["127.0.0.1"],
+  "commands": {
+    "heading": {
+      "entry": "heading.mjs",
+      "description": "The caller Page's title and first heading.",
+      "readOnly": true,
+      "args": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "required": ["title", "heading", "url"],
+        "properties": {
+          "title": { "type": "string" },
+          "heading": { "type": "string" },
+          "url": { "type": "string" }
+        }
+      }
+    },
+    "bad-result": {
+      "entry": "bad-result.mjs",
+      "description": "Returns a result that fails its declared shape.",
+      "readOnly": false,
+      "returns": { "type": "object", "required": ["title"] }
+    },
+    "needs-login": {
+      "entry": "needs-login.mjs",
+      "description": "Reports that the site needs a sign-in.",
+      "readOnly": true
+    },
+    "poll-forever": {
+      "entry": "poll-forever.mjs",
+      "description": "Keeps evaluating in the Page until cancelled.",
+      "readOnly": false
+    },
+    "hold-shift": {
+      "entry": "hold-shift.mjs",
+      "description": "Holds Shift down and never returns.",
+      "readOnly": false
+    }
+  }
+}

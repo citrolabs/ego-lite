@@ -1,5 +1,6 @@
 import { cdp } from "../cdp-eval.js";
 import { browserCdp } from "../browser-runtime.js";
+import { abortableSleep } from "../plugin-hooks.js";
 import { state } from "../state.js";
 import { withHandle, resolveAndCall } from "./element-ops.js";
 import { waitForElement } from "./waits.js";
@@ -94,7 +95,7 @@ const defaultKeyboardServices: KeyboardServices = {
     const response = await browserCdp(method, params, sessionId, timeoutMs);
     return response?.result || {};
   },
-  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sleep: abortableSleep,
   get platform() {
     return state.platform;
   },

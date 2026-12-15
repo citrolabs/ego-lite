@@ -8,6 +8,7 @@ import { parse } from "acorn";
 import { formatCliLogValue } from "./format.js";
 import * as helpers from "./helpers.js";
 import { addPageContextHint } from "./page-context-guard.js";
+import { installBackgroundMaintenance } from "./plugins/background.js";
 import {
   bufferOutput,
   createRoundConsole,
@@ -88,6 +89,11 @@ export async function runMain(options: RunMainOptions = {}) {
 
 async function execute(code: string, stdout: WritableLike) {
   resetSink();
+  const ego = (globalThis as { ego?: unknown }).ego;
+  // Official plugins download in a background round, never in this one.
+  installBackgroundMaintenance(
+    ego && typeof ego === "object" ? (ego as object) : undefined,
+  );
   const context = await executionContext();
   // Helpers remain globally visible for loaded agent modules, but console is a
   // lexical round parameter so the CLI never replaces Node's process console.
@@ -110,7 +116,7 @@ async function execute(code: string, stdout: WritableLike) {
     // The thrown Error surfaces the hard-stop message on its own, so flush as a thrown
     // completion (drop the buffer, stay silent) and let it propagate. A script that
     // failed for another reason still reports where its task spaces were left.
-    await finalizeRoundStatus();
+    await finalizeRoundStatus({ thrown: true });
     flushSink(stdout, true);
     throw addPageContextHint(error);
   }

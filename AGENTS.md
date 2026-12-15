@@ -21,6 +21,7 @@ This repo contains the open-source harness and the agent skill package — **not
 - `page.snapshot()` returns the browser's text as it is: the browser simplifies the tree, verifies locators, reports each ref's frame and appends the viewport footer. The SDK adds only the header line and the public ref ids, which the browser prints when `content` is first read (snapshot protocol 2, see `docs/native-bindings-api.md`). Do not post-process the text in the SDK.
 - `src/page-ref-registry.ts` + `src/page-ledger.ts`: v2 Page refs (`@21`, not `@e21`) are SDK-assigned ids bound to one frame/document/backend node. Their mappings and invalidation persist across rounds; partial snapshots merge by node identity and full snapshots replace the active set. Missing refs require a fresh snapshot. A ref inside a table row also carries the browser's row fingerprint: when a virtualized list reuses the node for another record, the ref and its siblings in that row are retired, and an action on a saved row ref asks the browser to confirm the row first. `src/ref-map.ts` + `src/ref-state.ts` retain the v1 native-ref refresh behavior.
 - `src/driver/` — `nav` (tabs, navigation), `pointer` (click/scroll/drag), `keyboard`, `observe` (snapshot/screenshot), `waits`, `files` (upload), `element-ops` (objectId handles), `load`.
+- `src/plugins/` — site plugins (v2 only): `store.ts` (official index, install, lockfile, integrity), `runtime.ts` (`page.runPlugin`: resolution from what is installed, args/returns validation; never downloads), `background.ts` + `maintenance.ts` (official downloads and updates in a detached `ego-browser nodejs` round started at a round's end), `api.ts` (`plugins`, `installPlugin`, `updatePlugin`, `removePlugin`, `runPluginMaintenance`), `hints.ts` (`[ego-browser:plugins]` discovery hint, appended through the output sink's round finalizers). `src/plugin-hooks.ts` links them into the Page model without an import cycle. See `docs/site-plugins.md`.
 - `src/state.ts` is the shared mutable runtime state singleton; `src/env.ts` resolves the agent workspace (`EGO_BROWSER_AGENT_WORKSPACE`, falling back to the entry Skill bundled next to the build output, then the repo's `skills/ego-browser`).
 - `src/help-runtime.ts` parses the built bundle's JSDoc with acorn at runtime to power `help()` — JSDoc on exported helpers is therefore user-facing documentation.
 
@@ -132,3 +133,6 @@ These rules apply to every `SKILL.md` in this repo and to the files it points to
   in the ego lite it runs against. Without it the browser refuses
   `Target.attachToTarget` for a task space's first Page (the New Tab page) and
   for the PDF viewer with `Not allowed`, and about ten cases fail.
+  The site plugin cases also need `chrome://flags` "ego site plugins" (or
+  `--enable-features=EgoSitePlugins`). With it off they are skipped with that
+  reason, and the run is not recorded as a full pass.

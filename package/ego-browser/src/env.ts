@@ -31,6 +31,17 @@ export function runtimeStateDir() {
   );
 }
 
+/**
+ * Root of installed and locally developed site plugins. Plugins are user
+ * data, so they live next to the runtime state rather than inside it.
+ */
+export function pluginHomeDir() {
+  return resolvePath(
+    process.env.EGO_BROWSER_PLUGIN_HOME ||
+      join(homedir(), ".ego-browser", "plugins"),
+  );
+}
+
 function resolvePath(path) {
   if (path.startsWith("~")) {
     return resolve(
