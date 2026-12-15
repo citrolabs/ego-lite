@@ -31,6 +31,8 @@ import {
   touchTaskSpaceForRound,
 } from "../dist/src/page-model.js";
 import { PageRefRegistry } from "../dist/src/page-ref-registry.js";
+import { snapshotRaw } from "../dist/src/driver/observe.js";
+import { browserRefMap } from "../dist/src/ref-state.js";
 import {
   consumeUnhandledPageNotices,
   resetPageNotices,
@@ -87,7 +89,6 @@ function createFixture(rootDir) {
   let timeoutNextLifecycleEvaluate = false;
   let timeoutNextUrlEvaluate = false;
   let waitFunctionResults = [];
-  let viewportMetrics = { viewportHeight: 600, scrollY: 0, pageHeight: 600 };
   let fetchFailure = null;
   let nowMs = 1_000;
   const pageEvents = new Map();
@@ -376,9 +377,6 @@ function createFixture(rootDir) {
           return {
             result: { type: "number", value: elementPresent ? 1 : 0 },
           };
-        }
-        if (params.expression.includes("viewportHeight")) {
-          return { result: { type: "object", value: viewportMetrics } };
         }
         if (params.expression.includes("innerWidth")) {
           return {
@@ -905,9 +903,6 @@ function createFixture(rootDir) {
       networkSessions.add(sessionId);
       networkLastActivityAt.set(sessionId, lastActivityAt);
     },
-    setViewportMetrics(metrics) {
-      viewportMetrics = metrics;
-    },
     openFileChooserOnNextClick(options = {}) {
       fileChooserOnNextClick = {
         backendNodeId: options.backendNodeId ?? 71,
@@ -1046,14 +1041,60 @@ function createFixture(rootDir) {
   };
 }
 
+/**
+ * Shape a test snapshot like the browser's protocol 2 result: the text is
+ * rendered on first read of `content`, with each ref whose `pageRefIds` slot
+ * is non-zero printed under that public id.
+ */
+function nativeSnapshot(result) {
+  if (!result || !Array.isArray(result.refs)) return result;
+  if ("pageRefIds" in result || result.refs.length === 0) {
+    return result.snapshotVersion === 2
+      ? result
+      : { snapshotVersion: 2, ...result };
+  }
+  const { content: text, ...rest } = result;
+  const nativeIds = result.refs.map((ref) =>
+    String(ref.refId ?? ref.backendNodeId),
+  );
+  let rendered;
+  return {
+    snapshotVersion: 2,
+    ...rest,
+    pageRefIds: null,
+    get content() {
+      if (rendered === undefined && typeof text === "string") {
+        const publicIds = new Map();
+        nativeIds.forEach((id, i) => {
+          if (this.pageRefIds?.[i])
+            publicIds.set(id, String(this.pageRefIds[i]));
+        });
+        // "[ref=1]" inside a quoted name is page text, not metadata.
+        rendered = text.replace(
+          /"(?:\\.|[^"\\])*"|\[ref=([^,\]]+)/g,
+          (match, id) =>
+            publicIds.has(id) ? `[ref=${publicIds.get(id)}` : match,
+        );
+      }
+      return rendered ?? text;
+    },
+  };
+}
+
 function taskForRound(fixture, roundId, overrides = {}) {
+  const services = {
+    ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
+    ...fixture.services,
+    ...overrides,
+  };
+  const snapshot = services.snapshot;
+  if (snapshot) {
+    services.snapshot = async (...args) =>
+      nativeSnapshot(await snapshot(...args));
+  }
   return createTaskSpaceHandle(
     { id: 7, name: "research", ownership: "agent" },
-    {
-      ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
-      ...fixture.services,
-      ...overrides,
-    },
+    services,
   );
 }
 
@@ -3389,6 +3430,55 @@ test("newPage creates a managed blank Page and leaves navigation to goto", async
   });
 });
 
+test("Page subtree native ids do not rebind global v1 snapshot refs", async () => {
+  await withFixture(async (fixture) => {
+    const original = globalThis.ego;
+    delete fixture.services.snapshot;
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/buttons");
+    const seen = [];
+    globalThis.ego = {
+      async snapshot({ root }) {
+        seen.push(root);
+        const refs = (root === undefined ? [11, 22] : [root]).map(
+          (backendNodeId, i) => ({
+            refId: i + 1,
+            backendNodeId,
+            role: "button",
+            name: backendNodeId === 11 ? "First" : "Second",
+            frameProvenance: "page",
+          }),
+        );
+        return nativeSnapshot({
+          refs,
+          content: refs
+            .map((r) => "button [ref=" + r.refId + '] "' + r.name + '"')
+            .join("\n"),
+        });
+      },
+    };
+    try {
+      await snapshotRaw({ scope: "full_page" });
+      assert.equal(browserRefMap.get("1").backendNodeId, 11);
+      await page.snapshot({ scope: "full_page" });
+      assert.match(
+        await page.snapshot({ scope: "subtree", root: "@2" }),
+        /button \[ref=2\] "Second"$/,
+      );
+      assert.deepEqual(seen, [undefined, undefined, 22]);
+      assert.equal(browserRefMap.get("1").backendNodeId, 11);
+      assert.equal(browserRefMap.get("2").backendNodeId, 22);
+      await snapshotRaw({ scope: "subtree", root: 22 });
+      assert.equal(browserRefMap.get("1").backendNodeId, 22);
+      assert.equal(browserRefMap.get("2"), undefined);
+    } finally {
+      browserRefMap.clear();
+      if (original === undefined) delete globalThis.ego;
+      else globalThis.ego = original;
+    }
+  });
+});
+
 test("snapshot activates the addressed page, not whichever tab was current", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
@@ -3461,86 +3551,75 @@ test("snapshot defaults to the viewport, reports its source, and validates optio
   });
 });
 
-test("a viewport snapshot reports content outside the viewport", async () => {
+test("Page returns the browser's viewport footer without reading the layout itself", async () => {
   await withFixture(async (fixture) => {
-    const task = taskForRound(fixture, "round-a");
-    const page = await openTestPage(task, "https://example.test/overflow");
-    const lastLine = (text) => text.split("\n").at(-1);
-
-    fixture.setViewportMetrics({
-      viewportHeight: 778,
-      scrollY: 0,
-      pageHeight: 880,
-    });
-    assert.equal(
-      lastLine(await page.snapshot()),
-      '[more content below the viewport: scrollY=0, viewport 778 / page 880 px; scroll or use snapshot({ scope: "full_page" })]',
+    const original = globalThis.ego;
+    delete fixture.services.snapshot;
+    const page = await openTestPage(
+      taskForRound(fixture, "native-viewport"),
+      "https://example.test/viewport",
     );
-
-    fixture.setViewportMetrics({
-      viewportHeight: 778,
-      scrollY: 102,
-      pageHeight: 880,
-    });
-    assert.match(
-      lastLine(await page.snapshot()),
-      /^\[more content above the viewport: scrollY=102, viewport 778 \/ page 880 px;/,
-    );
-
-    fixture.setViewportMetrics({
-      viewportHeight: 778,
-      scrollY: 50,
-      pageHeight: 1600,
-    });
-    assert.match(
-      lastLine(await page.snapshot({ scope: "only_within_viewport" })),
-      /^\[more content above and below the viewport: scrollY=50, viewport 778 \/ page 1600 px;/,
-    );
-
-    for (const scope of ["full_page", "subtree"]) {
-      const calls = fixture.calls.length;
-      const text = await page.snapshot(
-        scope === "subtree" ? { scope, root: "@21" } : { scope },
+    const hints = [];
+    const footer =
+      '[more content above the viewport: scrollY=500, viewport 500 / page 1000 px; scroll or use snapshot({ scope: "full_page" })]';
+    let body = 'root\n  "Last line"\n' + footer;
+    globalThis.ego = {
+      async snapshot(options) {
+        hints.push(options.includeViewportHint);
+        return {
+          snapshotVersion: 2,
+          refs: [],
+          content: body,
+          viewportHandled: true,
+        };
+      },
+    };
+    try {
+      const evaluations = fixture.calls.length;
+      assert.ok((await page.snapshot()).endsWith(body));
+      body = "root\n";
+      assert.ok(
+        (await page.snapshot({ includeActionMarks: false })).endsWith(body),
       );
-      assert.doesNotMatch(text, /more content/);
+      assert.ok((await page.snapshot({ scope: "full_page" })).endsWith(body));
+      assert.deepEqual(hints, [true, true, undefined]);
       assert(
         !fixture.calls
-          .slice(calls)
+          .slice(evaluations)
           .some(
-            ([kind, method, params]) =>
-              kind === "cdp" &&
-              method === "Runtime.evaluate" &&
-              params.expression.includes("viewportHeight"),
+            ([kind, method]) => kind === "cdp" && method === "Runtime.evaluate",
           ),
-        `${scope} snapshot must not read viewport metrics`,
+        "the footer comes from the capture, not from a second layout read",
       );
+    } finally {
+      if (original === undefined) delete globalThis.ego;
+      else globalThis.ego = original;
     }
   });
 });
 
-test("a viewport snapshot stays silent when the document fits the viewport", async () => {
+test("page.snapshot names the cause when the browser predates snapshot protocol 2", async () => {
   await withFixture(async (fixture) => {
-    const task = taskForRound(fixture, "round-a");
-    const page = await openTestPage(task, "https://example.test/fits");
-
-    for (const metrics of [
-      { viewportHeight: 600, scrollY: 0, pageHeight: 600 },
-      { viewportHeight: 600, scrollY: 0, pageHeight: 400 },
-      { viewportHeight: 600, scrollY: 0.5, pageHeight: 600.75 },
-    ]) {
-      fixture.setViewportMetrics(metrics);
-      assert.equal(
-        (await page.snapshot()).split("\n").at(-1),
-        "snapshot:https://example.test/fits",
-        `no hint for ${JSON.stringify(metrics)}`,
-      );
-    }
-
-    fixture.setViewportMetrics("complete");
-    assert.equal(
-      (await page.snapshot()).split("\n").at(-1),
-      "snapshot:https://example.test/fits",
-      "an unreadable metrics result degrades to no hint",
+    const page = await openTestPage(
+      createTaskSpaceHandle(
+        { id: 7, name: "research", ownership: "agent" },
+        {
+          ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
+          ...fixture.services,
+          // An older browser returns finished text under its own native ids.
+          async snapshot() {
+            return {
+              content: 'button [ref=1] "Run"',
+              refs: [{ refId: 1, backendNodeId: 21, role: "button" }],
+            };
+          },
+        },
+      ),
+      "https://example.test/old-browser",
+    );
+    await assert.rejects(
+      page.snapshot(),
+      /does not return snapshot protocol 2; update ego lite/,
     );
   });
 });
@@ -3647,6 +3726,363 @@ test("viewport snapshots preserve native iframe contents and refs", async () => 
   }
 });
 
+test("snapshot reuses a stable ledger but observes other writers during capture", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const writer = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const read = ledger.read.bind(ledger);
+    const views = new Set();
+    ledger.read = async (...args) => {
+      const data = await read(...args);
+      views.add(data);
+      return data;
+    };
+    let publish = false;
+    const page = await openTestPage(
+      taskForRound(fixture, "first", {
+        ledger,
+        async snapshot() {
+          if (publish) {
+            const state = (await writer.getPage(7, page.label)).refs;
+            state.refs.push({
+              ...state.refs[0],
+              refId: String(state.nextRef++),
+              backendNodeId: 42,
+            });
+            await writer.setPageRefs(7, page.label, state);
+          }
+          return {
+            snapshotVersion: 2,
+            refs: [{ refId: 1, backendNodeId: 25, frameProvenance: "page" }],
+            content: "button [ref=1]",
+          };
+        },
+      }),
+      "https://example.test/snapshot",
+    );
+    const scoped = { scope: "subtree", root: "@1" };
+    await page.snapshot({ scope: "full_page" });
+    views.clear();
+    await page.snapshot(scoped);
+    await page.snapshot(scoped);
+    assert.equal(views.size, 1);
+    publish = true;
+    await page.snapshot(scoped);
+    assert.equal(views.size, 2);
+    assert.equal(
+      fixture.services.pageRefs
+        .forTarget(fixture.tabs.keys().next().value)
+        .get("2")?.backendNodeId,
+      42,
+    );
+  });
+});
+
+test("snapshot checks the latest root when another writer retires it during capture", async () => {
+  await withFixture(async (fixture) => {
+    const writer = new PageLedgerStore({ rootDir: fixture.rootDir });
+    let retire = false;
+    const page = await openTestPage(
+      taskForRound(fixture, "first", {
+        async snapshot() {
+          if (retire) {
+            const { refs } = await writer.getPage(7, page.label);
+            refs.refs[0].active = false;
+            await writer.setPageRefs(7, page.label, refs);
+          }
+          return {
+            snapshotVersion: 2,
+            refs: [{ refId: 1, backendNodeId: 25, frameProvenance: "page" }],
+            content: "button [ref=1]",
+          };
+        },
+      }),
+      "https://example.test/snapshot",
+    );
+    await page.snapshot({ scope: "full_page" });
+    retire = true;
+    await assert.rejects(
+      page.snapshot({ scope: "subtree", root: "@1" }),
+      /Stale ref/,
+    );
+    assert.equal(
+      (await writer.getPage(7, page.label)).refs.refs[0].active,
+      false,
+    );
+  });
+});
+
+test("snapshot cannot overwrite a ref published between registration and save", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const writer = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const save = ledger.setPageRefs.bind(ledger);
+    let node = 25;
+    const page = await openTestPage(
+      taskForRound(fixture, "first", {
+        ledger,
+        async snapshot() {
+          return {
+            snapshotVersion: 2,
+            content: "button [ref=1]",
+            refs: [{ refId: 1, backendNodeId: node, frameProvenance: "page" }],
+          };
+        },
+      }),
+      "https://example.test/snapshot",
+    );
+    await page.snapshot();
+    node = 42;
+    ledger.setPageRefs = async (...args) => {
+      const { refs } = await writer.getPage(7, page.label);
+      refs.refs.push({
+        ...refs.refs[0],
+        refId: String(refs.nextRef++),
+        backendNodeId: 99,
+      });
+      await writer.setPageRefs(7, page.label, refs);
+      return save(...args);
+    };
+    const result = await page.snapshot().catch((error) => error);
+    const state = (await writer.getPage(7, page.label)).refs;
+    assert.equal(state.refs.find((r) => r.refId === "2")?.backendNodeId, 99);
+    assert.match(result.message, /refs changed|stale ref/i);
+    ledger.setPageRefs = save;
+    assert.match(await page.snapshot(), /button \[ref=3\]/);
+    assert.deepEqual(
+      (await writer.getPage(7, page.label)).refs.refs.map(
+        (r) => r.backendNodeId,
+      ),
+      [25, 99, 42],
+    );
+  });
+});
+
+test("snapshot continues the Page sequence across documents and rounds without predicting ids", async () => {
+  await withFixture(async (fixture) => {
+    const original = globalThis.ego;
+    delete fixture.services.snapshot;
+    let loaderId = "doc-a";
+    const cdp = fixture.services.cdp;
+    const services = {
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree")
+          return { frameTree: { frame: { id: "main", loaderId } } };
+        return cdp(method, params, sessionId);
+      },
+    };
+    const page = await openTestPage(
+      taskForRound(fixture, "first", services),
+      "https://example.test/first",
+    );
+    const full = { scope: "full_page" };
+    let nodes = [11, 22];
+    let last;
+    globalThis.ego = {
+      async snapshot({ refIdStart, targetId, root }) {
+        assert.equal(refIdStart, undefined);
+        const refs = (root ? [root] : nodes).map((backendNodeId, i) => ({
+          refId: i + 1,
+          backendNodeId,
+          role: "button",
+          frameProvenance: "page",
+        }));
+        const content = refs
+          .map((r) => "button [ref=" + r.refId + '] "Keep [ref=1]"')
+          .join("\n");
+        last = { content, targetId };
+        return nativeSnapshot({ refs, content });
+      },
+    };
+    try {
+      await page.snapshot(full);
+      loaderId = "doc-b";
+      const fresh = await page.snapshot(full);
+      assert.equal(last.targetId, page.targetId);
+      const expected =
+        'button [ref=3] "Keep [ref=1]"\nbutton [ref=4] "Keep [ref=1]"';
+      assert.ok(fresh.endsWith(expected));
+      assert.notEqual(last.content, expected);
+      await assert.rejects(
+        page.snapshot({ scope: "subtree", root: "@1" }),
+        /Stale ref/,
+      );
+      const resumed = taskForRound(fixture, "second", {
+        ...services,
+        ledger: new PageLedgerStore({ rootDir: fixture.rootDir }),
+        pageRefs: new PageRefRegistry(),
+      }).page(page.label);
+      assert.ok((await resumed.snapshot(full)).endsWith(expected));
+      assert.ok(
+        (await resumed.snapshot({ scope: "subtree", root: "@4" })).endsWith(
+          'button [ref=4] "Keep [ref=1]"',
+        ),
+      );
+      nodes = [22, 11, 33];
+      const reordered = await resumed.snapshot(full);
+      assert.match(
+        reordered,
+        /button \[ref=4\] "Keep \[ref=1\]"\nbutton \[ref=3\] "Keep \[ref=1\]"\nbutton \[ref=5\]/,
+      );
+      assert.equal(await resumed.snapshot(full), reordered);
+      assert.match(
+        await resumed.snapshot({ scope: "subtree", root: "@5" }),
+        /button \[ref=5\] "Keep \[ref=1\]"/,
+      );
+    } finally {
+      if (original === undefined) delete globalThis.ego;
+      else globalThis.ego = original;
+    }
+  });
+});
+
+test("Page supplies only changed positions before reading native snapshot text", async () => {
+  await withFixture(async (fixture) => {
+    const original = globalThis.ego;
+    delete fixture.services.snapshot;
+    const page = await openTestPage(
+      taskForRound(fixture, "slots"),
+      "https://example.test",
+    );
+    let nodes = [22, 11];
+    const seen = [];
+    globalThis.ego = {
+      async snapshot({ deferRefText }) {
+        assert.equal(deferRefText, true);
+        const refs = nodes.map((backendNodeId, i) => ({
+          backendNodeId,
+          refId: i + 1,
+          frameProvenance: "page",
+          role: "button",
+        }));
+        const originalIds = refs.map((r) => r.refId);
+        return {
+          snapshotVersion: 2,
+          refs,
+          pageRefIds: null,
+          get content() {
+            seen.push(this.pageRefIds && Array.from(this.pageRefIds));
+            return originalIds
+              .map(
+                (n, i) =>
+                  "button [ref=" +
+                  (this.pageRefIds?.[i] || n) +
+                  '] "literal [ref=1]"',
+              )
+              .join("\n");
+          },
+        };
+      },
+    };
+    try {
+      await page.snapshot();
+      nodes = [11, 22, 33];
+      const full = await page.snapshot({ scope: "full_page" });
+      assert.deepEqual(seen, [null, [2, 1, 0]]);
+      assert.ok(
+        full.endsWith(
+          'button [ref=2] "literal [ref=1]"\nbutton [ref=1] "literal [ref=1]"\nbutton [ref=3] "literal [ref=1]"',
+        ),
+      );
+      nodes = [22, 11, 33];
+      await page.snapshot({ scope: "full_page" });
+      assert.deepEqual(seen, [null, [2, 1, 0], null]);
+    } finally {
+      if (original === undefined) delete globalThis.ego;
+      else globalThis.ego = original;
+    }
+  });
+});
+
+test("snapshot saves only changed public refs even when native ids restart", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const save = ledger.setPageRefs.bind(ledger);
+    let writes = 0;
+    ledger.setPageRefs = async (...args) => {
+      writes++;
+      return save(...args);
+    };
+    let loaderId = "original";
+    const baseCdp = fixture.services.cdp;
+    const first = { backendNodeId: 11, role: "button", name: "First" };
+    const second = { backendNodeId: 22, role: "button", name: "Second" };
+    let nodes = [first, second];
+    const services = {
+      ledger,
+      async cdp(method, params, sessionId) {
+        if (method === "Page.getFrameTree")
+          return { frameTree: { frame: { id: "main", loaderId } } };
+        return baseCdp(method, params, sessionId);
+      },
+      async snapshot() {
+        const refs = nodes.map((node, i) => ({
+          ...node,
+          refId: i + 1,
+          frameProvenance: "page",
+        }));
+        return {
+          snapshotVersion: 2,
+          refs,
+          content: refs
+            .map((r) => r.role + ' "' + r.name + '" [ref=' + r.refId + "]")
+            .join("\n"),
+        };
+      },
+    };
+    const page = await openTestPage(
+      taskForRound(fixture, "first", services),
+      "https://example.test/buttons",
+    );
+    writes = 0;
+    const full = { scope: "full_page" };
+    await page.snapshot(full);
+    assert.equal(writes, 1);
+    nodes = [second, first];
+    assert.match(await page.snapshot(full), /"Second" \[ref=2\]/);
+    nodes = [second];
+    assert.match(await page.snapshot(), /"Second" \[ref=2\]/);
+    assert.match(
+      await page.snapshot({ scope: "subtree", root: "@2" }),
+      /"Second" \[ref=2\]/,
+    );
+    assert.equal(writes, 1, "same public mapping despite native renumbering");
+
+    const resumed = taskForRound(fixture, "next", {
+      ...services,
+      pageRefs: new PageRefRegistry(),
+    }).page(page.label);
+    await resumed.snapshot();
+    assert.equal(writes, 1, "resume from persisted state");
+    second.name = "Renamed";
+    await resumed.snapshot();
+    assert.equal(writes, 2);
+    assert.equal(
+      (await ledger.getPage(7, page.label)).refs.refs[1].name,
+      "Renamed",
+    );
+    await resumed.snapshot(full);
+    await resumed.snapshot(full);
+    assert.equal(writes, 3, "expire omitted ref exactly once");
+    await assert.rejects(() => resumed.click("@1"), /Stale ref/);
+    nodes = [first];
+    await resumed.snapshot();
+    assert.equal(writes, 4, "reactivate a previously omitted node");
+    nodes = [];
+    loaderId = "next";
+    await resumed.snapshot();
+    await resumed.snapshot();
+    assert.equal(
+      writes,
+      5,
+      "save document invalidation even for empty partial results",
+    );
+    const state = (await ledger.getPage(7, page.label)).refs;
+    assert.equal(state.nextRef, 3);
+    assert.ok(state.refs.every((r) => !r.active));
+  });
+});
+
 test("a viewport snapshot preserves previously registered offscreen iframe refs", async () => {
   await withFixture(async (fixture) => {
     const snapshotFixture = async ({ scope }) => {
@@ -3743,6 +4179,247 @@ test("a subtree snapshot preserves refs outside the observed subtree", async () 
   });
 });
 
+test("date fill leaves a replacement row untouched after scrolling", async () => {
+  await withFixture(async (fixture) => {
+    const events = [];
+    const field = {
+      nodeName: "INPUT",
+      tagName: "INPUT",
+      type: "date",
+      isConnected: true,
+      value: "2026-01-01",
+      ownerDocument: { defaultView: { getComputedStyle: () => ({}) } },
+      getBoundingClientRect: () => ({ width: 120, height: 24 }),
+      focus() {},
+      dispatchEvent(event) {
+        events.push(event.type);
+      },
+    };
+    let recycled = false;
+    const task = taskForRound(fixture, "round-a", {
+      async snapshot(options) {
+        if (options.expectedRowContext) return { rowMatches: !recycled };
+        return {
+          snapshotVersion: 2,
+          content: 'textbox [ref=1] "Date"',
+          refs: [
+            {
+              refId: 1,
+              role: "textbox",
+              backendNodeId: 21,
+              frameProvenance: "page",
+              rowContext: "123",
+            },
+          ],
+        };
+      },
+      async cdp(method, params, ...rest) {
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          params.type === "mouseWheel" &&
+          !recycled
+        ) {
+          recycled = true;
+          field.value = "2026-03-01";
+        }
+        if (
+          method === "Runtime.callFunctionOn" &&
+          params.functionDeclaration.includes("fillPreparation")
+        ) {
+          // Run the actual direct-value branch instead of the fixture's text input stub.
+          const prepare = Function(`return (${params.functionDeclaration})`)();
+          const value = prepare.apply(
+            field,
+            params.arguments.map((arg) => arg.value),
+          );
+          return { result: { type: "object", value } };
+        }
+        return fixture.services.cdp(method, params, ...rest);
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/orders");
+    await page.snapshot();
+    await page.fill("@1", "2026-02-01");
+    assert.equal(field.value, "2026-02-01");
+    assert.deepEqual(events, ["input", "change"]);
+    events.length = 0;
+    fixture.scrollNextClickPoint();
+    await assert.rejects(page.fill("@1", "2026-04-01"), /Stale ref: @1/);
+    assert.ok(recycled);
+    assert.equal(field.value, "2026-03-01");
+    assert.deepEqual(events, []);
+  });
+});
+
+test("click refuses a row recycled by mouseMoved before the press", async () => {
+  await withFixture(async (fixture) => {
+    const moved = () =>
+      fixture.calls.some(
+        ([, method, params]) =>
+          method === "Input.dispatchMouseEvent" && params.type === "mouseMoved",
+      );
+    const page = await openTestPage(
+      taskForRound(fixture, "round-a", {
+        async snapshot(options) {
+          if (options.expectedRowContext) return { rowMatches: !moved() };
+          return {
+            snapshotVersion: 2,
+            content: 'button [ref=1] "Open"',
+            refs: [
+              {
+                refId: 1,
+                role: "button",
+                backendNodeId: 21,
+                frameProvenance: "page",
+                rowContext: "123",
+              },
+            ],
+          };
+        },
+      }),
+      "https://example.test/orders",
+    );
+    await page.snapshot();
+    await assert.rejects(page.click("@1"), /Stale ref: @1/);
+    assert.ok(moved());
+    assert.ok(
+      !fixture.calls.some(
+        ([, method, params]) =>
+          method === "Input.dispatchMouseEvent" &&
+          params.type === "mousePressed",
+      ),
+    );
+  });
+});
+
+test("row actions check the saved record before input even without a new observation", async () => {
+  await withFixture(async (fixture) => {
+    let matches = true;
+    const checks = [];
+    const overrides = {
+      async snapshot(options) {
+        if (options.scope === "subtree") {
+          checks.push(options);
+          return { rowMatches: matches };
+        }
+        return {
+          snapshotVersion: 2,
+          content:
+            'button [ref=1] "Open"\nbutton [ref=2] "Choose"\nbutton [ref=3] "Help"',
+          refs: [1, 2, 3].map((refId) => ({
+            refId,
+            role: "button",
+            backendNodeId: 20 + refId,
+            frameProvenance: "page",
+            ...(refId !== 3 ? { rowContext: "18446744073709551614" } : {}),
+          })),
+        };
+      },
+    };
+    const page = await openTestPage(
+      taskForRound(fixture, "round-a", overrides),
+      "https://example.test/orders",
+    );
+    await page.snapshot();
+    const next = taskForRound(fixture, "round-b", {
+      ...overrides,
+      pageRefs: new PageRefRegistry(),
+    }).page(page.label);
+    await next.click("@3");
+    await next.click("@1");
+    matches = false;
+    await assert.rejects(next.click("@1"), /Stale ref: @1/);
+    matches = true;
+    await assert.rejects(next.click("@2"), /Stale ref: @2/);
+    await assert.rejects(next.click("@1"), /Stale ref: @1/);
+    await next.click("@3");
+    assert.deepEqual(
+      checks.map((q) => [
+        q.root,
+        q.targetId,
+        q.frameId,
+        q.expectedRowContext,
+        q.includeStableLocator,
+      ]),
+      Array(3).fill([21, page.targetId, "", "18446744073709551614", false]),
+    );
+    assert.deepEqual(
+      fixture.calls
+        .filter(([, method]) => method === "DOM.resolveNode")
+        .map(([, , params]) => params.backendNodeId),
+      [23, 21, 23],
+    );
+    assert.match(await next.snapshot(), /ref=4\]/);
+  });
+});
+
+test("a row action requires a positive check from the owning frame", async () => {
+  await withFixture(async (fixture) => {
+    const checks = [];
+    const task = taskForRound(fixture, "round-a", {
+      async ensureFrameSessions() {
+        return new Map([["frame-child", "session:target-1"]]);
+      },
+      async snapshot(options) {
+        if (options.expectedRowContext) {
+          checks.push(options.frameId);
+          if (checks.length === 1) throw new Error("Native read failed");
+          return { snapshotVersion: 2, refs: [] };
+        }
+        return {
+          snapshotVersion: 2,
+          content: 'iframe\n  button [ref=1] "Open"',
+          refs: [
+            {
+              refId: 1,
+              role: "button",
+              backendNodeId: 21,
+              rowContext: "42",
+              frameId: "frame-child",
+              frameProvenance: "frame",
+            },
+          ],
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/orders");
+    await page.snapshot();
+    await assert.rejects(page.click("@1"), /Native read failed/);
+    await assert.rejects(page.click("@1"), /Stale ref: @1/);
+    assert.deepEqual(checks, ["frame-child", "frame-child"]);
+    assert(!fixture.calls.some(([, method]) => method === "DOM.resolveNode"));
+  });
+});
+
+test("a recycled row cannot return a new order for an old subtree root", async () => {
+  await withFixture(async (fixture) => {
+    let rowContext = "A";
+    const requests = [];
+    const task = taskForRound(fixture, "round-a", {
+      async snapshot({ root }) {
+        requests.push(root);
+        return {
+          content: 'button "Choose" [ref=1]',
+          refs: [{ refId: 1, backendNodeId: 21, role: "button", rowContext }],
+        };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/orders");
+    const read = () => page.snapshot({ scope: "subtree", root: "@1" });
+    await page.snapshot();
+    assert.match(await read(), /\[ref=1\]/);
+    rowContext = "B";
+    await assert.rejects(read, /Stale ref: @1/);
+    await assert.rejects(read, /Stale ref: @1/);
+    assert.deepEqual(requests, [undefined, 21, 21]);
+    assert.match(await page.snapshot(), /\[ref=2\]/);
+    assert.match(
+      await page.snapshot({ scope: "subtree", root: "@2" }),
+      /\[ref=2\]/,
+    );
+  });
+});
+
 test("subtree snapshots preserve saved sibling roots when native refs are reused", async () => {
   await withFixture(async (fixture) => {
     const requestedRoots = [];
@@ -3781,7 +4458,7 @@ test("subtree snapshots preserve saved sibling roots when native refs are reused
   });
 });
 
-test("a subtree snapshot inherits the root ref frame provenance", async () => {
+test("a subtree preserves native frame provenance without inferring it from indentation", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a", {
       async ensureFrameSessions() {
@@ -3790,6 +4467,7 @@ test("a subtree snapshot inherits the root ref frame provenance", async () => {
       async snapshot(options) {
         if (options.scope === "full_page") {
           return {
+            snapshotVersion: 2,
             content: [
               "root",
               "  iframe [ref=11]",
@@ -3797,10 +4475,17 @@ test("a subtree snapshot inherits the root ref frame provenance", async () => {
               '      button "Frame root" [ref=21]',
             ].join("\n"),
             refs: [
-              { refId: 11, backendNodeId: 11, role: "iframe" },
+              {
+                refId: 11,
+                backendNodeId: 11,
+                role: "iframe",
+                frameProvenance: "page",
+              },
               {
                 refId: 21,
                 backendNodeId: 21,
+                frameId: "frame-child",
+                frameProvenance: "frame",
                 role: "button",
                 name: "Frame root",
               },
@@ -3808,22 +4493,35 @@ test("a subtree snapshot inherits the root ref frame provenance", async () => {
           };
         }
         return {
+          snapshotVersion: 2,
           content: [
             'button "Frame root" [ref=21]',
             '  link "Frame child" [ref=22]',
+            "  iframe",
+            '    button "Unresolved [ref=22]" [ref=23]',
           ].join("\n"),
           refs: [
             {
               refId: 21,
               backendNodeId: 21,
+              frameId: "frame-child",
+              frameProvenance: "frame",
               role: "button",
               name: "Frame root",
             },
             {
               refId: 22,
               backendNodeId: 22,
+              frameId: "frame-child",
+              frameProvenance: "frame",
               role: "link",
               name: "Frame child",
+            },
+            {
+              refId: 23,
+              backendNodeId: 23,
+              role: "button",
+              frameProvenance: "unknown",
             },
           ],
         };
@@ -3834,6 +4532,11 @@ test("a subtree snapshot inherits the root ref frame provenance", async () => {
 
     await page.snapshot({ scope: "subtree", root: "@21" });
 
+    const unresolved = fixture.services.pageRefs
+      .forTarget(page.targetId)
+      .get("23");
+    assert.equal(unresolved.frameProvenance, "unknown");
+    assert.equal(unresolved.frameId, undefined);
     assert.deepEqual(
       fixture.services.pageRefs.forTarget(page.targetId).get("22"),
       {
@@ -3859,6 +4562,7 @@ test("a subtree snapshot rooted in an iframe passes the root frameId to native s
         nativeOptions.push({ ...options });
         if (options.scope === "full_page") {
           return {
+            snapshotVersion: 2,
             content: [
               "root",
               '  text "browsing context" [ref=8]',
@@ -3869,12 +4573,23 @@ test("a subtree snapshot rooted in an iframe passes the root frameId to native s
             refs: [
               // backendNodeId is only unique per renderer, so the main
               // document and the cross-origin frame can share one.
-              { refId: 8, backendNodeId: 8, role: "text" },
-              { refId: 11, backendNodeId: 11, role: "iframe" },
+              {
+                refId: 8,
+                backendNodeId: 8,
+                role: "text",
+                frameProvenance: "page",
+              },
+              {
+                refId: 11,
+                backendNodeId: 11,
+                role: "iframe",
+                frameProvenance: "page",
+              },
               {
                 refId: 21,
                 backendNodeId: 8,
                 frameId: "frame-child",
+                frameProvenance: "frame",
                 role: "button",
                 name: "Frame root",
               },
@@ -4075,9 +4790,17 @@ test("a subtree snapshot with a locator root inside an iframe passes frameId and
       async snapshot(options) {
         nativeOptions.push({ ...options });
         return {
+          snapshotVersion: 2,
           content: 'dialog "Embedded"\n  button "Confirm" [ref=1]',
           refs: [
-            { refId: 1, backendNodeId: 33, role: "button", name: "Confirm" },
+            {
+              refId: 1,
+              backendNodeId: 33,
+              frameId: "frame-child",
+              frameProvenance: "frame",
+              role: "button",
+              name: "Confirm",
+            },
           ],
         };
       },
@@ -4098,6 +4821,91 @@ test("a subtree snapshot with a locator root inside an iframe passes frameId and
     assert.equal(stored.frameProvenance, "frame");
   });
 });
+
+for (const scenario of [
+  "stable",
+  "swap",
+  "duplicate",
+  "unchanged",
+  "unrelated",
+  "timeout",
+  "churn",
+]) {
+  test(`locator snapshot during child frame transition: ${scenario}`, async () => {
+    await withFixture(async (fixture) => {
+      const main = "session:target-1";
+      let discoveries = 0;
+      let probes = 0;
+      const roots = [];
+      const baseCdp = fixture.services.cdp;
+      const task = taskForRound(fixture, "round-a", {
+        async ensureFrameSessions() {
+          discoveries++;
+          const remote =
+            probes > 0 && ["swap", "duplicate", "timeout"].includes(scenario);
+          const id = scenario === "churn" ? `child-${probes}` : "child";
+          const frames = new Map([[id, remote ? "remote" : main]]);
+          if (scenario === "unrelated")
+            frames.set("other", probes ? "remote" : main);
+          return frames;
+        },
+        async cdp(method, params, sessionId) {
+          if (method === "Page.getFrameTree") {
+            const id = sessionId === main ? "main" : "child";
+            return { frameTree: { frame: { id, loaderId: id } } };
+          }
+          if (method === "Accessibility.getFullAXTree") {
+            if (params.frameId) {
+              probes++;
+              if (scenario === "timeout") throw new Error("AX read timeout");
+              if (scenario !== "stable")
+                throw new Error("Frame with the given frameId is not found.");
+              return { nodes: [] };
+            }
+            if (sessionId !== main && scenario !== "duplicate")
+              return { nodes: [] };
+            return {
+              nodes: [
+                {
+                  role: { value: "link" },
+                  name: { value: "Example" },
+                  backendDOMNodeId: probes ? 2 : 1,
+                },
+              ],
+            };
+          }
+          return baseCdp(method, params, sessionId);
+        },
+        async snapshot(options) {
+          roots.push(options.root);
+          return { snapshotVersion: 2, content: "example", refs: [] };
+        },
+      });
+      const page = await openTestPage(task, "https://example.test/swap");
+      const reading = page.snapshot({
+        scope: "subtree",
+        root: 'loc=role:link[name="Example"]',
+      });
+      if (scenario === "stable" || scenario === "swap") {
+        await reading;
+        assert.deepEqual(roots, [scenario === "swap" ? 2 : 1]);
+        assert.equal(discoveries, scenario === "swap" ? 3 : 2);
+      } else {
+        await assert.rejects(
+          reading,
+          scenario === "duplicate"
+            ? /matched 2 elements/
+            : scenario === "timeout"
+              ? /AX read timeout/
+              : /Frame with the given frameId/,
+        );
+        assert.deepEqual(roots, []);
+        if (scenario === "timeout") assert.equal(discoveries, 1);
+      }
+      assert.equal(probes, scenario === "churn" ? 3 : 1);
+    });
+  });
+}
 
 test("a subtree snapshot with a locator root re-resolves when the document commits mid-capture", async () => {
   await withFixture(async (fixture) => {

@@ -6,6 +6,270 @@ import {
   validatePageRefState,
 } from "../dist/src/page-ref-registry.js";
 
+test("only changed ids need rewriting across full and partial snapshots", () => {
+  const registry = new PageRefRegistry();
+  const slots = () => ({ pageRefIds: null });
+  let changed = slots();
+  registry.replace(
+    "page",
+    [
+      { refId: 1, backendNodeId: 21 },
+      { refId: 2, backendNodeId: 35 },
+    ],
+    changed,
+  );
+  assert.equal(changed.pageRefIds, null);
+  changed = slots();
+  registry.merge("page", [{ refId: 1, backendNodeId: 35 }], changed);
+  assert.deepEqual([...changed.pageRefIds], [2]);
+  changed = slots();
+  registry.replace(
+    "page",
+    [
+      { refId: 1, backendNodeId: 35 },
+      { refId: 2, backendNodeId: 21 },
+      { refId: 3, backendNodeId: 61 },
+    ],
+    changed,
+  );
+  // Zero keeps the id the browser already rendered.
+  assert.deepEqual([...changed.pageRefIds], [2, 1, 0]);
+});
+
+for (const operation of ["replace", "merge"]) {
+  test(operation + " retires a reused row target even across rounds", () => {
+    const registry = new PageRefRegistry();
+    const control = {
+      backendNodeId: 7,
+      documentId: "doc",
+      role: "button",
+      name: "Select",
+      refId: 1,
+    };
+    registry.replace("page", [{ ...control, rowContext: "row-a" }]);
+    const restored = new PageRefRegistry();
+    restored.restore("page", registry.exportState("page"));
+    const second = { ...control, rowContext: "row-b" };
+    restored[operation]("page", [second]);
+    assert.notEqual(second.refId, 1);
+    assert.equal(restored.forTarget("page").get("1"), undefined);
+    assert.equal(restored.isInvalidated("page", "1"), true);
+    const renamed = { ...control, name: "Selected", rowContext: "row-b" };
+    restored.merge("page", [renamed]);
+    assert.equal(renamed.refId, second.refId);
+    const back = { ...control, rowContext: "row-a" };
+    restored.merge("page", [back]);
+    assert.notEqual(back.refId, 1);
+    assert.notEqual(back.refId, second.refId);
+  });
+}
+
+test("temporarily filtering a row does not change its refs when it returns", () => {
+  const registry = new PageRefRegistry();
+  const first = { refId: 1, backendNodeId: 11, rowContext: "A" };
+  registry.replace("tab", [first]);
+  registry.replace("tab", []);
+  assert.equal(registry.forTarget("tab").get("1"), undefined);
+  const back = { ...first };
+  registry.replace("tab", [back]);
+  assert.equal(back.refId, 1);
+});
+
+test("a partial row change retires unobserved siblings in that document only", () => {
+  const registry = new PageRefRegistry();
+  const first = {
+    frameId: "a",
+    documentId: "doc-a",
+    backendNodeId: 11,
+    rowContext: "A",
+  };
+  const sibling = { ...first, backendNodeId: 12 };
+  registry.replace("tab", [
+    { ...first, refId: 1 },
+    { ...sibling, refId: 2 },
+    { ...sibling, frameId: "b", documentId: "doc-b", refId: 3 },
+    { ...sibling, backendNodeId: 13, rowContext: "C", refId: 4 },
+  ]);
+  const updated = { ...first, rowContext: "B", refId: 1 };
+  registry.merge("tab", [updated]);
+  const resumed = new PageRefRegistry();
+  resumed.restore("tab", registry.exportState("tab"));
+  const refs = resumed.forTarget("tab");
+  assert.equal(refs.get("1"), undefined);
+  assert.equal(refs.get("2"), undefined);
+  assert.equal(refs.get("3").frameId, "b");
+  assert.equal(refs.get("4").backendNodeId, 13);
+  assert.equal(refs.get(String(updated.refId)).backendNodeId, 11);
+  const back = { ...sibling, refId: 2 };
+  resumed.merge("tab", [back]);
+  assert.notEqual(back.refId, 2);
+  assert.equal(resumed.forTarget("tab").get("2"), undefined);
+});
+
+test("snapshot write decisions follow the persisted mapping across rounds", () => {
+  const button = {
+    backendNodeId: 17,
+    role: "button",
+    name: "Open",
+    frameId: "left",
+    frameProvenance: "frame",
+    documentId: "document",
+    rowContext: "a",
+  };
+  let saved;
+  function capture(replace, changes) {
+    const registry = new PageRefRegistry();
+    registry.restore("tab", saved);
+    const native = changes.map((fields, i) => ({
+      ...button,
+      ...fields,
+      refId: i + 1,
+    }));
+    const dirty = registry.registerSnapshot("tab", native, replace, {
+      pageRefIds: null,
+    });
+    const next = JSON.parse(JSON.stringify(registry.exportState("tab")));
+    assert.equal(dirty, JSON.stringify(next) !== JSON.stringify(saved));
+    if (dirty) saved = next;
+  }
+  capture(true, [{}, { frameId: "right" }]);
+  capture(true, [{ frameId: "right" }, {}]);
+  capture(false, [{}]);
+  for (const change of [
+    { name: "Edit" },
+    { role: "link" },
+    { frameProvenance: "page" },
+    { rowContext: "b" },
+    {},
+    { documentId: "next" },
+    { frameProvenance: "unknown" },
+  ]) {
+    capture(false, [change]);
+    capture(false, [change]);
+  }
+  capture(true, []);
+  capture(true, []);
+  capture(false, [{}]);
+});
+
+test("frozen versions reuse an index only while the mapping is unchanged", () => {
+  const registry = new PageRefRegistry();
+  const item = { refId: "1", backendNodeId: 31, documentId: "a", active: true };
+  const state = Object.freeze({
+    nextRef: 2,
+    refs: Object.freeze([Object.freeze(item)]),
+  });
+  const restore = () => {
+    registry.restore("page", state, "snapshot");
+    return registry.forTarget("page");
+  };
+  const original = restore();
+  registry.registerSnapshot("page", [{ ...item, refId: 7 }], false);
+  assert.equal(restore(), original);
+  for (const change of [
+    () => registry.invalidate("page"),
+    () => registry.clear("page"),
+    () => registry.invalidateChangedDocuments("page", new Map([["", "b"]])),
+    () => registry.registerSnapshot("page", [], true),
+    () =>
+      registry.registerSnapshot(
+        "page",
+        [{ ...item, rowContext: "new" }],
+        false,
+      ),
+    () => registry.restore("page", { nextRef: 2, refs: [] }),
+  ]) {
+    change();
+    assert.equal(registry.forTarget("page").get("1"), undefined);
+    assert.equal(restore().get("1").backendNodeId, 31);
+    assert.deepEqual(registry.exportState("page"), state);
+  }
+});
+
+test("frozen versions track omissions, reassignment and changed frame documents", () => {
+  const registry = new PageRefRegistry();
+  const left = {
+    refId: "1",
+    backendNodeId: 8,
+    frameId: "a",
+    documentId: "A",
+    active: true,
+  };
+  const right = { ...left, refId: "2", frameId: "b", documentId: "B" };
+  const state = Object.freeze({
+    nextRef: 3,
+    refs: Object.freeze([Object.freeze(left), Object.freeze(right)]),
+  });
+  const restore = () => registry.restore("page", state, "snapshot");
+  const docs = new Map([
+    ["a", "A"],
+    ["b", "B"],
+  ]);
+  restore();
+  assert.equal(registry.invalidateChangedDocuments("page", docs), false);
+  for (const replace of [false, true, false]) {
+    const changed = { pageRefIds: null };
+    const sample = replace
+      ? [{ ...left }, { ...right }]
+      : [{ ...right, refId: 1 }];
+    assert.equal(
+      registry.registerSnapshot("page", sample, replace, changed),
+      false,
+    );
+    if (!replace) assert.deepEqual([...changed.pageRefIds], [2]);
+    restore();
+  }
+  assert.equal(registry.registerSnapshot("page", [{ ...left }], true), true);
+  assert.equal(registry.isInvalidated("page", "2"), true);
+  restore();
+  registry.invalidateChangedDocuments("page", docs);
+  docs.set("b", "new");
+  assert.equal(registry.invalidateChangedDocuments("page", docs), true);
+  assert.equal(registry.isInvalidated("page", "2"), true);
+  assert.equal(registry.forTarget("page").get("1").frameId, "a");
+  restore();
+  assert.equal(registry.registerSnapshot("page", [{ ...right }], false), false);
+  const replacement = { ...right, rowContext: "other" };
+  assert.equal(registry.registerSnapshot("page", [replacement], false), true);
+  assert.equal(replacement.refId, 3);
+  assert.equal(registry.isInvalidated("page", "2"), true);
+});
+
+test("unchanged documents and retained tombstones need no new ledger write", () => {
+  const registry = new PageRefRegistry();
+  registry.replace("tab", [
+    { refId: 1, backendNodeId: 21, documentId: "one", frameId: "f" },
+  ]);
+  const docs = new Map([["f", "one"]]);
+  assert.equal(registry.invalidateChangedDocuments("tab", docs), false);
+  docs.set("f", "two");
+  assert.equal(registry.invalidateChangedDocuments("tab", docs), true);
+  assert.equal(registry.invalidateChangedDocuments("tab", docs), false);
+  assert.equal(registry.isInvalidated("tab", "1"), true);
+});
+
+test("restored mappings stay frame-local when just one document changes", () => {
+  const registry = new PageRefRegistry();
+  registry.replace("page", [
+    { refId: 1, backendNodeId: 22, documentId: "one", frameId: "left" },
+    { refId: 2, backendNodeId: 22, documentId: "two", frameId: "right" },
+  ]);
+  const state = registry.exportState("page");
+  const restored = new PageRefRegistry();
+  restored.restore("page", state);
+  const docs = new Map([
+    ["left", "one"],
+    ["right", "two"],
+  ]);
+  restored.invalidateChangedDocuments("page", docs);
+  assert.equal(restored.forTarget("page").get("1").frameId, "left");
+  docs.set("right", "replacement");
+  restored.invalidateChangedDocuments("page", docs);
+  assert.equal(restored.forTarget("page").get("2"), undefined);
+  assert.equal(restored.forTarget("page").get("1").frameId, "left");
+  assert.equal(state.refs[1].active, true);
+});
+
 test("equal backend ids in different frames retain distinct public refs", () => {
   const registry = new PageRefRegistry();
   registry.replace("page", [
@@ -241,4 +505,29 @@ test("inactive refs of the current document keep their public ids", () => {
   ];
   registry.merge("page-target", later);
   assert.equal(later[0].refId, 8000);
+});
+
+test("rendering from a subtree ref cannot introduce skipped or recycled public ids", () => {
+  const registry = new PageRefRegistry();
+  registry.replace("tab", [
+    { refId: 1, backendNodeId: 44 },
+    { refId: 2, backendNodeId: 22 },
+  ]);
+  const reordered = [22, 44, 55].map((backendNodeId, i) => ({
+    refId: i + 1,
+    backendNodeId,
+  }));
+  const changes = { pageRefIds: null };
+  registry.registerSnapshot("tab", reordered, false, changes);
+  assert.deepEqual(
+    reordered.map((r) => r.refId),
+    [2, 1, 3],
+  );
+  assert.deepEqual([...changes.pageRefIds], [2, 1, 0]);
+  const current = registry.exportState("tab");
+  assert.equal(current.nextRef, 4);
+  const again = [{ refId: 1, backendNodeId: 55 }];
+  registry.registerSnapshot("tab", again, false, { pageRefIds: null });
+  assert.equal(again[0].refId, 3);
+  assert.deepEqual(registry.exportState("tab"), current);
 });

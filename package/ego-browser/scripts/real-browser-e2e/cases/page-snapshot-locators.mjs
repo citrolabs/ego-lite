@@ -32,11 +32,18 @@ export function pageSnapshotLocatorCase() {
         timeout: 2_000,
       });
     }
-    assertIncludes(
-      snapshot,
-      "loc=href:/nav-target?locator=unique",
-      "snapshot keeps a unique href locator"
-    );
+    const destination = snapshot.split("\\n").filter(line => line.includes("locator=unique"));
+    assertEqual(destination.length, 1, "snapshot keeps the unique link");
+    if (!destination[0].includes("loc=href:/nav-target?locator=unique")) {
+      assertIncludes(destination[0], "url=" + baseUrl + "/nav-target?locator=unique",
+        "compact snapshots keep the destination URL");
+      assertEqual(destination[0].split("locator=unique").length, 2,
+        "compact snapshots give the destination once");
+      const stable = 'loc=role:link[name="Unique destination"]';
+      assertIncludes(destination[0], stable, "unique link has a verified semantic locator");
+      await page.waitForSelector(stable, { state: "attached", timeout: 2_000 });
+    }
+    // Saved href locators must still work on either browser version.
     await page.waitForSelector("loc=href:/nav-target?locator=unique", {
       state: "attached",
       timeout: 2_000,

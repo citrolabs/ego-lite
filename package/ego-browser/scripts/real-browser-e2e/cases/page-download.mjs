@@ -311,15 +311,16 @@ export function pagePdfViewerDownloadCase() {
         timeout: 10_000,
       });
       const viewerDeadline = Date.now() + 10_000;
+      // Plain text leaves may omit the tag. Match the whole viewer line.
+      const pageCount = /^ *(?:text )?"60"$/m;
       let viewerSnapshot = "";
       while (Date.now() <= viewerDeadline) {
         viewerSnapshot = await preview.snapshot({ scope: "full_page" });
-        if (viewerSnapshot.includes('text "60"')) break;
+        if (pageCount.test(viewerSnapshot)) break;
         await preview.waitForTimeout(100);
       }
-      assertIncludes(
-        viewerSnapshot,
-        'text "60"',
+      assert(
+        pageCount.test(viewerSnapshot),
         "Chromium renders the complete 60-page PDF in its viewer"
       );
       const pendingDownload = preview.waitForEvent("download", {
