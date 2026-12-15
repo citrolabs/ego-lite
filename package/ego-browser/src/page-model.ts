@@ -598,6 +598,7 @@ type PageModelServices = {
   now(): number;
   /** Absolute `now()` time at which the running element action gives up. */
   actionDeadline?: number;
+  recheckRow?: () => Promise<void>;
   sleep(ms: number): Promise<void>;
   platform: string;
   pageBudget: number;
@@ -3372,8 +3373,13 @@ class Page {
               remainingMs,
               ...selectors,
             ),
-          ({ refMap, iframeSessions }, services) =>
-            operation(sessionId, refMap, iframeSessions, services),
+          ({ refMap, iframeSessions, recheckRow }, services) =>
+            operation(
+              sessionId,
+              refMap,
+              iframeSessions,
+              recheckRow ? { ...services, recheckRow } : services,
+            ),
         ),
       { guardFileChooser: options.guardFileChooser },
     );
@@ -3385,7 +3391,11 @@ class Page {
     sessionId: string,
     remainingMs: number,
     ...selectors: string[]
-  ): Promise<{ refMap: RefMap; iframeSessions: Map<string, string> }> {
+  ): Promise<{
+    refMap: RefMap;
+    iframeSessions: Map<string, string>;
+    recheckRow?: () => Promise<void>;
+  }> {
     const { refMap, stored } = await this.#refMapForAction(
       page,
       sessionId,
@@ -3398,33 +3408,42 @@ class Page {
     // A virtualized list can rebind the very same node between observations.
     // Only saved row handles need a native identity check. Never publish its
     // temporary subtree as a new set of Page refs.
+    const checks: (() => Promise<void>)[] = [];
     for (const selector of selectors) {
       const id = parseRef(selector);
       if (!id) continue;
       const saved = refMap.get(id);
       if (!saved?.rowContext) continue;
-      const check =
-        saved.frameProvenance === "unknown"
-          ? undefined
-          : await this.#services.snapshot({
-              scope: "subtree",
-              targetId: page.targetId,
-              root: saved.backendNodeId,
-              frameId: saved.frameId ?? "",
-              expectedRowContext: saved.rowContext,
-              includeStableLocator: false,
-            });
-      if (check?.rowMatches === true) continue;
-      if (check?.rowMatches === false && stored) {
-        this.#services.pageRefs.retireRow(page.targetId, id);
-        await this.#saveRefs(stored);
-      }
-      throw new ElementResolutionError(
-        `Stale ref: @${id}; take a new snapshot`,
-        "permanent",
-      );
+      const rowContext = saved.rowContext;
+      checks.push(async () => {
+        const check =
+          saved.frameProvenance === "unknown"
+            ? undefined
+            : await this.#services.snapshot({
+                scope: "subtree",
+                targetId: page.targetId,
+                root: saved.backendNodeId,
+                frameId: saved.frameId ?? "",
+                expectedRowContext: rowContext,
+                includeStableLocator: false,
+              });
+        if (check?.rowMatches === true) return;
+        if (check?.rowMatches === false && stored) {
+          this.#services.pageRefs.retireRow(page.targetId, id);
+          await this.#saveRefs(stored);
+        }
+        throw new ElementResolutionError(
+          `Stale ref: @${id}; take a new snapshot`,
+          "permanent",
+        );
+      });
     }
-    return { refMap, iframeSessions };
+    if (!checks.length) return { refMap, iframeSessions };
+    const recheckRow = async () => {
+      for (const check of checks) await check();
+    };
+    await recheckRow();
+    return { refMap, iframeSessions, recheckRow };
   }
 
   /**

@@ -478,7 +478,10 @@ export class PageLedgerStore {
   ): Promise<PageLedger> {
     assertSpaceId(spaceId);
     for (let conflicts = 0; ; conflicts++) {
-      const { ledger: current, files } = await this.#load(spaceId, mode);
+      const { ledger: current, files } = await this.#load(
+        spaceId,
+        mode ?? "write",
+      );
       // A ref writer only replaces one page. It can reuse the immutable
       // read used for registration without parsing all the other pages.
       const ledger = mode
@@ -508,14 +511,17 @@ export class PageLedgerStore {
    */
   async #load(
     spaceId: number,
-    mode?: "snapshot" | "refs",
+    mode?: "snapshot" | "refs" | "write",
   ): Promise<{ ledger: PageLedger; files: LedgerFile[] }> {
     for (let attempt = 0; ; attempt++) {
       try {
         return await this.#loadOnce(spaceId, mode);
       } catch (error) {
         if (
-          !(error instanceof LedgerLockedError) ||
+          !(
+            error instanceof LedgerLockedError ||
+            error instanceof LedgerWriteConflict
+          ) ||
           attempt >= LOCKED_READ_ATTEMPTS
         ) {
           throw error;
@@ -529,7 +535,7 @@ export class PageLedgerStore {
 
   async #loadOnce(
     spaceId: number,
-    mode?: "snapshot" | "refs",
+    mode?: "snapshot" | "refs" | "write",
   ): Promise<{ ledger: PageLedger; files: LedgerFile[] }> {
     const browserInstanceId = await this.#currentBrowserInstanceId();
     await this.#cleanupExpiredLedgers(browserInstanceId);
@@ -539,12 +545,16 @@ export class PageLedgerStore {
         file.path,
         spaceId,
         browserInstanceId,
-        file.seq && mode ? "snapshot" : undefined,
+        file.seq && mode && mode !== "write" ? "snapshot" : undefined,
       );
       if (ledger) return { ledger, files };
-      // Readers may fall back to an older version. A ref writer must not
+      // Readers may fall back to an older version. No writer may
       // publish over a newer mapping that is still being written.
       if (mode === "refs") throw new Error(REF_CONFLICT);
+      if (mode === "write")
+        throw new LedgerWriteConflict(
+          `Cannot update page ledger while ${file.path} is missing or incomplete`,
+        );
     }
     if (browserInstanceId === undefined || files.length > 0) {
       return { ledger: emptyLedger(spaceId, browserInstanceId), files };

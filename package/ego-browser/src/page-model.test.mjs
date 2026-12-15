@@ -4179,6 +4179,47 @@ test("a subtree snapshot preserves refs outside the observed subtree", async () 
   });
 });
 
+test("click refuses a row recycled by mouseMoved before the press", async () => {
+  await withFixture(async (fixture) => {
+    const moved = () =>
+      fixture.calls.some(
+        ([, method, params]) =>
+          method === "Input.dispatchMouseEvent" && params.type === "mouseMoved",
+      );
+    const page = await openTestPage(
+      taskForRound(fixture, "round-a", {
+        async snapshot(options) {
+          if (options.expectedRowContext) return { rowMatches: !moved() };
+          return {
+            snapshotVersion: 2,
+            content: 'button [ref=1] "Open"',
+            refs: [
+              {
+                refId: 1,
+                role: "button",
+                backendNodeId: 21,
+                frameProvenance: "page",
+                rowContext: "123",
+              },
+            ],
+          };
+        },
+      }),
+      "https://example.test/orders",
+    );
+    await page.snapshot();
+    await assert.rejects(page.click("@1"), /Stale ref: @1/);
+    assert.ok(moved());
+    assert.ok(
+      !fixture.calls.some(
+        ([, method, params]) =>
+          method === "Input.dispatchMouseEvent" &&
+          params.type === "mousePressed",
+      ),
+    );
+  });
+});
+
 test("row actions check the saved record before input even without a new observation", async () => {
   await withFixture(async (fixture) => {
     let matches = true;
@@ -4228,7 +4269,7 @@ test("row actions check the saved record before input even without a new observa
         q.expectedRowContext,
         q.includeStableLocator,
       ]),
-      Array(2).fill([21, page.targetId, "", "18446744073709551614", false]),
+      Array(3).fill([21, page.targetId, "", "18446744073709551614", false]),
     );
     assert.deepEqual(
       fixture.calls

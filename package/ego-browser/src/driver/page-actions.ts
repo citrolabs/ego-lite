@@ -28,6 +28,8 @@ type PageActionServices = {
   now?(): number;
   /** Absolute `now()` time at which the current action gives up. */
   actionDeadline?: number;
+  /** Scrolling and hover can recycle a row after initial resolution. */
+  recheckRow?: () => Promise<void>;
 };
 
 export type MouseButton = "left" | "middle" | "right";
@@ -349,6 +351,7 @@ export async function clickInPage(
           { hitTest: !options.force && !target.frameId },
         );
       }
+      if (services.recheckRow) await services.recheckRow();
       await dispatchMouseEvent(services, target.sessionId, {
         type: "mousePressed",
         x: point.x,
@@ -531,6 +534,7 @@ export async function fillInPage(
       actionObjectId,
       "input",
     );
+    if (services.recheckRow) await services.recheckRow();
     await dispatchFillInput(services, resolved.sessionId, value, clearFirst);
     let outcome = await verifyFillOutcome(
       services,
@@ -575,6 +579,7 @@ export async function fillInPage(
         actionObjectId,
         "input",
       );
+      if (services.recheckRow) await services.recheckRow();
       await dispatchFillInput(services, resolved.sessionId, value, clearFirst);
       outcome = await verifyFillOutcome(
         services,
@@ -991,6 +996,7 @@ async function clickResolvedElement(
       modifiers: 0,
     });
   }
+  if (services.recheckRow) await services.recheckRow();
   await dispatchMouseEvent(services, sessionId, {
     type: "mousePressed",
     x: point.x,

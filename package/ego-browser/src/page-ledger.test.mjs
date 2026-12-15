@@ -635,19 +635,29 @@ test(
   },
 );
 
-test("a version that is gone or still being written falls back to the previous one", async () => {
+test("readers can fall back but addPage waits for pending refs", async () => {
   await withTempLedger(async (rootDir) => {
-    const store = new PageLedgerStore({ rootDir });
+    const path = join(rootDir, "space-5.2.json");
+    const store = new PageLedgerStore({
+      rootDir,
+      sleep: async () => {
+        await writeFile(path, JSON.stringify(pending));
+      },
+    });
     await store.addPage(5, "target-a");
-    await writeFile(
-      join(rootDir, "space-5.2.json"),
-      '{"spaceId": 5, "nextLabel": 3, "usedLabels": ["p1", "p2"], "pages": {',
-    );
-
+    const pending = await store.read(5);
+    pending.pages.p1.refs = {
+      nextRef: 2,
+      refs: [{ refId: "1", active: true, backendNodeId: 99 }],
+    };
+    await writeFile(path, '{"spaceId": 5,');
     assert.deepEqual(Object.keys((await store.read(5)).pages), ["p1"]);
-
     const page = await store.addPage(5, "target-b");
     assert.equal(page.label, "p2");
+    assert.deepEqual(
+      (await store.getPage(5, "p1")).refs,
+      pending.pages.p1.refs,
+    );
     assert.deepEqual(await readdir(rootDir), ["space-5.3.json"]);
   });
 });
