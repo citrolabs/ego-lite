@@ -2,6 +2,16 @@
 
 Read `install.md` first; it covers upgrading an older ego lite and the onboarding step shared by every platform. This file has the Windows install steps, the commands that confirm the installation, and Windows troubleshooting.
 
+## Administrator terminals
+
+ego lite refuses an `ego-browser` that runs as administrator. In an elevated terminal ("Run as administrator"), `ego-browser skill` still prints, but onboarding and every `ego-browser nodejs` call fail with:
+
+```
+ego lite closed the connection because ego-browser is running as administrator. Run ego-browser from a terminal that is not elevated.
+```
+
+When you see this error, stop and tell the user that this session is elevated, and ask them to start their agent again from a terminal that is not elevated. Do not rerun the command yourself through a non-elevated process (`runas`, `explorer.exe`, `ShellExecute`, a scheduled task): one call passes that way, but the user's session stays elevated, so every later `ego-browser` call fails the same way, and reporting the environment as ready would be wrong.
+
 ## Run the install script
 
 The install script lives at `scripts/install.ps1` in this skill and supports Windows 10 or later on x64 and Arm64. If ego lite is already installed, it changes nothing and prints the path of `ego-browser`. Otherwise it downloads the official installer, checks its signature, runs it, and then starts onboarding, which opens the ego lite app.
@@ -74,4 +84,5 @@ Then return to the user's original task, as `install.md` describes.
 
 - **`updater registration failed (exit code 75003, ...)`**: the user chose **No**, or the prompt timed out, while the script ran from your terminal. Ask the user before running the script again, because the rerun raises another prompt they must answer with **Yes**. Otherwise have them download the installer from https://lite.ego.app/ and run it themselves, outside your terminal.
 - **The script cannot run at all**: have the user download the installer from https://lite.ego.app/, run it, then open ego lite. If SmartScreen blocks the installer, have the user choose "More info" and then "Run anyway" in the SmartScreen dialog.
+- **`ego-browser is running as administrator`**: see "Administrator terminals" above; the user has to restart their agent from a terminal that is not elevated.
 - **Command still unavailable after onboarding**: use the full path the script printed (see above), or have the user open a new terminal. Otherwise have the user reopen ego lite, finish onboarding, and retry.
