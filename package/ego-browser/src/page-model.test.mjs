@@ -4179,6 +4179,78 @@ test("a subtree snapshot preserves refs outside the observed subtree", async () 
   });
 });
 
+test("date fill leaves a replacement row untouched after scrolling", async () => {
+  await withFixture(async (fixture) => {
+    const events = [];
+    const field = {
+      nodeName: "INPUT",
+      tagName: "INPUT",
+      type: "date",
+      isConnected: true,
+      value: "2026-01-01",
+      ownerDocument: { defaultView: { getComputedStyle: () => ({}) } },
+      getBoundingClientRect: () => ({ width: 120, height: 24 }),
+      focus() {},
+      dispatchEvent(event) {
+        events.push(event.type);
+      },
+    };
+    let recycled = false;
+    const task = taskForRound(fixture, "round-a", {
+      async snapshot(options) {
+        if (options.expectedRowContext) return { rowMatches: !recycled };
+        return {
+          snapshotVersion: 2,
+          content: 'textbox [ref=1] "Date"',
+          refs: [
+            {
+              refId: 1,
+              role: "textbox",
+              backendNodeId: 21,
+              frameProvenance: "page",
+              rowContext: "123",
+            },
+          ],
+        };
+      },
+      async cdp(method, params, ...rest) {
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          params.type === "mouseWheel" &&
+          !recycled
+        ) {
+          recycled = true;
+          field.value = "2026-03-01";
+        }
+        if (
+          method === "Runtime.callFunctionOn" &&
+          params.functionDeclaration.includes("fillPreparation")
+        ) {
+          // Run the actual direct-value branch instead of the fixture's text input stub.
+          const prepare = Function(`return (${params.functionDeclaration})`)();
+          const value = prepare.apply(
+            field,
+            params.arguments.map((arg) => arg.value),
+          );
+          return { result: { type: "object", value } };
+        }
+        return fixture.services.cdp(method, params, ...rest);
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/orders");
+    await page.snapshot();
+    await page.fill("@1", "2026-02-01");
+    assert.equal(field.value, "2026-02-01");
+    assert.deepEqual(events, ["input", "change"]);
+    events.length = 0;
+    fixture.scrollNextClickPoint();
+    await assert.rejects(page.fill("@1", "2026-04-01"), /Stale ref: @1/);
+    assert.ok(recycled);
+    assert.equal(field.value, "2026-03-01");
+    assert.deepEqual(events, []);
+  });
+});
+
 test("click refuses a row recycled by mouseMoved before the press", async () => {
   await withFixture(async (fixture) => {
     const moved = () =>

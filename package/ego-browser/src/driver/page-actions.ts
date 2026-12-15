@@ -495,6 +495,9 @@ export async function fillInPage(
       return details;
     }`;
     const prepare = async () => {
+      // Date, range and other direct inputs write during preparation itself.
+      // Scrolling or retry activation may have recycled the row.
+      if (services.recheckRow) await services.recheckRow();
       const preparation = await services.cdp(
         "Runtime.callFunctionOn",
         {
