@@ -20,6 +20,8 @@ import {
   isPageUnresponsiveError,
   PageUnresponsiveError,
   isBrowserRuntime,
+  isExecutionContextLostError,
+  isFrameLifecycleError,
   isPageDialogOpenedError,
   isSessionLostError,
   networkActivity,
@@ -36,7 +38,7 @@ import { assertNoSessionIdInParams, runtimeValue } from "./cdp-eval.js";
 import { withTemporaryClipboardText } from "./clipboard.js";
 import {
   captureScreenshotForSession,
-  snapshotRaw,
+  captureSnapshot,
   type CaptureScreenshotOptions,
   type SnapshotOptions,
 } from "./driver/observe.js";
@@ -80,6 +82,7 @@ import {
   type PageKeyboardTypeOptions,
 } from "./driver/page-keyboard.js";
 import {
+  PageNavigationTimeoutError,
   isTransientElementError,
   navigateInPage,
   reloadInPage,
@@ -92,7 +95,10 @@ import {
   type PageWaitForSelectorOptions,
   type PageWaitForURLOptions,
 } from "./driver/page-waits.js";
-import { ElementResolutionError } from "./element-resolver.js";
+import {
+  ElementResolutionError,
+  resolveElementBackendNode,
+} from "./element-resolver.js";
 import { invokeEgo, probeAgentControl } from "./ego-errors.js";
 import {
   withPage as defaultWithPage,
@@ -113,10 +119,6 @@ import {
   pageRefDocumentId,
   type PageRefState,
 } from "./page-ref-registry.js";
-import {
-  preparePageSnapshotResult,
-  rewriteSnapshotRefIds,
-} from "./snapshot-result.js";
 import {
   clearSpacePageNotices,
   firstNoticeThisRound,
@@ -181,6 +183,9 @@ function isRetryableResolutionError(
 ): error is Error {
   if (isTransientElementError(error)) {
     return !error.message.startsWith("Unknown ref:");
+  }
+  if (isExecutionContextLostError(error)) {
+    return true;
   }
   return (
     isSessionLostError(error) &&
@@ -466,7 +471,7 @@ type OperationGate = {
 };
 
 type LedgerPort = {
-  read(spaceId: number): Promise<PageLedger>;
+  read(spaceId: number, mode?: "snapshot"): Promise<PageLedger>;
   discard(spaceId: number): Promise<void>;
   retainForUser(spaceId: number): Promise<void>;
   initializeCreatedSpace(
@@ -478,11 +483,16 @@ type LedgerPort = {
     targetId: string,
     options?: { openedBy?: PageOrigin },
   ): Promise<ManagedPage>;
-  getPage(spaceId: number, label: string): Promise<ManagedPage>;
+  getPage(
+    spaceId: number,
+    label: string,
+    mode?: "snapshot",
+  ): Promise<ManagedPage>;
   setPageRefs(
     spaceId: number,
     label: string,
     refs: PageRefState,
+    expected: ManagedPage,
   ): Promise<void>;
   closePage(spaceId: number, label: string): Promise<ManagedPage>;
   keepUnmanaged(
@@ -539,7 +549,13 @@ type PageModelServices = {
     content: PageClipboardContent,
     action: () => Promise<T>,
   ): Promise<T>;
-  snapshot(options?: SnapshotOptions): Promise<any>;
+  snapshot(
+    options?: SnapshotOptions & {
+      targetId?: string;
+      expectedRowContext?: string;
+    },
+    page?: { targetId: string },
+  ): Promise<any>;
   screenshot(
     path: string | undefined,
     options: CaptureScreenshotOptions,
@@ -588,9 +604,12 @@ type PageModelServices = {
   now(): number;
   /** Absolute `now()` time at which the running element action gives up. */
   actionDeadline?: number;
+  recheckRow?: () => Promise<void>;
   sleep(ms: number): Promise<void>;
   platform: string;
   pageBudget: number;
+  /** Consecutive navigation timeouts keyed by `${spaceId}\0${host}` across rounds. */
+  hostNavigationTimeouts?: Map<string, number>;
 };
 
 export type TabInventoryItem = {
@@ -1028,7 +1047,7 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     await invokeEgo("page.mouse.label", () => ego.setAgentTaskState(state));
   },
   withTemporaryClipboardText,
-  snapshot: snapshotRaw,
+  snapshot: captureSnapshot,
   screenshot: captureScreenshotForSession,
   pendingDialog,
   prepareFileChooser,
@@ -1064,6 +1083,7 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
   get platform() {
     return state.platform;
   },
+  hostNavigationTimeouts: new Map<string, number>(),
 };
 
 /**
@@ -1517,7 +1537,11 @@ class TaskSpace {
       const kept = readyRoundStatus(ledger, tabs).pages!.filter(
         (page) => !closedManagedLabelSet.has(page.label),
       );
-      recordRoundSpaceStatus(this.id, { state: "finished", pages: kept });
+      recordRoundSpaceStatus(this.id, {
+        state: "finished",
+        pages: kept,
+        createdByUser: this.createdBy === "user",
+      });
       await this.#discardTerminalState({ retain: true });
       return {
         spaceId: this.spaceId,
@@ -1589,6 +1613,10 @@ class TaskSpace {
     }
     this.#stopBackgroundPageDiscovery();
     clearSpacePageNotices(this.spaceId);
+    clearSpaceHostNavigationTimeouts(
+      this.#services.hostNavigationTimeouts,
+      this.spaceId,
+    );
   }
 
   /**
@@ -2194,21 +2222,49 @@ class Page {
     validatePublicApiOptions("Page.goto", options);
     const timeoutMs = options.timeout ?? 15_000;
     const waitUntil = options.waitUntil ?? "load";
+    const startedAt = this.#services.now();
     const page = await this.#resolve();
-    const deadline = this.#services.now() + timeoutMs;
-    const { receipt } = await this.#runActionBoundary(
-      page,
-      async (sessionId) => {
-        await navigateInPage(this.#services, sessionId, url, {
-          referer: options.referer,
-          timeoutMs,
-          waitUntil,
-          deadline,
-        });
-      },
-      { inputAction: false, sessionTimeoutMs: timeoutMs },
-    );
-    return receipt;
+    const deadline = startedAt + timeoutMs;
+    const host = navigationTimeoutHost(url);
+    try {
+      const { receipt } = await this.#runActionBoundary(
+        page,
+        async (sessionId) => {
+          await navigateInPage(this.#services, sessionId, url, {
+            referer: options.referer,
+            timeoutMs,
+            waitUntil,
+            deadline,
+            startedAt,
+          });
+        },
+        { inputAction: false, sessionTimeoutMs: timeoutMs },
+      );
+      if (host) {
+        clearHostNavigationTimeout(
+          this.#services.hostNavigationTimeouts,
+          this.spaceId,
+          host,
+        );
+      }
+      return receipt;
+    } catch (error) {
+      if (
+        host &&
+        error instanceof PageNavigationTimeoutError &&
+        error.navigateSent !== false
+      ) {
+        const count = recordHostNavigationTimeout(
+          this.#services.hostNavigationTimeouts,
+          this.spaceId,
+          host,
+        );
+        if (count >= REPEATED_HOST_TIMEOUT_THRESHOLD) {
+          error.message += ` ${host} has timed out ${count} times in a row; try another source or report the site as unavailable instead of retrying.`;
+        }
+      }
+      throw error;
+    }
   }
 
   async reload(options: PageReloadOptions = {}): Promise<PageActionReceipt> {
@@ -2239,7 +2295,7 @@ class Page {
         : undefined;
     if (options.scope === "subtree" && options.root === undefined) {
       throw pageSnapshotOptionsError(
-        "page.snapshot subtree scope requires root to be a snapshot ref such as @21",
+        "page.snapshot subtree scope requires root to be a snapshot ref such as @21 or a unique locator",
       );
     }
     if (options.scope !== "subtree" && options.root !== undefined) {
@@ -2247,14 +2303,14 @@ class Page {
         "page.snapshot root is only supported when scope is subtree",
       );
     }
-    if (options.root !== undefined && !rootRefId) {
+    if (options.root !== undefined && options.root.trim().length === 0) {
       throw pageSnapshotOptionsError(
-        "page.snapshot root must be a snapshot ref such as @21",
+        "page.snapshot root must be a non-empty snapshot ref or locator",
       );
     }
-    const page = await this.#resolve();
-    // Exclusive: the native snapshot reads whichever tab is in front, so no
-    // other Page may be activated between #activate() and the capture.
+    const page = await this.#resolve("snapshot");
+    // The capture is pinned to this Page by targetId, so it stays on it even
+    // if the selected tab changes while the browser collects frames.
     return this.#withPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       let root: number | undefined;
@@ -2266,10 +2322,11 @@ class Page {
           }
         | undefined;
       if (rootRefId) {
-        const refs = await this.#refMapForAction(
+        const { refMap: refs } = await this.#refMapForAction(
           page,
           sessionId,
-          options.root!,
+          [options.root!],
+          "snapshot",
         );
         const entry = refs.get(rootRefId);
         if (!entry) {
@@ -2298,61 +2355,138 @@ class Page {
       }
       const { root: _root, ...snapshotOptions } = options;
       const snapshotScope = options.scope ?? "only_within_viewport";
-      const capture = async () => {
-        const result = await this.#services.snapshot({
-          ...snapshotOptions,
-          ...(root === undefined ? {} : { root }),
-          ...(rootFrameId === undefined ? {} : { frameId: rootFrameId }),
-          scope: snapshotScope,
-          includeActionMarks: options.includeActionMarks ?? true,
-          includeStableLocator: options.includeStableLocator ?? true,
-        });
-        const iframeSessions =
-          Array.isArray(result?.refs) && result.refs.length > 0
-            ? await this.#frameSessions(page)
-            : new Map<string, string>();
-        await preparePageSnapshotResult(
-          this.#services,
+      let lostFrame: { id: string; error: Error } | undefined;
+      const resolveLocatorRoot = async (
+        iframeSessions: Map<string, string>,
+      ) => {
+        lostFrame = undefined;
+        const resolved = await resolveElementBackendNode(
+          {
+            sendRaw: (
+              method,
+              params: Record<string, unknown> = {},
+              targetSessionId,
+            ) => {
+              const request = this.#services.cdp(
+                method,
+                params,
+                targetSessionId,
+              );
+              const id = params.frameId;
+              if (typeof id !== "string" || !iframeSessions.has(id))
+                return request;
+              return request.catch((error) => {
+                if (isFrameLifecycleError(error)) lostFrame = { id, error };
+                throw error;
+              });
+            },
+          },
           sessionId,
+          options.root!,
           iframeSessions,
-          result,
-          rootContext,
         );
-        return result;
+        root = resolved.backendNodeId;
+        rootFrameId =
+          resolved.frameId && resolved.frameId !== page.targetId
+            ? resolved.frameId
+            : undefined;
+        rootContext = resolved.frameId
+          ? { frameId: resolved.frameId, frameProvenance: "frame" }
+          : { frameProvenance: "page" };
       };
+      const capture = () =>
+        this.#services.snapshot(
+          {
+            ...snapshotOptions,
+            ...(root === undefined ? {} : { root }),
+            ...(rootFrameId === undefined ? {} : { frameId: rootFrameId }),
+            scope: snapshotScope,
+            includeActionMarks: options.includeActionMarks ?? true,
+            includeStableLocator: options.includeStableLocator ?? true,
+          },
+          { targetId: page.targetId },
+        );
       // An input action that triggers a navigation returns before the new
       // document commits, so the commit often lands inside the very next
       // snapshot. A capture that straddles a commit mixes two documents and is
       // discarded; the documents read after it are the baseline for the retry,
       // which captures the stable new document in the common case.
-      let documents = await this.#pageDocuments(page, sessionId);
+      let { documents, iframeSessions } = await this.#pageDocuments(
+        page,
+        sessionId,
+      );
       let result: Awaited<ReturnType<typeof capture>>;
+      let invalidated = false;
+      let stored: ManagedPage | undefined;
       for (let attempt = 0; ; attempt += 1) {
         const beforeDocuments = documents;
+        if (!rootRefId && options.root !== undefined) {
+          try {
+            await resolveLocatorRoot(iframeSessions);
+          } catch (error) {
+            // A child can move to another renderer during global lookup.
+            // Recheck uniqueness only if that frame changed ownership.
+            if (
+              !lostFrame ||
+              lostFrame.error !== error ||
+              attempt >= SNAPSHOT_DOCUMENT_CHANGE_RETRIES
+            )
+              throw error;
+            const next = await this.#pageDocuments(page, sessionId);
+            if (
+              next.iframeSessions.get(lostFrame.id) ===
+              iframeSessions.get(lostFrame.id)
+            )
+              throw error;
+            ({ documents, iframeSessions } = next);
+            continue;
+          }
+        }
         result = await capture();
-        documents = await this.#pageDocuments(page, sessionId);
+        ({ documents, iframeSessions } = await this.#pageDocuments(
+          page,
+          sessionId,
+        ));
         if (rootRefId) {
           // The subtree root is a node of the document the refs were taken
           // from. Once that document is gone, a retry would capture whatever
           // node now carries its backend id, so the root is stale instead.
           // Superseded refs may be pruned outright, so a root that is no
           // longer active is stale too, not only one kept as a tombstone.
+          // Another writer may have retired this root during capture.
+          stored = await this.#loadRefs(page, "snapshot");
           const registry = this.#services.pageRefs;
-          registry.invalidateChangedDocuments(page.targetId, documents);
-          if (!registry.forTarget(page.targetId).get(rootRefId)) {
+          invalidated = registry.invalidateChangedDocuments(
+            page.targetId,
+            documents,
+          );
+          const current = registry.forTarget(page.targetId).get(rootRefId);
+          if (
+            !current ||
+            current.backendNodeId !== root ||
+            current.frameId !== rootContext?.frameId
+          ) {
             throw new ElementResolutionError(
               `Stale ref: @${rootRefId}; take a new snapshot`,
               "permanent",
             );
           }
         }
-        const changed = (result?.refs || []).some((ref) => {
-          const documentId = pageRefDocumentId(ref, documents);
-          return (
-            !documentId ||
-            documentId !== pageRefDocumentId(ref, beforeDocuments)
-          );
-        });
+        const rootChanged =
+          !rootRefId &&
+          options.root !== undefined &&
+          (!pageRefDocumentId(rootContext ?? {}, documents) ||
+            pageRefDocumentId(rootContext ?? {}, documents) !==
+              pageRefDocumentId(rootContext ?? {}, beforeDocuments));
+        const changed =
+          rootChanged ||
+          (result?.refs || []).some((ref) => {
+            const documentId = pageRefDocumentId(ref, documents);
+            return (
+              !documentId ||
+              documentId !== pageRefDocumentId(ref, beforeDocuments)
+            );
+          });
         if (!changed) break;
         if (attempt >= SNAPSHOT_DOCUMENT_CHANGE_RETRIES) {
           throw new ElementResolutionError(
@@ -2361,56 +2495,43 @@ class Page {
           );
         }
       }
+      let capturedRoot: { refId?: string | number } | undefined;
       for (const ref of result?.refs || []) {
         ref.documentId = pageRefDocumentId(ref, documents);
+        if (
+          rootRefId &&
+          ref.backendNodeId === root &&
+          ref.frameId === rootContext?.frameId
+        )
+          capturedRoot = ref;
       }
-      await this.#loadRefs(page);
-      this.#services.pageRefs.invalidateChangedDocuments(
-        page.targetId,
-        documents,
-      );
+      if (!stored) {
+        stored = await this.#loadRefs(page, "snapshot");
+        invalidated = this.#services.pageRefs.invalidateChangedDocuments(
+          page.targetId,
+          documents,
+        );
+      }
       await this.#registerSnapshotRefs(
         page,
         result,
         snapshotScope === "full_page",
+        invalidated,
+        stored,
       );
+      // Registration retires a recycled row even when its node and document
+      // survive. Persist that retirement, but never return the replacement.
+      if (capturedRoot && String(capturedRoot.refId) !== rootRefId) {
+        throw new ElementResolutionError(
+          `Stale ref: @${rootRefId}; take a new snapshot`,
+          "permanent",
+        );
+      }
+      // The first read of content renders the ids registered above. The
+      // browser also appends the viewport footer, from the same layout pass.
       const content = result?.content || "";
-      const header = await this.#snapshotHeader(page);
-      const overflow =
-        snapshotScope === "only_within_viewport"
-          ? await this.#viewportOverflowHint(sessionId)
-          : "";
-      if (!overflow) return `${header}\n${content}`;
-      // The native content ends with a newline; keep the hint directly below
-      // the last node instead of after a blank line.
-      return `${header}\n${content.replace(/\n+$/, "")}\n${overflow}`;
+      return `${await this.#snapshotHeader(page)}\n${content}`;
     });
-  }
-
-  /**
-   * One trailing line for a viewport snapshot when the document scrolls past
-   * the viewport. The native viewport snapshot silently omits offscreen nodes,
-   * so without this line an agent cannot tell "no result yet" from "the result
-   * is below the fold". Any failure to read the metrics (pending dialog, lost
-   * frame, slow page) degrades to no hint rather than a failed snapshot.
-   */
-  async #viewportOverflowHint(sessionId: string): Promise<string> {
-    if (this.#services.pendingDialog(sessionId)) return "";
-    let metrics: ViewportMetrics | undefined;
-    try {
-      metrics = await evaluateInSession<ViewportMetrics>(
-        this.#services,
-        sessionId,
-        VIEWPORT_METRICS_EXPRESSION,
-        false,
-        undefined,
-        VIEWPORT_METRICS_TIMEOUT_MS,
-        VIEWPORT_METRICS_TIMEOUT_MS,
-      );
-    } catch {
-      return "";
-    }
-    return viewportOverflowHint(metrics);
   }
 
   async url(): Promise<string> {
@@ -2796,7 +2917,9 @@ class Page {
     const page = await this.#resolve();
     return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
-      const refMap = await this.#refMapForAction(page, sessionId, selector);
+      const { refMap } = await this.#refMapForAction(page, sessionId, [
+        selector,
+      ]);
       return waitForSelectorInPage(
         this.#services,
         sessionId,
@@ -3188,7 +3311,7 @@ class Page {
     });
   }
 
-  async #resolve(): Promise<PageTarget> {
+  async #resolve(mode?: "snapshot"): Promise<PageTarget> {
     if (this.#task[finishedTaskToken]) {
       throw new Error(
         `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
@@ -3196,7 +3319,7 @@ class Page {
     }
     this.#task[touchRoundToken]();
     const entry = await this.#services.ledger
-      .getPage(this.spaceId, this.label)
+      .getPage(this.spaceId, this.label, mode)
       .catch(async (error) => {
         throw await this.#task[describeMissingPageToken](this.label, error);
       });
@@ -3288,8 +3411,13 @@ class Page {
               remainingMs,
               ...selectors,
             ),
-          ({ refMap, iframeSessions }, services) =>
-            operation(sessionId, refMap, iframeSessions, services),
+          ({ refMap, iframeSessions, recheckRow }, services) =>
+            operation(
+              sessionId,
+              refMap,
+              iframeSessions,
+              recheckRow ? { ...services, recheckRow } : services,
+            ),
         ),
       { guardFileChooser: options.guardFileChooser },
     );
@@ -3301,13 +3429,59 @@ class Page {
     sessionId: string,
     remainingMs: number,
     ...selectors: string[]
-  ): Promise<{ refMap: RefMap; iframeSessions: Map<string, string> }> {
-    const refMap = await this.#refMapForAction(page, sessionId, ...selectors);
+  ): Promise<{
+    refMap: RefMap;
+    iframeSessions: Map<string, string>;
+    recheckRow?: () => Promise<void>;
+  }> {
+    const { refMap, stored } = await this.#refMapForAction(
+      page,
+      sessionId,
+      selectors,
+    );
     const iframeSessions = await this.#frameSessions(
       page,
       Math.max(1, remainingMs),
     );
-    return { refMap, iframeSessions };
+    // A virtualized list can rebind the very same node between observations.
+    // Only saved row handles need a native identity check. Never publish its
+    // temporary subtree as a new set of Page refs.
+    const checks: (() => Promise<void>)[] = [];
+    for (const selector of selectors) {
+      const id = parseRef(selector);
+      if (!id) continue;
+      const saved = refMap.get(id);
+      if (!saved?.rowContext) continue;
+      const rowContext = saved.rowContext;
+      checks.push(async () => {
+        const check =
+          saved.frameProvenance === "unknown"
+            ? undefined
+            : await this.#services.snapshot({
+                scope: "subtree",
+                targetId: page.targetId,
+                root: saved.backendNodeId,
+                frameId: saved.frameId ?? "",
+                expectedRowContext: rowContext,
+                includeStableLocator: false,
+              });
+        if (check?.rowMatches === true) return;
+        if (check?.rowMatches === false && stored) {
+          this.#services.pageRefs.retireRow(page.targetId, id);
+          await this.#saveRefs(stored);
+        }
+        throw new ElementResolutionError(
+          `Stale ref: @${id}; take a new snapshot`,
+          "permanent",
+        );
+      });
+    }
+    if (!checks.length) return { refMap, iframeSessions };
+    const recheckRow = async () => {
+      for (const check of checks) await check();
+    };
+    await recheckRow();
+    return { refMap, iframeSessions, recheckRow };
   }
 
   /**
@@ -3921,7 +4095,7 @@ class Page {
       ? await this.#stopPendingNavigation(error.sessionId)
       : "unknown";
     if (recovered === "hung") {
-      described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung. Continue on a new Page from task.newPage(), or close this Page and open it again.`;
+      described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung or blocked by an open JavaScript dialog. If a dialog may be open from an earlier step, call page.acceptDialog() or page.dismissDialog(); otherwise continue on a new Page from task.newPage(), or close this Page and open it again.`;
     } else if (recovered === "unknown") {
       described.message =
         `${head}. ` +
@@ -3947,18 +4121,19 @@ class Page {
   async #refMapForAction(
     page: PageTarget,
     sessionId: string,
-    ...selectors: string[]
-  ): Promise<RefMap> {
+    selectors: string[],
+    mode?: "snapshot",
+  ): Promise<{ refMap: RefMap; stored?: ManagedPage }> {
     if (!selectors.some((selector) => parseRef(selector))) {
-      return this.#services.pageRefs.forTarget(page.targetId);
+      return { refMap: this.#services.pageRefs.forTarget(page.targetId) };
     }
-    await this.#loadRefs(page);
+    const stored = await this.#loadRefs(page, mode);
     const registry = this.#services.pageRefs;
-    registry.invalidateChangedDocuments(
+    const changed = registry.invalidateChangedDocuments(
       page.targetId,
-      await this.#pageDocuments(page, sessionId),
+      (await this.#pageDocuments(page, sessionId)).documents,
     );
-    await this.#saveRefs(page);
+    if (changed) await this.#saveRefs(stored);
     const refs = registry.forTarget(page.targetId);
     for (const selector of selectors) {
       const refId = parseRef(selector);
@@ -3976,13 +4151,16 @@ class Page {
         );
       }
     }
-    return refs;
+    return { refMap: refs, stored };
   }
 
   async #pageDocuments(
     page: PageTarget,
     sessionId: string,
-  ): Promise<Map<string, string>> {
+  ): Promise<{
+    documents: Map<string, string>;
+    iframeSessions: Map<string, string>;
+  }> {
     const iframeSessions = await this.#frameSessions(page);
     const readTree = async (session: string) => {
       const response = await this.#services.cdp(
@@ -4027,62 +4205,78 @@ class Page {
     );
     for (const frame of frames) visit(frame);
     documents.set("", root);
-    return documents;
+    return { documents, iframeSessions };
   }
 
-  async #loadRefs(page: PageTarget): Promise<void> {
+  async #loadRefs(page: PageTarget, mode?: "snapshot"): Promise<ManagedPage> {
     const stored = await this.#services.ledger.getPage(
       page.spaceId,
       this.label,
+      "snapshot",
     );
-    this.#services.pageRefs.restore(page.targetId, stored.refs);
+    if (stored.targetId !== page.targetId) {
+      throw new ElementResolutionError(
+        "Page changed during snapshot; take a new snapshot",
+        "transient",
+      );
+    }
+    this.#services.pageRefs.restore(page.targetId, stored.refs, mode);
+    return stored;
   }
 
-  async #saveRefs(page: PageTarget): Promise<void> {
-    const refs = this.#services.pageRefs.exportState(page.targetId);
-    if (refs)
-      await this.#services.ledger.setPageRefs(page.spaceId, this.label, refs);
+  async #saveRefs(stored: ManagedPage): Promise<void> {
+    const refs = this.#services.pageRefs.exportState(stored.targetId);
+    if (refs) {
+      await this.#services.ledger.setPageRefs(
+        this.spaceId,
+        this.label,
+        refs,
+        stored,
+      );
+      stored.refs = refs;
+    }
   }
 
   async #invalidateRefs(page: PageTarget): Promise<void> {
-    await this.#loadRefs(page);
+    const stored = await this.#loadRefs(page, "snapshot");
     this.#services.pageRefs.invalidate(page.targetId);
-    await this.#saveRefs(page);
+    await this.#saveRefs(stored);
   }
 
   async #registerSnapshotRefs(
     page: PageTarget,
     result: any,
     replace: boolean,
-  ): Promise<RefMap> {
+    invalidated: boolean,
+    stored: ManagedPage,
+  ): Promise<void> {
     const nativeRefs = result?.refs || [];
-    const originalIds = nativeRefs.map((ref) =>
-      String(ref.refId ?? ref.backendNodeId),
-    );
-    const registry = this.#services.pageRefs;
-    const refs = replace
-      ? registry.replace(page.targetId, nativeRefs)
-      : registry.merge(page.targetId, nativeRefs);
-    if (typeof result?.content === "string") {
-      result.content = rewriteSnapshotRefIds(
-        result.content,
-        new Map(
-          nativeRefs.map((ref, index) => [
-            originalIds[index],
-            String(ref.refId),
-          ]),
-        ),
+    // The browser renders the text on first read of content, after this
+    // registration has stored the public ids in pageRefIds. A result with refs
+    // but no such slot already carries native ids that cannot be corrected.
+    if (
+      result &&
+      (result.snapshotVersion !== 2 ||
+        (nativeRefs.length > 0 && result.pageRefIds !== null))
+    ) {
+      throw new Error(
+        "page.snapshot: this ego lite does not return snapshot protocol 2; update ego lite to the version that matches this SDK",
       );
     }
-    await this.#saveRefs(page);
-    return refs;
+    const dirty = this.#services.pageRefs.registerSnapshot(
+      page.targetId,
+      nativeRefs,
+      replace,
+      nativeRefs.length > 0 ? result : undefined,
+    );
+    if (invalidated || dirty) await this.#saveRefs(stored);
   }
 
   async #snapshotHeader(page: PageTarget): Promise<string> {
     try {
       const [tabs, ledger] = await Promise.all([
         this.#services.listTabs(),
-        this.#services.ledger.read(this.spaceId),
+        this.#services.ledger.read(this.spaceId, "snapshot"),
       ]);
       return snapshotSourceHeader({
         currentLabel: this.label,
@@ -4100,47 +4294,6 @@ class Page {
     await this.#services.cdp("Target.activateTarget", { targetId });
     this.#services.setPreferredTarget(targetId);
   }
-}
-
-type ViewportMetrics = {
-  viewportHeight: number;
-  scrollY: number;
-  pageHeight: number;
-};
-
-const VIEWPORT_METRICS_TIMEOUT_MS = 2_000;
-
-// Keep the field names distinct from page.info() so test doubles and log
-// readers can tell the two reads apart.
-const VIEWPORT_METRICS_EXPRESSION =
-  "({viewportHeight:innerHeight,scrollY:scrollY,pageHeight:document.documentElement.scrollHeight})";
-
-/**
- * Describe scrollable content outside the viewport, or return "" when the
- * viewport already shows the whole document. Sub-pixel differences from
- * fractional layout are ignored so a page that fits never gets a hint.
- */
-export function viewportOverflowHint(metrics: unknown): string {
-  if (!metrics || typeof metrics !== "object") return "";
-  const { viewportHeight, scrollY, pageHeight } = metrics as Record<
-    string,
-    unknown
-  >;
-  if (
-    !Number.isFinite(viewportHeight) ||
-    !Number.isFinite(scrollY) ||
-    !Number.isFinite(pageHeight)
-  ) {
-    return "";
-  }
-  const top = Math.round(scrollY as number);
-  const viewport = Math.round(viewportHeight as number);
-  const page = Math.round(pageHeight as number);
-  const above = top > 1;
-  const below = page - (top + viewport) > 1;
-  if (!above && !below) return "";
-  const where = above && below ? "above and below" : above ? "above" : "below";
-  return `[more content ${where} the viewport: scrollY=${top}, viewport ${viewport} / page ${page} px; scroll or use snapshot({ scope: "full_page" })]`;
 }
 
 function pageSnapshotOptionsError(message: string): TypeError {
@@ -4334,12 +4487,7 @@ function waitForFunctionTimeoutError(
 }
 
 function isRetryablePageEvaluationError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return (
-    error.message.includes("Execution context was destroyed") ||
-    error.message.includes("Cannot find context with specified id") ||
-    error.message.includes("Inspected target navigated")
-  );
+  return isExecutionContextLostError(error);
 }
 
 function isRuntimeEvaluateTransportTimeout(error: unknown): boolean {
@@ -4690,8 +4838,11 @@ async function fetchInPage({
       return { fetchError: `page.fetch timed out after ${timeoutMs}ms` };
     }
     let requestUrl = url;
+    let crossOrigin = false;
     try {
-      requestUrl = new URL(url, window.location.href).href;
+      const resolved = new URL(url, window.location.href);
+      requestUrl = resolved.href;
+      crossOrigin = resolved.origin !== window.location.origin;
     } catch {
       // Keep the caller's URL when it cannot be resolved in the Page.
     }
@@ -4699,10 +4850,13 @@ async function fetchInPage({
       error instanceof Error
         ? `${error.name}: ${error.message}`
         : String(error);
+    const hint = crossOrigin
+      ? ". Navigate to that origin first or open the URL with page.goto() instead."
+      : "";
     return {
       fetchError:
         `page.fetch uses window.fetch and obeys browser CORS. ` +
-        `Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}`,
+        `Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}${hint}`,
     };
   } finally {
     window.clearTimeout(timer);
@@ -4955,4 +5109,55 @@ function compactPageTitle(value: string): string {
 function configuredPageBudget(): number {
   const configured = Number(process.env.EGO_BROWSER_PAGE_BUDGET || 8);
   return Number.isInteger(configured) && configured > 0 ? configured : 8;
+}
+
+const REPEATED_HOST_TIMEOUT_THRESHOLD = 2;
+const MAX_HOST_TIMEOUT_ENTRIES = 200;
+
+function navigationTimeoutHost(url: string): string | undefined {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    return parsed.host.toLowerCase() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function recordHostNavigationTimeout(
+  tracker: Map<string, number> | undefined,
+  spaceId: number,
+  host: string,
+): number {
+  if (!tracker) return 0;
+  const key = `${spaceId}\0${host}`;
+  const count = (tracker.get(key) ?? 0) + 1;
+  tracker.delete(key);
+  if (tracker.size >= MAX_HOST_TIMEOUT_ENTRIES) {
+    const oldest = tracker.keys().next().value;
+    if (oldest !== undefined) tracker.delete(oldest);
+  }
+  tracker.set(key, count);
+  return count;
+}
+
+function clearHostNavigationTimeout(
+  tracker: Map<string, number> | undefined,
+  spaceId: number,
+  host: string,
+): void {
+  tracker?.delete(`${spaceId}\0${host}`);
+}
+
+function clearSpaceHostNavigationTimeouts(
+  tracker: Map<string, number> | undefined,
+  spaceId: number,
+): void {
+  if (!tracker || tracker.size === 0) return;
+  const prefix = `${spaceId}\0`;
+  for (const key of tracker.keys()) {
+    if (key.startsWith(prefix)) tracker.delete(key);
+  }
 }

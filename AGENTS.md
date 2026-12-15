@@ -18,7 +18,8 @@ This repo contains the open-source harness and the agent skill package — **not
 - `src/browser-runtime.ts` owns CDP transport over `ego.sendCDPMessage`, session attach/caching (2s TTL, auto re-attach on session loss), the buffered event queue (10k cap), and JS dialog tracking.
 - `src/cdp-eval.ts` provides `cdp()` and `js()` (string-expression evaluation; top-level `return` is auto-wrapped in an IIFE).
 - `src/element-resolver.ts` resolves all target forms — `@N` refs, `loc=css:` / `loc=role:` / `loc=href:` locators, `xpath=`, raw CSS — and classifies failures as `transient` (retryable) or `permanent`.
-- `src/page-ref-registry.ts` + `src/page-ledger.ts`: v2 Page refs (`@21`, not `@e21`) are SDK-assigned ids bound to one frame/document/backend node. Their mappings and invalidation persist across rounds; partial snapshots merge by node identity and full snapshots replace the active set. Missing refs require a fresh snapshot. `src/ref-map.ts` + `src/ref-state.ts` retain the v1 native-ref refresh behavior.
+- `page.snapshot()` returns the browser's text as it is: the browser simplifies the tree, verifies locators, reports each ref's frame and appends the viewport footer. The SDK adds only the header line and the public ref ids, which the browser prints when `content` is first read (snapshot protocol 2, see `docs/native-bindings-api.md`). Do not post-process the text in the SDK.
+- `src/page-ref-registry.ts` + `src/page-ledger.ts`: v2 Page refs (`@21`, not `@e21`) are SDK-assigned ids bound to one frame/document/backend node. Their mappings and invalidation persist across rounds; partial snapshots merge by node identity and full snapshots replace the active set. Missing refs require a fresh snapshot. A ref inside a table row also carries the browser's row fingerprint: when a virtualized list reuses the node for another record, the ref and its siblings in that row are retired, and an action on a saved row ref asks the browser to confirm the row first. `src/ref-map.ts` + `src/ref-state.ts` retain the v1 native-ref refresh behavior.
 - `src/driver/` — `nav` (tabs, navigation), `pointer` (click/scroll/drag), `keyboard`, `observe` (snapshot/screenshot), `waits`, `files` (upload), `element-ops` (objectId handles), `load`.
 - `src/plugins/` — site plugins (v2 only): `store.ts` (official index, install, lockfile, integrity), `runtime.ts` (`page.runPlugin`: resolution from what is installed, args/returns validation; never downloads), `background.ts` + `maintenance.ts` (official downloads and updates in a detached `ego-browser nodejs` round started at a round's end), `api.ts` (`plugins`, `installPlugin`, `updatePlugin`, `removePlugin`, `runPluginMaintenance`), `hints.ts` (`[ego-browser:plugins]` discovery hint, appended through the output sink's round finalizers). `src/plugin-hooks.ts` links them into the Page model without an import cycle. See `docs/site-plugins.md`.
 - `src/state.ts` is the shared mutable runtime state singleton; `src/env.ts` resolves the agent workspace (`EGO_BROWSER_AGENT_WORKSPACE`, falling back to the entry Skill bundled next to the build output, then the repo's `skills/ego-browser`).
@@ -30,8 +31,10 @@ Data flow: `stdin JS` → `runMain()` → `helperContext()` helpers → browser 
 
 Task spaces are isolated browsing contexts with an ownership model (`agent` / `user`):
 
-- New scripts use `taskSpace(nameOrId)` and operate through the returned
-  `TaskSpace` and labeled `Page` objects.
+- New scripts create spaces with `createTaskSpace(name, { profileId? })` and
+  continue in existing spaces with `useTaskSpace(nameOrId)` (deprecated
+  `taskSpace(nameOrId)` remains for compatibility), operating through the
+  returned `TaskSpace` and labeled `Page` objects.
 - While the agent controls a space, every tab is a labeled Page (no
   `adopt()` step); each Page records `openedBy` (`agent` / `unknown`), and
   `finish()` only closes the agent's own Pages. `task.pages()` returns the
@@ -126,3 +129,7 @@ These rules apply to every `SKILL.md` in this repo and to the files it points to
   `EGO_BROWSER_REAL_E2E_FORCE=1` overrides that.
   Do not link another runtime, reuse a prior E2E space, or manually take control
   while the suite is running.
+  The suite needs `chrome://flags/#allow-ego-node-cdp-extension-targets` enabled
+  in the ego lite it runs against. Without it the browser refuses
+  `Target.attachToTarget` for a task space's first Page (the New Tab page) and
+  for the PDF viewer with `Not allowed`, and about ten cases fail.

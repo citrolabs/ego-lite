@@ -81,28 +81,34 @@ function withCdpRuntime(fn) {
     });
 }
 
-test("snapshot compacts the native result before returning it", async () => {
+test("snapshot passes native text and refs through without parsing", async () => {
   const previous = globalThis.ego;
   const calls = [];
+  const loc = 'css:button[name="apply"]';
+  const content =
+    'root\n  container\n    button "查看 [ref=2]" [ref=1, loc=' + loc + "]\n";
+  const refs = Object.freeze([
+    Object.freeze({
+      refId: 1,
+      backendNodeId: 1,
+      frameProvenance: "page",
+      loc,
+    }),
+  ]);
+  const native = Object.freeze({ snapshotVersion: 2, content, refs });
   globalThis.ego = {
     async snapshot(options) {
       calls.push(options);
-      return {
-        content: [
-          "root",
-          "  container",
-          "    button [ref=1, loc=unstable]",
-        ].join("\n"),
-        refs: [{ refId: 1, backendNodeId: 1, loc: "unstable" }],
-      };
+      return native;
     },
   };
 
   try {
     const result = await snapshot({ scope: "full_page" });
     assert.deepEqual(calls, [{ scope: "full_page" }]);
-    assert.equal(result.content, "root\n  button [ref=1]");
-    assert.equal(result.refs[0].loc, undefined);
+    assert.equal(result, native);
+    assert.equal(result.content, content);
+    assert.equal(result.refs, refs);
   } finally {
     if (previous === undefined) delete globalThis.ego;
     else globalThis.ego = previous;

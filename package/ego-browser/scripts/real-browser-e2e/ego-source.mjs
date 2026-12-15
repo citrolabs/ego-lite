@@ -383,9 +383,7 @@ export function egoSource(body, context) {
     // Pages it opened instead of exhausting the budget for every later case.
     // Read the ledger file: task.pages() would turn every tab into a Page.
     const __pagesBeforeCase = new Map();
-    const __taskSpace = taskSpace;
-    taskSpace = async (...args) => {
-      const task = await __taskSpace(...args);
+    async function __recordSpacePages(task) {
       if (!__pagesBeforeCase.has(task.spaceId)) {
         __pagesBeforeCase.set(task.spaceId, {
           task,
@@ -393,7 +391,13 @@ export function egoSource(body, context) {
         });
       }
       return task;
-    };
+    }
+    const __taskSpace = taskSpace;
+    taskSpace = async (...args) => __recordSpacePages(await __taskSpace(...args));
+    const __createTaskSpace = createTaskSpace;
+    createTaskSpace = async (...args) => __recordSpacePages(await __createTaskSpace(...args));
+    const __useTaskSpace = useTaskSpace;
+    useTaskSpace = async (...args) => __recordSpacePages(await __useTaskSpace(...args));
 
     async function ledgerTargetIds(spaceId) {
       const ledger = await readPageLedger(spaceId).catch(() => ({}));

@@ -171,6 +171,33 @@ export function pageSelectorCompatibilityCase() {
       "role name*= matches an accessible-name substring without case sensitivity"
     );
 
+    await page.evaluate(() => {
+      for (const label of ["First modal", ""]) {
+        const dialog = document.createElement("div");
+        dialog.setAttribute("role", "dialog");
+        if (label) dialog.setAttribute("aria-label", label);
+        dialog.className = "bare-role-dialog";
+        dialog.textContent = label || "Unnamed modal";
+        document.body.appendChild(dialog);
+      }
+      setTimeout(() => {
+        document.querySelectorAll(".bare-role-dialog").forEach((el) => el.remove());
+      }, 150);
+    });
+    await page.waitForSelector("loc=role:dialog", {
+      state: "visible",
+      timeout: 3000,
+    });
+    await page.waitForSelector("loc=role:dialog", {
+      state: "hidden",
+      timeout: 3000,
+    });
+    await assertRejects(
+      () => page.click("loc=role:button", { timeout: 1000 }),
+      "matched",
+      "bare role click rejects multiple matching buttons"
+    );
+
     await page.click('nested-shadow-fixture:has-text("shadow ACTION")');
     assertEqual(
       await page.evaluate(() =>

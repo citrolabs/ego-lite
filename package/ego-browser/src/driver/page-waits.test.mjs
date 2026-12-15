@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  navigateInPage,
   waitForLoadStateInPage,
   waitForSelectorInPage,
   waitForURLInPage,
@@ -14,13 +15,9 @@ test("waitForSelectorInPage refreshes iframe sessions while it polls", async () 
     async cdp(method, _params, sessionId) {
       if (method === "Runtime.evaluate") {
         return sessionId === "session:frame-current"
-          ? { result: { objectId: "object:ready" } }
-          : { result: { type: "undefined" } };
+          ? { result: { value: { matched: 1, visible: 1 } } }
+          : { result: { value: { matched: 0, visible: 0 } } };
       }
-      if (method === "Runtime.callFunctionOn") {
-        return { result: { value: true } };
-      }
-      if (method === "Runtime.releaseObject") return {};
       throw new Error(`unexpected CDP method: ${method}`);
     },
     now: () => now,
@@ -62,13 +59,9 @@ test("waitForSelectorInPage retries when a discovered iframe disappears during r
       }
       if (method === "Runtime.evaluate") {
         return sessionId === "session:frame-current"
-          ? { result: { objectId: "object:ready" } }
-          : { result: { type: "undefined" } };
+          ? { result: { value: { matched: 1, visible: 1 } } }
+          : { result: { value: { matched: 0, visible: 0 } } };
       }
-      if (method === "Runtime.callFunctionOn") {
-        return { result: { value: true } };
-      }
-      if (method === "Runtime.releaseObject") return {};
       throw new Error(`unexpected CDP method: ${method}`);
     },
     now: () => now,
@@ -123,29 +116,26 @@ test("waitForSelectorInPage rethrows a lost page session instead of reporting hi
   );
 });
 
-for (const [state, interruptedMethod] of [
-  ["visible", "Runtime.evaluate"],
-  ["hidden", "Runtime.callFunctionOn"],
-]) {
+for (const state of ["visible", "hidden"]) {
   test(`waitForSelectorInPage retries context changes before reporting ${state}`, async () => {
     let now = 0;
     let discoveries = 0;
     let interrupted = false;
-    let visibilityChecks = 0;
+    let inspections = 0;
     const services = {
       async cdp(method) {
-        if (method === interruptedMethod && !interrupted) {
+        if (method === "Runtime.evaluate" && !interrupted) {
           interrupted = true;
           throw new Error("Cannot find context with specified id");
         }
         if (method === "Runtime.evaluate") {
-          return { result: { objectId: "object:ready" } };
+          inspections += 1;
+          return {
+            result: {
+              value: { matched: 1, visible: state === "visible" ? 1 : 0 },
+            },
+          };
         }
-        if (method === "Runtime.callFunctionOn") {
-          visibilityChecks += 1;
-          return { result: { value: state === "visible" } };
-        }
-        if (method === "Runtime.releaseObject") return {};
         throw new Error(`unexpected CDP method: ${method}`);
       },
       now: () => now,
@@ -169,9 +159,217 @@ for (const [state, interruptedMethod] of [
       true,
     );
     assert.equal(discoveries, 2, "a context change refreshes frame sessions");
-    assert.equal(visibilityChecks, 1, "the wait verifies the requested state");
+    assert.equal(inspections, 1, "the wait verifies the requested state");
   });
 }
+
+test("waitForSelectorInPage accepts multiple matches for all Playwright states", async () => {
+  let now = 0;
+  let stateSequence = [{ matched: 5, visible: 1 }];
+  let index = 0;
+  const services = {
+    async cdp(method) {
+      if (method === "Runtime.evaluate") {
+        const value = stateSequence[Math.min(index, stateSequence.length - 1)];
+        index += 1;
+        return { result: { value } };
+      }
+      throw new Error(`unexpected CDP method: ${method}`);
+    },
+    now: () => now,
+    async sleep(ms) {
+      now += ms;
+    },
+  };
+
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      "text=Official Singles Chart Top 100",
+      { state: "visible", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      "loc=css:path.point",
+      { state: "attached", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+
+  index = 0;
+  stateSequence = [
+    { matched: 3, visible: 1 },
+    { matched: 3, visible: 0 },
+  ];
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      "text=Loading",
+      { state: "hidden", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+  assert.equal(
+    index,
+    2,
+    "hidden keeps polling while any match is still visible",
+  );
+
+  index = 0;
+  stateSequence = [
+    { matched: 2, visible: 0 },
+    { matched: 0, visible: 0 },
+  ];
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      "loc=css:.row",
+      { state: "detached", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+  assert.equal(index, 2, "detached keeps polling until all matches disappear");
+});
+
+test("waitForSelectorInPage accepts multiple role matches without ambiguity error", async () => {
+  let now = 0;
+  const services = {
+    async cdp(method, params) {
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            {
+              role: { value: "link" },
+              name: { value: "Details" },
+              backendDOMNodeId: 10,
+            },
+            {
+              role: { value: "link" },
+              name: { value: "Details" },
+              backendDOMNodeId: 11,
+            },
+          ],
+        };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: `obj:${params.backendNodeId}` } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { value: params.objectId === "obj:11" } };
+      }
+      if (method === "Runtime.releaseObject") return {};
+      throw new Error(`unexpected CDP method: ${method}`);
+    },
+    now: () => now,
+    async sleep(ms) {
+      now += ms;
+    },
+  };
+
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      'loc=role:link[name="Details"]',
+      { state: "visible", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      'loc=role:link[name="Details"] >> nth=1',
+      { state: "attached", timeout: 500 },
+      async () => new Map(),
+    ),
+    true,
+  );
+});
+
+test("waitForSelectorInPage supports bare role locators with multiple matches", async () => {
+  let now = 0;
+  let polls = 0;
+  const services = {
+    async cdp(method, params) {
+      if (method === "Accessibility.getFullAXTree") {
+        polls += 1;
+        // Poll 1: two visible dialogs; Poll 2: one visible dialog; Poll 3: all gone.
+        if (polls === 1) {
+          return {
+            nodes: [
+              {
+                role: { value: "dialog" },
+                name: { value: "First" },
+                backendDOMNodeId: 10,
+              },
+              {
+                role: { value: "dialog" },
+                name: { value: "" },
+                backendDOMNodeId: 11,
+              },
+            ],
+          };
+        }
+        if (polls === 2) {
+          return {
+            nodes: [
+              {
+                role: { value: "dialog" },
+                name: { value: "" },
+                backendDOMNodeId: 11,
+              },
+            ],
+          };
+        }
+        return { nodes: [] };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: `obj:${params.backendNodeId}` } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { value: true } };
+      }
+      if (method === "Runtime.releaseObject") return {};
+      throw new Error(`unexpected CDP method: ${method}`);
+    },
+    now: () => now,
+    async sleep(ms) {
+      now += ms;
+    },
+  };
+
+  assert.equal(
+    await waitForSelectorInPage(
+      services,
+      "session:page",
+      new Map(),
+      "loc=role:dialog",
+      { state: "hidden", timeout: 1_000 },
+      async () => new Map(),
+    ),
+    true,
+  );
+  assert.equal(polls, 3);
+});
 
 test("waitForSelectorInPage bounds repeated context changes by its timeout", async () => {
   let now = 0;
@@ -498,5 +696,189 @@ test("network-idle reports its public timeout when discovery exhausts the budget
         idleMs: 10,
       }),
     /page\.waitForLoadState\(networkidle\) timed out after 50ms/,
+  );
+});
+
+test("navigateInPage reports phase-1 timing and state when timeout expires before Page.navigate", async () => {
+  let now = 15_000;
+  const services = {
+    async cdp() {
+      throw new Error("CDP must not be called once the deadline has passed");
+    },
+    now: () => now,
+    async sleep(ms) {
+      now += ms;
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      navigateInPage(services, "session:page", "https://example.test/never", {
+        timeoutMs: 15_000,
+        waitUntil: "load",
+        startedAt: 0,
+        deadline: 15_000,
+      }),
+    (error) => {
+      assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+      assert.equal(error.committed, false);
+      assert.equal(error.navigateSent, false);
+      assert.deepEqual(error.timings, { setupMs: 15_000, queueMs: 15_000 });
+      assert.match(
+        error.message,
+        /was never sent before the deadline.*reduce concurrency/,
+      );
+      assert.match(error.message, /\[timing: setup 15000ms\]/);
+      return true;
+    },
+  );
+});
+
+test("navigateInPage reports phase-2 timing and previous URL when Page answers without committing", async () => {
+  let now = 1_200;
+  const services = {
+    async cdp(method) {
+      if (method === "Page.getFrameTree") {
+        return {
+          result: {
+            frameTree: {
+              frame: {
+                id: "frame-1",
+                loaderId: "loader-old",
+                url: "https://example.test/prev",
+              },
+            },
+          },
+        };
+      }
+      if (method === "Page.navigate") {
+        now = 15_000;
+        return { result: { frameId: "frame-1", loaderId: "loader-new" } };
+      }
+      throw new Error(`unexpected CDP method: ${method}`);
+    },
+    now: () => now,
+    async sleep(ms) {
+      now += ms;
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      navigateInPage(services, "session:page", "https://example.test/slow", {
+        timeoutMs: 15_000,
+        waitUntil: "load",
+        startedAt: 0,
+        deadline: 15_000,
+      }),
+    (error) => {
+      assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+      assert.equal(error.committed, false);
+      assert.equal(error.stopped, false);
+      assert.equal(error.navigateSent, true);
+      assert.deepEqual(error.timings, {
+        setupMs: 1_200,
+        queueMs: 1_200,
+        commitMs: 13_800,
+      });
+      assert.match(
+        error.message,
+        /the navigation to "https:\/\/example\.test\/slow" did not commit \(the Page still shows "https:\/\/example\.test\/prev"\)/,
+      );
+      assert.match(error.message, /\[timing: setup 1200ms, commit 13800ms\]/);
+      return true;
+    },
+  );
+});
+
+test("navigateInPage reports three-phase timing when committed document times out waiting for load", async () => {
+  let now = 300;
+  let frameTreeCalls = 0;
+  const services = {
+    async cdp(method, params) {
+      if (method === "Page.getFrameTree") {
+        frameTreeCalls += 1;
+        if (frameTreeCalls === 1) {
+          now += 200;
+          return {
+            result: {
+              frameTree: {
+                frame: {
+                  id: "frame-1",
+                  loaderId: "loader-old",
+                  url: "https://example.test/prev",
+                },
+              },
+            },
+          };
+        }
+        now = 2_600;
+        return {
+          result: {
+            frameTree: {
+              frame: {
+                id: "frame-1",
+                loaderId: "loader-new",
+                url: "https://example.test/slow-assets",
+              },
+            },
+          },
+        };
+      }
+      if (method === "Page.navigate") {
+        return { result: { frameId: "frame-1", loaderId: "loader-new" } };
+      }
+      if (method === "Runtime.evaluate") {
+        if (params.expression.includes("__egoNavigationState")) {
+          return {
+            result: {
+              value: {
+                url: "https://example.test/slow-assets",
+                readyState: "interactive",
+              },
+            },
+          };
+        }
+        return { result: { value: "interactive" } };
+      }
+      throw new Error(`unexpected CDP method: ${method}`);
+    },
+    now: () => now,
+    async sleep(ms) {
+      now += ms;
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      navigateInPage(
+        services,
+        "session:page",
+        "https://example.test/slow-assets",
+        {
+          timeoutMs: 15_000,
+          waitUntil: "load",
+          startedAt: 0,
+          deadline: 15_000,
+        },
+      ),
+    (error) => {
+      assert.equal(error.code, "EGO_NAVIGATION_TIMEOUT");
+      assert.equal(error.committed, true);
+      assert.equal(error.navigateSent, true);
+      assert.equal(error.url, "https://example.test/slow-assets");
+      assert.equal(error.readyState, "interactive");
+      assert.deepEqual(error.timings, {
+        setupMs: 500,
+        queueMs: 300,
+        commitMs: 2_100,
+        loadMs: 12_400,
+      });
+      assert.match(
+        error.message,
+        /\[timing: setup 500ms \(lock\/session 300ms\), commit 2100ms, load 12400ms\]/,
+      );
+      return true;
+    },
   );
 });

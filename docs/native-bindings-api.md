@@ -383,27 +383,68 @@ maxResultLength: number
   Maximum result content length. Zero or omitted means unlimited.
 ```
 
+`Page.snapshot()` also sends the fields below. They are internal to the SDK and
+are not public Page options.
+
+```text
+targetId: string
+  Capture this tab, whichever tab is selected. The browser checks that it
+  belongs to the task space.
+
+frameId: string
+  The frame that owns root. An empty string means the main document.
+
+deferRefText: boolean
+  Return content as a lazy property and set pageRefIds to null (see Result).
+
+includeViewportHint: boolean
+  Append the viewport footer line when the main document continues above or
+  below the viewport, and set viewportHandled.
+
+expectedRowContext: string
+  Row check for a saved ref. Requires scope 'subtree', root, frameId and
+  includeStableLocator false. The result is { rowMatches: boolean } and
+  publishes no refs.
+```
+
 In ego lite 0.5.0.19, subtree scope requires launching the browser with
 `--enable-features=SnapshotSubtree`. Do not use `PageSnapshotSubtree`.
 This version matches `root` by `backendNodeId` across all frames, although that
 identifier is only frame-local. If the same value occurs in multiple frames,
 the call fails with an ambiguity error instead of selecting an arbitrary node.
 
-Result:
+Result (snapshot protocol 2):
 
 ```js
 {
+  snapshotVersion: 2,
   content: '...',
   refs: [
     {
+      refId: 1, // native id, valid for this capture only
       backendNodeId: 17,
       role: 'button',
       name: 'Continue',
+      frameProvenance: 'page', // 'page' | 'frame' | 'unknown'
+      frameId: '...', // only with frameProvenance 'frame'
       loc: 'role:button[name=Continue]', // only when available
+      rowContext: '13401045936202427204', // only inside a table row
     },
   ],
+  pageRefIds: null, // only with deferRefText and at least one ref
+  viewportHandled: true, // only with includeViewportHint
 }
 ```
+
+With `deferRefText`, the browser renders `content` on its first read. Before
+that read the caller may set `pageRefIds` to a `Float64Array` with one slot per
+ref: a non-zero slot replaces that ref's id in the text, zero keeps the native
+id. The text is cached after the first read, so anything that reads the whole
+object first (spreading, serializing, logging) fixes the native ids.
+
+`rowContext` identifies the table row a ref was captured in: the row node plus
+its static header text. It changes when a virtualized list reuses the node for
+another record.
 
 When no stable, unique locator is available, omit `loc` from both `refs` and
 the textual snapshot. Do not return `unstable` or `ambiguous` as locator values.

@@ -7,6 +7,7 @@ import { RefMap } from "../ref-map.js";
 import {
   ACTION_TARGET_STATE_HELPERS,
   EDIT_ACTION_TARGET_HELPERS,
+  EDIT_FOCUS_HELPER,
   ENABLED_SCROLL_TARGET_HELPERS,
   HIT_TARGET_HELPERS,
   SCROLL_TARGET_HELPERS,
@@ -27,6 +28,8 @@ type PageActionServices = {
   now?(): number;
   /** Absolute `now()` time at which the current action gives up. */
   actionDeadline?: number;
+  /** Scrolling and hover can recycle a row after initial resolution. */
+  recheckRow?: () => Promise<void>;
 };
 
 export type MouseButton = "left" | "middle" | "right";
@@ -348,6 +351,7 @@ export async function clickInPage(
           { hitTest: !options.force && !target.frameId },
         );
       }
+      if (services.recheckRow) await services.recheckRow();
       await dispatchMouseEvent(services, target.sessionId, {
         type: "mousePressed",
         x: point.x,
@@ -491,6 +495,9 @@ export async function fillInPage(
       return details;
     }`;
     const prepare = async () => {
+      // Date, range and other direct inputs write during preparation itself.
+      // Scrolling or retry activation may have recycled the row.
+      if (services.recheckRow) await services.recheckRow();
       const preparation = await services.cdp(
         "Runtime.callFunctionOn",
         {
@@ -524,12 +531,13 @@ export async function fillInPage(
       throw new Error("page.fill received an invalid preparation result");
     }
 
-    await assertElementEnabled(
+    await assertFillTarget(
       services,
       resolved.sessionId,
       actionObjectId,
-      "page.fill",
+      "input",
     );
+    if (services.recheckRow) await services.recheckRow();
     await dispatchFillInput(services, resolved.sessionId, value, clearFirst);
     let outcome = await verifyFillOutcome(
       services,
@@ -568,12 +576,13 @@ export async function fillInPage(
       if (result?.status !== "needsinput") {
         throw new Error("page.fill received an invalid preparation result");
       }
-      await assertElementEnabled(
+      await assertFillTarget(
         services,
         resolved.sessionId,
         actionObjectId,
-        "page.fill",
+        "input",
       );
+      if (services.recheckRow) await services.recheckRow();
       await dispatchFillInput(services, resolved.sessionId, value, clearFirst);
       outcome = await verifyFillOutcome(
         services,
@@ -608,20 +617,23 @@ async function resolveFillActionTarget(
   const source = `function resolveFillTargetForAction() {
     ${EDIT_ACTION_TARGET_HELPERS}
     const tag = String(this.tagName || "").toUpperCase();
-    if (tag === "INPUT" || tag === "TEXTAREA" || isExplicitContentEditable(this)) {
-      return this;
-    }
-    const editingHost = nearestComposedAncestor(this, isExplicitContentEditable);
-    if (editingHost) return editingHost;
+    if (tag === "INPUT" || tag === "TEXTAREA") return this;
+    // A cell may inherit editing from the entire document. Keep walking up
+    // from formatting spans, but never select a range beyond that cell.
+    const isCell = e => e.tagName === "TD" || e.tagName === "TH";
+    const boundary = e => isCell(e) || isExplicitContentEditable(e);
+    const host = boundary(this) ? this : nearestComposedAncestor(this, boundary);
+    if (host && !isCell(host)) return host;
+    const root = host && this.isContentEditable ? host : this;
     const candidates = composedDescendantMatches(
-      this,
+      root,
       isFillableActionTarget,
       true,
     );
     if (candidates.length > 1) {
       throw new TypeError("page.fill selected an element with multiple fillable targets");
     }
-    return candidates[0] || this;
+    return candidates[0] || root;
   }`;
   const response = await services.cdp(
     "Runtime.callFunctionOn",
@@ -666,6 +678,7 @@ export async function focusInPage(
   const source = `function focusElementForAction() {
     if (!this.isConnected) return { error: "element is not connected" };
     ${EDIT_ACTION_TARGET_HELPERS}
+    ${EDIT_FOCUS_HELPER}
     const deepActiveElement = () => {
       let active = this.ownerDocument.activeElement;
       while (active?.shadowRoot?.activeElement) {
@@ -697,6 +710,13 @@ export async function focusInPage(
     };
 
     const direct = tryFocus(this, null);
+    if (isExplicitContentEditable(this) && this.isContentEditable) {
+      if (ownsEditingFocus(this)) return { focused: true };
+      return {
+        error: "the insertion point is outside the requested editor; click the intended block",
+        details: details()
+      };
+    }
     if (direct) return direct;
 
     let ancestor = composedParent(this);
@@ -968,7 +988,7 @@ async function clickResolvedElement(
     buttons: 0,
     modifiers: 0,
   });
-  await assertElementEnabled(services, sessionId, objectId, "page.fill");
+  await assertFillTarget(services, sessionId, objectId, "click");
   if (frameId) {
     await dispatchMouseEvent(services, sessionId, {
       type: "mouseMoved",
@@ -979,6 +999,7 @@ async function clickResolvedElement(
       modifiers: 0,
     });
   }
+  if (services.recheckRow) await services.recheckRow();
   await dispatchMouseEvent(services, sessionId, {
     type: "mousePressed",
     x: point.x,
@@ -1431,16 +1452,22 @@ async function resolveElementPoint(
   const expression = `async function(${position ? "position" : ""}) {
     ${helpers}
     if (!this.isConnected) return { error: "element is not connected" };
+    const view = this.ownerDocument?.defaultView;
     let rect = this.getBoundingClientRect();
     let point = ${pointExpression};
     if (rect.width <= 0 || rect.height <= 0 || !point) {
-      return { error: "element is not visible" };
+      return {
+        error: "element is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     if (${requireEnabled ? "true" : "false"} && isActionTargetDisabled(this)) {
       return { error: "element is disabled" };
     }
     const scroll = scrollRequestForPoint(this, point);
-    if (scroll) return { scroll };
+    if (scroll) {
+      return { scroll, layout: elementLayoutDiagnostics(rect, view) };
+    }
     ${strictStabilityExpression}
     point = ${pointExpression};
     if (${hitTest ? "true" : "false"}) {
@@ -1508,6 +1535,31 @@ async function resolveElementPoint(
 
 type WheelRequest = { x: number; y: number; deltaX: number; deltaY: number };
 
+type LayoutDiagnostics = {
+  rect?: { x?: number; y?: number; width?: number; height?: number };
+  viewport?: { width?: number; height?: number };
+};
+
+function formatLayoutDiagnostics(
+  layout: LayoutDiagnostics | null | undefined,
+): string {
+  const rect = layout?.rect;
+  const viewport = layout?.viewport;
+  if (
+    !rect ||
+    !viewport ||
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    !Number.isFinite(viewport.width) ||
+    !Number.isFinite(viewport.height)
+  ) {
+    return "";
+  }
+  return ` (rect ${rect.width}x${rect.height} at ${rect.x},${rect.y}; viewport ${viewport.width}x${viewport.height})`;
+}
+
 function wheelMotionServices(services: PageActionServices, sessionId: string) {
   let slowEvent = false;
   return {
@@ -1562,7 +1614,11 @@ function sameWheelRequest(a: WheelRequest, b: WheelRequest): boolean {
  * wheel handler cannot run the action far past its timeout.
  */
 async function bringIntoView<
-  T extends { error?: unknown; scroll?: WheelRequest | null },
+  T extends {
+    error?: unknown;
+    scroll?: WheelRequest | null;
+    layout?: LayoutDiagnostics | null;
+  },
 >(
   services: PageActionServices,
   sessionId: string,
@@ -1574,9 +1630,10 @@ async function bringIntoView<
     wheel: (scroll: WheelRequest) => Promise<boolean>;
   },
 ): Promise<T> {
+  let lastLayout: LayoutDiagnostics | null | undefined;
   const notVisible = () =>
     new ElementResolutionError(
-      `${input.actionName} failed: ${input.subject} is not visible in the viewport`,
+      `${input.actionName} failed: ${input.subject} is not visible in the viewport${formatLayoutDiagnostics(lastLayout)}`,
       "transient",
     );
   let previous: WheelRequest | undefined;
@@ -1593,9 +1650,14 @@ async function bringIntoView<
   };
   for (let attempt = 0; attempt <= AUTO_SCROLL_ATTEMPTS; attempt += 1) {
     const result = await input.evaluate();
+    if (result?.layout) lastLayout = result.layout;
     if (typeof result?.error === "string") {
+      const layoutSuffix =
+        result.error === `${input.subject} is not visible`
+          ? formatLayoutDiagnostics(result.layout)
+          : "";
       throw new ElementResolutionError(
-        `${input.actionName} failed: ${result.error}`,
+        `${input.actionName} failed: ${result.error}${layoutSuffix}`,
         "transient",
       );
     }
@@ -1677,13 +1739,25 @@ async function ensureFrameOwnerInView(
   const source = `function() {
     ${SCROLL_TARGET_HELPERS}
     if (!this.isConnected) return { error: "iframe is not connected" };
+    const view = this.ownerDocument?.defaultView;
     const rect = this.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
-      return { error: "iframe is not visible" };
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     const point = actionPointForElement(this);
-    if (!point) return { error: "iframe is not visible" };
-    return { scroll: scrollRequestForPoint(this, point) };
+    if (!point) {
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
+    }
+    return {
+      scroll: scrollRequestForPoint(this, point),
+      layout: elementLayoutDiagnostics(rect, view),
+    };
   }`;
   try {
     await bringIntoView(services, ownerSessionId, objectId, {
@@ -1906,18 +1980,22 @@ async function assertElementReceivesPointerEvents(
   }
 }
 
-async function assertElementEnabled(
+async function assertFillTarget(
   services: PageActionServices,
   sessionId: string,
   objectId: string,
-  actionName: string,
+  stage: "click" | "input",
 ): Promise<void> {
   const expression = `function() {
     ${ACTION_TARGET_STATE_HELPERS}
+    ${EDIT_FOCUS_HELPER}
     if (!this.isConnected) return { error: "element is not connected" };
-    return isActionTargetDisabled(this)
-      ? { error: "element is disabled" }
-      : { ok: true };
+    if (isActionTargetDisabled(this)) return { error: "element is disabled" };
+    if (${stage === "input"} && !ownsEditingFocus(this)) return {
+      error: "focus or selection is outside the requested field; click the intended field",
+      lostFocus: true
+    };
+    return { ok: true };
   }`;
   const response = await services.cdp(
     "Runtime.callFunctionOn",
@@ -1932,8 +2010,8 @@ async function assertElementEnabled(
   const result = runtimeValue(response, expression);
   if (typeof result?.error === "string") {
     throw new ElementResolutionError(
-      `${actionName} failed: ${result.error}`,
-      "transient",
+      `page.fill failed: ${result.error}`,
+      result.lostFocus ? "permanent" : "transient",
     );
   }
 }

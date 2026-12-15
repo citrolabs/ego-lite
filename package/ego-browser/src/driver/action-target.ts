@@ -159,10 +159,15 @@ const SCROLL_TARGET_FUNCTIONS = `
       }
     }
     if (best.visibleArea > 0) {
-      return {
+      const center = {
         x: (best.left + best.right) / 2,
         y: (best.top + best.bottom) / 2,
       };
+      // Only pointer-checked, automatic targets can select another point.
+      // Explicit offsets, forced actions and scroll-only calls stay unchanged.
+      return target.firstElementChild && typeof avoidNestedAction === "function"
+        ? avoidNestedAction(target, center, best)
+        : center;
     }
     return {
       x: (best.rect.left + best.rect.right) / 2,
@@ -236,6 +241,21 @@ const SCROLL_TARGET_FUNCTIONS = `
       deltaY: point.y - view.innerHeight / 2,
     };
   }
+  function elementLayoutDiagnostics(rect, view) {
+    if (!rect || !view) return null;
+    return {
+      rect: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+      viewport: {
+        width: Math.round(view.innerWidth || 0),
+        height: Math.round(view.innerHeight || 0),
+      },
+    };
+  }
 `;
 
 /** Browser-side scroll targeting shared by candidate selection and actions. */
@@ -298,6 +318,22 @@ export const CLICK_POINT_HELPERS = `
 export const ENABLED_SCROLL_TARGET_HELPERS = `
   ${ACTION_TARGET_STATE_HELPERS}
   ${SCROLL_TARGET_FUNCTIONS}
+`;
+
+// A nested editor may share its ancestor's keyboard focus. Both ends of
+// the selection must still belong to the requested block.
+export const EDIT_FOCUS_HELPER = `
+  function ownsEditingFocus(target) {
+    const root = target.getRootNode();
+    const active = root.activeElement;
+    // A native field inside an editing host owns its own selection.
+    if (!target.isContentEditable || target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA") return active === target;
+    if (!active?.isContentEditable || !active.contains(target)) return false;
+    const selection = root.getSelection?.() || target.ownerDocument.getSelection();
+    return Boolean(selection?.rangeCount &&
+      target.contains(selection.anchorNode) && target.contains(selection.focusNode));
+  }
 `;
 
 /** Editing semantics layered on top of the shared composed-tree traversal. */
@@ -416,17 +452,66 @@ export const HIT_TARGET_HELPERS = `
     }
     return hitElement;
   }
+  function isSameOrDescendant(node, ancestor) {
+    let current = node;
+    while (current && current !== ancestor) current = composedParent(current);
+    return current === ancestor;
+  }
+  function associatedLabelFor(element, stopBefore) {
+    let current = element;
+    while (current) {
+      if (String(current.tagName || "").toUpperCase() === "LABEL") {
+        return current;
+      }
+      if (current !== stopBefore && isInteractiveElement(current)) {
+        return null;
+      }
+      current = composedParent(current);
+    }
+    return null;
+  }
   function interceptingElementAtPoint(target, point) {
     const hitElement = hitElementAtPoint(target, point);
-    let current = hitElement;
-    while (current && current !== target) current = composedParent(current);
-    if (current === target) return null;
+    if (!hitElement) return document.documentElement;
+    if (isSameOrDescendant(hitElement, target)) {
+      for (let node = hitElement; node !== target; node = composedParent(node)) {
+        if (isExplicitInteractiveElement(node) && target.control !== node &&
+            !(target.isContentEditable && node.isContentEditable)) return node;
+      }
+      return null;
+    }
 
-    current = target;
-    while (current && current !== hitElement) current = composedParent(current);
-    if (current === hitElement && isInteractiveElement(hitElement)) return null;
+    if (isSameOrDescendant(target, hitElement) && isInteractiveElement(hitElement)) {
+      return null;
+    }
 
-    return hitElement || document.documentElement;
+    // HTML labels activate their associated control (and clicking that control
+    // activates the same control), unless another interactive element sits on
+    // top inside the label.
+    const hitLabel = associatedLabelFor(hitElement, target);
+    if (hitLabel && hitLabel.control && isSameOrDescendant(target, hitLabel.control)) {
+      return null;
+    }
+    const targetLabel = associatedLabelFor(target, hitElement);
+    if (targetLabel && targetLabel.control && isSameOrDescendant(hitElement, targetLabel.control)) {
+      return null;
+    }
+
+    return hitElement;
+  }
+  function avoidNestedAction(target, center, bounds) {
+    const nested = interceptingElementAtPoint(target, center);
+    if (!nested || !isSameOrDescendant(nested, target)) return center;
+    // A card's center may land on a separate button or link. Stay in the
+    // same visible fragment and require a hit on the card's own content.
+    const dx = (bounds.right - bounds.left) / 4;
+    const dy = (bounds.bottom - bounds.top) / 4;
+    for (const [x,y] of [[-dx,0],[dx,0],[0,-dy],[0,dy]]) {
+      const point = { x: center.x + x, y: center.y + y };
+      if (isSameOrDescendant(hitElementAtPoint(target, point), target) &&
+          !interceptingElementAtPoint(target, point)) return point;
+    }
+    return center; // The final hit check rejects the nested control.
   }
   function accessibleName(element) {
     const labelledBy = String(element?.getAttribute?.("aria-labelledby") || "")

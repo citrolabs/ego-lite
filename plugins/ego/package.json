@@ -1,6 +1,6 @@
 {
   "name": "@citrolabs/ego",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Portable ego-browser Skill for AI agent hosts",
   "type": "module",
   "scripts": {
@@ -37,7 +37,7 @@
     "deepseek-harness": "@ego-lite/dsh-plugin",
     "pi": "@ego-lite/pi-plugin"
   },
-  "npmVersion": "1.0.0",
+  "npmVersion": "1.0.1",
   "keywords": [
     "agent-plugin",
     "browser",

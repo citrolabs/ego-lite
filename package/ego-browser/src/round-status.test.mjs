@@ -60,7 +60,7 @@ test("only ready and finished spaces list Pages", () => {
         state: "finished",
         pages: [page("p1", "商品详情"), page("p2", "登录", "unknown")],
       },
-      'finished: p1 "商品详情", p2 "登录" (user)',
+      'finished: p1 "商品详情", p2 "登录" (user) | kept p1 for the user; when the user is done with it, claim the space and call finish({ keep: [] })',
     ],
     [5, { state: "closed", pages: [] }, "closed"],
   ];
@@ -129,7 +129,7 @@ test("a ready space with five Pages of the current task suggests reusing one", (
   assert.equal(
     line(),
     '[7 "research" ready: p1 "p1", p2 "Sign in" (user), p3 "kept by an earlier finish()", p4 "p4", p5 "p5", p6 "p6", p7 "p7"' +
-      " | you opened 5 Pages (p1, p4, p5, p6, p7); to save memory, consider reusing one you no longer need with goto()]\n",
+      " | you opened 5 Pages (p1, p4, p5, p6, p7); to save RAM, consider reusing ones you have already used with goto() or closing them with page.close()]\n",
   );
 
   recordRoundSpaceStatus(7, {
@@ -137,6 +137,44 @@ test("a ready space with five Pages of the current task suggests reusing one", (
     pages: [...pages, own("p7")],
   });
   assert.doesNotMatch(line(), /you opened/, "only a ready space suggests it");
+});
+
+test("a finished space says to close the Pages the agent kept for the user", () => {
+  resetRoundStatus();
+  touchRoundSpace(7, "trip");
+  recordRoundSpaceStatus(7, {
+    state: "finished",
+    pages: [page("p1", "A"), page("p2", "Sign in", "unknown"), page("p3", "B")],
+  });
+  assert.equal(
+    line(),
+    '[7 "trip" finished: p1 "A", p2 "Sign in" (user), p3 "B"' +
+      " | kept p1, p3 for the user; when the user is done with them, claim the space and call finish({ keep: [] })]\n",
+  );
+
+  recordRoundSpaceStatus(7, {
+    state: "finished",
+    pages: [page("p2", "Sign in", "unknown")],
+  });
+  assert.equal(
+    line(),
+    '[7 "trip" finished: p2 "Sign in" (user)]\n',
+    "only the user's own Pages remain: nothing for the agent to close",
+  );
+
+  recordRoundSpaceStatus(7, {
+    state: "finished",
+    pages: [page("p1", "A")],
+    createdByUser: true,
+  });
+  assert.equal(
+    line(),
+    '[7 "trip" finished: p1 "A"]\n',
+    "a Page kept in the user's own space is left to the user",
+  );
+
+  recordRoundSpaceStatus(7, { state: "ready", pages: [page("p1", "A")] });
+  assert.doesNotMatch(line(), /kept/, "a ready space keeps nothing yet");
 });
 
 test("refresh reads only spaces the agent may still operate", async () => {

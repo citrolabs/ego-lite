@@ -11,6 +11,8 @@ test("the public API schema contains the v2 entry points and object methods", ()
   for (const name of [
     "profiles",
     "listTaskSpaces",
+    "createTaskSpace",
+    "useTaskSpace",
     "taskSpace",
     "claimTaskSpace",
     "takeOverTaskSpace",
@@ -60,6 +62,7 @@ test("Page.waitForFunction documents what it resolves to", () => {
 });
 
 test("schema-driven option validation rejects unknown and invalid fields", () => {
+  validatePublicApiOptions("createTaskSpace", { profileId: "Profile 2" });
   validatePublicApiOptions("taskSpace", { profileId: "Profile 2" });
   validatePublicApiOptions("Page.click", {
     button: "left",
@@ -96,6 +99,10 @@ test("schema-driven option validation rejects unknown and invalid fields", () =>
     });
   }
 
+  assert.throws(
+    () => validatePublicApiOptions("createTaskSpace", { profileId: "" }),
+    /createTaskSpace profileId must be a non-empty string/,
+  );
   assert.throws(
     () => validatePublicApiOptions("taskSpace", { profileId: "" }),
     /taskSpace profileId must be a non-empty string/,

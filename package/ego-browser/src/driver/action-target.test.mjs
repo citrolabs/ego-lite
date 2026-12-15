@@ -206,3 +206,67 @@ test("action targeting chooses a real inline fragment instead of the bounding-bo
 
   assert.deepEqual(actionPointForElement(target), { x: 740, y: 110 });
 });
+
+test("a card's default point avoids independent controls but never bypasses overlays", () => {
+  const { actionPointForElement, interceptingElementAtPoint } = Function(`
+    ${HIT_TARGET_HELPERS}
+    return { actionPointForElement, interceptingElementAtPoint };
+  `)();
+  const card = element();
+  const nested = element({ parentElement: card, tagName: "BUTTON" });
+  const icon = element({ parentElement: nested, tagName: "SVG" });
+  const text = element({ parentElement: card, tagName: "SPAN" });
+  card.firstElementChild = text;
+  card.ownerDocument = { defaultView: { innerWidth: 400, innerHeight: 200 } };
+  card.getBoundingClientRect = () => ({
+    left: 0,
+    right: 200,
+    top: 0,
+    bottom: 40,
+    width: 200,
+    height: 40,
+  });
+  const root = {
+    nodeType: 9,
+    elementsFromPoint: (x) => [x > 80 && x < 120 ? icon : text],
+  };
+  card.getRootNode = () => root;
+  assert.equal(interceptingElementAtPoint(card, { x: 100, y: 20 }), nested);
+  assert.equal(
+    interceptingElementAtPoint(card, actionPointForElement(card)),
+    null,
+  );
+  root.elementsFromPoint = () => [icon];
+  assert.equal(
+    interceptingElementAtPoint(card, actionPointForElement(card)),
+    nested,
+  );
+  const overlay = element();
+  root.elementsFromPoint = (x) => [x === 100 ? overlay : text];
+  assert.equal(
+    interceptingElementAtPoint(card, actionPointForElement(card)),
+    overlay,
+  );
+});
+
+test("elementLayoutDiagnostics rounds rect and viewport dimensions", () => {
+  const { elementLayoutDiagnostics } = Function(`
+    ${SCROLL_TARGET_HELPERS}
+    return { elementLayoutDiagnostics };
+  `)();
+
+  assert.deepEqual(
+    elementLayoutDiagnostics(
+      { x: 12.4, y: 840.7, width: 119.6, height: 35.2 },
+      { innerWidth: 1280, innerHeight: 720 },
+    ),
+    {
+      rect: { x: 12, y: 841, width: 120, height: 35 },
+      viewport: { width: 1280, height: 720 },
+    },
+  );
+  assert.equal(
+    elementLayoutDiagnostics(null, { innerWidth: 800, innerHeight: 600 }),
+    null,
+  );
+});
