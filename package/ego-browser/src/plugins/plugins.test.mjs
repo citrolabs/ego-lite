@@ -59,6 +59,8 @@ import {
   removePlugin,
   updatePlugin,
 } from "../../dist/src/plugins/api.js";
+import { sitePluginsEnabled } from "../../dist/src/plugins/feature.js";
+import { pluginRunner } from "../../dist/src/plugin-hooks.js";
 import {
   buildRoundHints,
   notePageTouched,
@@ -83,6 +85,20 @@ function installedFile(id, name) {
 }
 
 const packageDir = join(dirname(fileURLToPath(import.meta.url)), "../..");
+/** An ego runtime whose site plugins switch (ego.getFeatures()) is on. */
+const pluginsOn = () => ({ getFeatures: async () => ({ sitePlugins: true }) });
+
+/** Replace globalThis.ego for one test. */
+function useEgo(t, ego) {
+  const had = "ego" in globalThis;
+  const previous = globalThis.ego;
+  globalThis.ego = ego;
+  t.after(() => {
+    if (had) globalThis.ego = previous;
+    else delete globalThis.ego;
+  });
+}
+
 const page = { label: "p1", spaceId: 7 };
 const task = { name: "plugin-test" };
 
@@ -2489,6 +2505,7 @@ test("background maintenance starts only when due, enabled and not already runni
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   const ego = {
+    ...pluginsOn(),
     getBrowserVersion: async () => ({ currentVersion: "1.2.3.4" }),
   };
   const statePath = join(box.home, "maintenance.json");
@@ -2587,7 +2604,7 @@ test("a round's request starts maintenance at once, even if its script then thro
   });
   t.after(() => backgroundTesting.setLaunch());
   resetSink();
-  installBackgroundMaintenance({});
+  installBackgroundMaintenance(pluginsOn());
   // A thrown round never runs its finalizers, so the request cannot wait.
   requestPluginMaintenance();
   await new Promise((resolve) => setImmediate(resolve));
@@ -2618,7 +2635,7 @@ test("a plugin error is thrown only after the requested launch started", async (
     resetPluginMaintenanceRequest();
   });
   resetSink();
-  installBackgroundMaintenance({});
+  installBackgroundMaintenance(pluginsOn());
   // Not downloaded yet: the error asks for maintenance, and an Agent script
   // that does not catch it ends the round right after.
   await assert.rejects(runPluginCommand(page, task, "demo/read"), {
@@ -2639,12 +2656,9 @@ test("the direct CLI also starts due maintenance at the end of a round", async (
     findLaunch: async () => ({ cli: "/ego/ego-browser", globalArgs: [] }),
     start: (launch) => started.push(launch),
   });
-  const previous = globalThis.ego;
-  globalThis.ego = {};
+  useEgo(t, pluginsOn());
   t.after(() => {
     backgroundTesting.setLaunch();
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
     resetPluginMaintenanceRequest();
   });
   const out = { write() {} };
@@ -2870,4 +2884,118 @@ test("Windows maintenance connects only to an instance known to be this one", ()
     [],
   );
   assert.equal(windowsServerArgs([], "egolite", version), undefined);
+});
+
+test("the browser's site plugins switch reads true only from getFeatures()", async () => {
+  assert.equal(await sitePluginsEnabled(undefined), false, "no ego runtime");
+  assert.equal(await sitePluginsEnabled({}), false, "an older browser");
+  for (const answer of [
+    { sitePlugins: false },
+    { sitePlugins: "true" },
+    {},
+    undefined,
+  ]) {
+    assert.equal(
+      await sitePluginsEnabled({ getFeatures: async () => answer }),
+      false,
+      JSON.stringify(answer),
+    );
+  }
+  assert.equal(
+    await sitePluginsEnabled({
+      getFeatures: async () => {
+        throw new TypeError("no");
+      },
+    }),
+    false,
+    "a failing call",
+  );
+  assert.equal(
+    await sitePluginsEnabled({ getFeatures: () => new Promise(() => {}) }),
+    false,
+    "a call that never answers",
+  );
+  let calls = 0;
+  const ego = {
+    getFeatures: async () => {
+      calls += 1;
+      return { sitePlugins: true };
+    },
+  };
+  assert.equal(await sitePluginsEnabled(ego), true);
+  assert.equal(await sitePluginsEnabled(ego), true);
+  assert.equal(calls, 1, "asked once per runtime");
+});
+
+test("with the switch off, plugins are off as a whole and installed files stay", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", {
+    id: "demo",
+    version: "1.0.0",
+    domains: ["example.com"],
+  });
+  await box.maintain();
+  const off = { getFeatures: async () => ({ sitePlugins: false }) };
+  useEgo(t, off);
+  await import("../../dist/src/helpers.js");
+
+  for (const [name, helper] of Object.entries(pluginHelpers)) {
+    await assert.rejects(
+      helper("demo"),
+      {
+        code: "PLUGINS_DISABLED",
+        message:
+          /not enabled in this browser\nNext: Do not retry\. Fall back to page\.snapshot\(\)/,
+      },
+      name,
+    );
+  }
+  await assert.rejects(pluginRunner()(page, task, "demo/read", {}, {}), {
+    code: "PLUGINS_DISABLED",
+  });
+
+  // No background download starts, even when a round asks for one.
+  writeFileSync(
+    join(box.home, "maintenance.json"),
+    JSON.stringify({ startedAt: 1, finishedAt: 2 }),
+  );
+  requestPluginMaintenance();
+  t.after(() => resetPluginMaintenanceRequest());
+  const start = (on) =>
+    scheduleBackgroundMaintenance(on ? pluginsOn() : off, {
+      findLaunch: async () => ({ cli: "/ego/ego-browser", globalArgs: [] }),
+      start: () => {},
+    });
+  assert.equal(await start(false), false);
+
+  // No hint opens the round.
+  const hintTask = {
+    name: "switch-space",
+    cdp: async () => ({
+      targetInfo: { url: "https://www.example.com/a" },
+    }),
+  };
+  const roundHints = async () => {
+    resetSink();
+    resetHints();
+    notePageTouched({ label: "p3", spaceId: 31, targetId: "S1" }, hintTask);
+    await runRoundFinalizers();
+    const out = [];
+    flushSink({ write: (chunk) => out.push(chunk) }, false);
+    resetHints();
+    resetSink();
+    return out.join("");
+  };
+  assert.equal(await roundHints(), "");
+
+  // Installed files stay: with the switch on, everything works again.
+  assert.equal(readLock().plugins.demo.version, "1.0.0");
+  globalThis.ego = pluginsOn();
+  assert.match(await roundHints(), /^\[ego-browser:plugins\] Page p3/);
+  assert.equal((await pluginHelpers.plugins("example.com"))[0].id, "demo");
+  assert.deepEqual(await pluginRunner()(page, task, "demo/read", {}, {}), {
+    items: ["p10", "p11"],
+    version: "1.0.0",
+  });
+  assert.equal(await start(true), true);
 });

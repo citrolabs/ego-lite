@@ -14,6 +14,21 @@ const { posts } = await page.runPlugin("x/timeline", {
 });
 ```
 
+## Browser switch
+
+Site plugins are off unless the browser turns them on. The SDK reads
+`ego.getFeatures()` once per Node process; only `{ sitePlugins: true }` turns
+plugins on. The browser reports the `kEgoSitePlugins` feature there, which is
+off by default and turned on with `chrome://flags` "ego site plugins" or
+`--enable-features=EgoSitePlugins`. A browser without `getFeatures()` counts
+as off.
+
+While plugins are off, no hint is shown, background maintenance never starts
+(so nothing contacts the official index), and `page.runPlugin()` and every
+plugin helper fail with `PLUGINS_DISABLED`. Installed files stay, so plugins
+work again as soon as the switch is on. The environment variables below
+apply only while it is on.
+
 ## Agent workflow
 
 1. The Agent opens a page as usual.
@@ -44,6 +59,7 @@ Every failure is a `PluginError` with a `code` and a `Next:` line:
 | `SITE_CHANGED`          | The site no longer matches the plugin, including results that fail the declared `returns` schema.               |
 | `PLUGIN_BROKEN`         | The plugin threw unexpectedly or its installed files were modified.                                             |
 | `PLUGIN_INSTALL_FAILED` | Download, verification, or consent failed.                                                                      |
+| `PLUGINS_DISABLED`      | The browser's site plugins switch is off (see [Browser switch](#browser-switch)).                               |
 
 A round never downloads. When an official plugin is missing, modified, or
 reports `SITE_CHANGED`, the error tells the Agent to fall back to

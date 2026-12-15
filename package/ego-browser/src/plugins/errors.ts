@@ -13,6 +13,7 @@ export const PLUGIN_ERROR_CODES = [
   "RATE_LIMITED",
   "NOT_FOUND",
   "TIMEOUT",
+  "PLUGINS_DISABLED",
 ] as const;
 
 export type PluginErrorCode = (typeof PLUGIN_ERROR_CODES)[number];
@@ -32,6 +33,7 @@ const NEXT_STEPS: Record<PluginErrorCode, string> = {
     "The site is throttling requests. Wait a few minutes or reduce the limit, then retry.",
   NOT_FOUND:
     "The requested item does not exist on the site. Check the input with the user.",
+  PLUGINS_DISABLED: `Do not retry. ${FALLBACK}`,
   TIMEOUT: `Retry once with a smaller limit or a larger { timeout }. If it times out again, ${lowerFirst(FALLBACK)}`,
 };
 

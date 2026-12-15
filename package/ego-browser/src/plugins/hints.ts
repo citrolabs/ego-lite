@@ -20,6 +20,7 @@ import {
   writeJsonFile,
 } from "./store.js";
 import { knownPlugins } from "./catalog.js";
+import { sitePluginsEnabled } from "./feature.js";
 import { runtimeInstanceId } from "../page-ledger.js";
 import { roundStatusPageUrl } from "../round-status.js";
 
@@ -27,7 +28,8 @@ import { roundStatusPageUrl } from "../round-status.js";
  * Passive plugin discovery. When a round touched a Page on a site that has a
  * plugin, one short hint with the exact call opens that round's output. The Agent learns about the plugin from the page it opened anyway, so
  * discovery costs no extra tool call. Each task space sees the hint for a
- * plugin once; `EGO_BROWSER_PLUGIN_HINTS=0` turns hints off.
+ * plugin once; `EGO_BROWSER_PLUGIN_HINTS=0` turns hints off. Nothing is
+ * hinted while the browser's site plugins switch is off (feature.ts).
  */
 
 type PageLike = {
@@ -65,7 +67,9 @@ export function notePageTouched(page: unknown, task: unknown): void {
   touched.set(key, { page: candidate, task: task as TaskLike });
   if (!finalizerRegistered) {
     finalizerRegistered = true;
-    registerRoundFinalizer(() => buildRoundHints());
+    registerRoundFinalizer(async () =>
+      (await sitePluginsEnabled()) ? buildRoundHints() : undefined,
+    );
   }
 }
 

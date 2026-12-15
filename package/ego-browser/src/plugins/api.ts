@@ -11,6 +11,7 @@ import {
   nextOfficialStep,
   type MaintenanceResult,
 } from "./maintenance.js";
+import { requireSitePlugins } from "./feature.js";
 import { notePageTouched } from "./hints.js";
 import { apiIncompatibility } from "./manifest.js";
 import {
@@ -46,9 +47,10 @@ export function installPluginRuntime(
   helperContext: () => Record<string, unknown>,
 ): void {
   setPluginHelperContext(helperContext);
-  setPluginRunner((page, task, ref, args, options) =>
-    runPluginCommand(page as never, task as never, ref, args, options),
-  );
+  setPluginRunner(async (page, task, ref, args, options) => {
+    await requireSitePlugins();
+    return runPluginCommand(page as never, task as never, ref, args, options);
+  });
   setPageTouchedListener(notePageTouched);
 }
 
@@ -349,10 +351,20 @@ function infoFor(id: string): PluginInfo {
   });
 }
 
+/** Each helper first checks the browser's site plugins switch (feature.ts). */
+function gated<A extends unknown[], R>(
+  helper: (...args: A) => Promise<R>,
+): (...args: A) => Promise<R> {
+  return async (...args: A) => {
+    await requireSitePlugins();
+    return helper(...args);
+  };
+}
+
 export const pluginHelpers = {
-  plugins,
-  installPlugin,
-  updatePlugin,
-  removePlugin,
-  runPluginMaintenance,
+  plugins: gated(plugins),
+  installPlugin: gated(installPlugin),
+  updatePlugin: gated(updatePlugin),
+  removePlugin: gated(removePlugin),
+  runPluginMaintenance: gated(runPluginMaintenance),
 };

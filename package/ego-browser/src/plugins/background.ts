@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { registerRoundFinalizer } from "../output-sink.js";
+import { sitePluginsEnabled } from "./feature.js";
 import { readMaintenanceState, writeMaintenanceState } from "./maintenance.js";
 import {
   INDEX_RETRY_MS,
@@ -112,11 +113,13 @@ export function backgroundMaintenanceEnabled(): boolean {
 
 type BrowserVersionRuntime = {
   getBrowserVersion?: () => unknown | Promise<unknown>;
+  getFeatures?: () => unknown | Promise<unknown>;
 };
 
 /**
  * Start background maintenance when it is due and none ran in the last
- * minute. Returns whether it started one. Never throws.
+ * minute, and only while the browser's site plugins switch is on
+ * (feature.ts). Returns whether it started one. Never throws.
  */
 export async function scheduleBackgroundMaintenance(
   ego: BrowserVersionRuntime | undefined,
@@ -134,6 +137,7 @@ export async function scheduleBackgroundMaintenance(
 ): Promise<boolean> {
   try {
     if (!backgroundMaintenanceEnabled()) return false;
+    if (!(await sitePluginsEnabled(ego))) return false;
     if (!requested && !officialIndexIsStale(now) && !retryDue(now)) {
       return false;
     }
