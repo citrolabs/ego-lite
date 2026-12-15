@@ -2796,10 +2796,16 @@ test("concurrent rounds keep each other's shown hints", async (t) => {
   resetHints();
 });
 
-test("every plugin helper is exported from the module, as in helperContext()", async () => {
+test("every plugin helper is exported from the module, as in helperContext()", async (t) => {
+  sandbox(t);
   const helpers = await import("../../dist/src/helpers.js");
+  const context = helpers.helperContext();
+  useEgo(t, { getFeatures: async () => ({ sitePlugins: false }) });
   for (const name of Object.keys(pluginHelpers)) {
     assert.equal(typeof helpers[name], "function", `${name} is not exported`);
+    assert.equal(helpers[name], context[name], `${name} is the gated helper`);
+    // Exported helpers check the browser's switch too.
+    await assert.rejects(helpers[name]("demo"), { code: "PLUGINS_DISABLED" });
   }
 });
 

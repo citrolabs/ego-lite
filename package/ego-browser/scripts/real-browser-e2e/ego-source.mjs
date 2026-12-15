@@ -27,6 +27,20 @@ const SAVED_ENV = "EGO_BROWSER_E2E_SAVED_ENV";
  * SDK still reads the state directory after a script returns, to report the
  * round status.
  */
+/**
+ * Reports the browser's feature switches (ego.getFeatures()) as one JSON line,
+ * {} on a browser without them.
+ */
+export function browserFeaturesSource() {
+  return `
+    const features =
+      typeof globalThis.ego?.getFeatures === "function"
+        ? await globalThis.ego.getFeatures()
+        : {};
+    cliLog(JSON.stringify({ browserFeatures: features || {} }));
+  `;
+}
+
 export function resetSdkEnvironmentSource() {
   return `
     const names = ${JSON.stringify(SDK_ENV_NAMES)};

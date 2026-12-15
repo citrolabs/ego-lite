@@ -5,7 +5,11 @@ import { fileURLToPath } from "node:url";
 
 import { e2eCases } from "./cases/index.mjs";
 import { resolveEgoBrowserCli } from "./ego-browser-cli.mjs";
-import { egoSource, resetSdkEnvironmentSource } from "./ego-source.mjs";
+import {
+  browserFeaturesSource,
+  egoSource,
+  resetSdkEnvironmentSource,
+} from "./ego-source.mjs";
 import {
   computeE2eFingerprint,
   isTruthyFlag,
@@ -95,6 +99,7 @@ export async function runRealBrowserE2e() {
   let passed = false;
   const context = {};
   const caseResults = [];
+  let browserFeatures = {};
 
   function recordResult(name, status, durationMs, assertionCount, message) {
     caseResults.push({ name, status, durationMs, assertionCount, message });
@@ -226,6 +231,12 @@ export async function runRealBrowserE2e() {
       recordResult(testCase.name, "skip", 0, 0);
       return;
     }
+    const feature = testCase.requiresFeature;
+    if (feature && browserFeatures[feature.name] !== true) {
+      console.log(`-- ${testCase.name} (skipped: ${feature.skipReason})`);
+      recordResult(testCase.name, "skip", 0, 0, feature.skipReason);
+      return;
+    }
     if (testCase.expectedTermination) {
       await runExpectedTerminationCase(
         testCase.name,
@@ -264,6 +275,25 @@ export async function runRealBrowserE2e() {
     for (const r of cleanupResults) {
       caseResults.splice(caseResults.indexOf(r), 1);
     }
+  }
+
+  /** The browser's feature switches; {} when it reports none. */
+  async function readBrowserFeatures() {
+    const { stdout } = await runCommand(egoBrowserCli, egoBrowserArgs, {
+      cwd: packageDir,
+      egoBrowserSdkPath,
+      input: browserFeaturesSource(),
+      timeoutMs: 20000,
+    });
+    for (const line of String(stdout).split("\n").reverse()) {
+      try {
+        const parsed = JSON.parse(line.trim());
+        if (parsed?.browserFeatures) return parsed.browserFeatures;
+      } catch {
+        // not the report line
+      }
+    }
+    throw new Error(`could not read the browser's features: ${stdout}`);
   }
 
   async function resetSdkEnvironment() {
@@ -352,14 +382,20 @@ export async function runRealBrowserE2e() {
     console.log(`cli: ${egoBrowserCli}`);
     console.log(`sdk: ${egoBrowserSdkPath}`);
 
+    browserFeatures = await readBrowserFeatures();
+    console.log(`browser features: ${JSON.stringify(browserFeatures)}`);
+
     for (const testCase of e2eCases) await maybeRunTestCase(testCase);
 
     passed = caseResults.every((r) => r.status !== "fail");
+    // A run that skipped cases for a browser setting is not a full pass: the
+    // same build must run them once the setting is on.
+    const complete = caseResults.every((r) => r.status !== "skip");
     printSummary(caseResults, Date.now() - totalStartedAt);
 
     if (!passed) {
       process.exitCode = 1;
-    } else if (isFullRun) {
+    } else if (isFullRun && complete) {
       await writeLastPass(lastPassRecordPath, {
         fingerprint,
         passedAt: new Date().toISOString(),

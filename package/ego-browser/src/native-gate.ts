@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   browserEgo,
   ensureSession,
+  sessionAttachInProgress,
   setGateSpaceProvider,
 } from "./browser-runtime.js";
 import { invokeEgo } from "./ego-errors.js";
@@ -24,6 +25,8 @@ export type PageExecutionContext = SpaceScope & {
 type NativeGateServices = {
   selectSpace(spaceId: number): unknown | Promise<unknown>;
   ensureSession(targetId: string, timeoutMs?: number): Promise<string>;
+  /** Shared session setup still running for a target after its caller left. */
+  sessionAttachInProgress?(targetId: string): Promise<unknown> | null;
 };
 
 export type GateMode = "shared" | "exclusive";
@@ -51,6 +54,7 @@ type PageTarget = {
 
 type GateOwnership = SpaceScope & {
   active: boolean;
+  lease: Lease;
 };
 
 type Lease = {
@@ -134,10 +138,25 @@ export class NativeOperationGate {
     }
 
     const inPage = async () => {
-      const sessionId = await this.#services.ensureSession(
-        page.targetId,
-        options.sessionTimeoutMs,
-      );
+      let sessionId: string;
+      try {
+        sessionId = await this.#services.ensureSession(
+          page.targetId,
+          options.sessionTimeoutMs,
+        );
+      } catch (error) {
+        // A cancelled plugin stops waiting for the session, but the shared
+        // attachment goes on sending setup commands (Page.enable, ...) to
+        // this space's Page: keep the space selected until it ends.
+        if (ambientAbortSignal()?.aborted) {
+          const pending = this.#services.sessionAttachInProgress?.(
+            page.targetId,
+          );
+          const lease = this.#ownership.getStore()?.lease;
+          if (pending && lease) this.#holdUntil(lease, pending);
+        }
+        throw error;
+      }
       throwIfAmbientAborted();
       return operation({
         spaceId: page.spaceId,
@@ -209,7 +228,7 @@ export class NativeOperationGate {
       // Selecting the space can take a while; a plugin cancelled meanwhile
       // must not start its operation now.
       throwIfAmbientAborted();
-      const acquired: GateOwnership = { spaceId, active: true };
+      const acquired: GateOwnership = { spaceId, active: true, lease };
       return await this.#ownership.run(acquired, async () => {
         try {
           // The lease is held until the operation settles, so its state
@@ -303,6 +322,16 @@ export class NativeOperationGate {
     return lease;
   }
 
+  /**
+   * Keep `lease`, and so its selected space, until `work` settles. Other
+   * work in the same space still joins it as usual.
+   */
+  #holdUntil(lease: Lease, work: Promise<unknown>): void {
+    lease.holders += 1;
+    const release = () => this.#release(lease, undefined);
+    work.then(release, release);
+  }
+
   #release(lease: Lease, targetId: string | undefined): void {
     lease.holders -= 1;
     if (targetId !== undefined) {
@@ -343,6 +372,7 @@ const defaultGate = new NativeOperationGate({
     await invokeEgo("withSpace", () => ego.useTaskSpace(spaceId));
   },
   ensureSession,
+  sessionAttachInProgress,
 });
 
 setGateSpaceProvider(() => defaultGate.currentSpaceId());

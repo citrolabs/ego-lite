@@ -71,13 +71,15 @@ export {
 } from "./driver/waits.js";
 export { uploadFile } from "./driver/files.js";
 export { browserFetch, serverFetch } from "./http.js";
-export {
+// The gated helpers, as in helperContext(): each checks the browser's site
+// plugins switch first (plugins/feature.ts).
+export const {
   plugins,
   installPlugin,
   updatePlugin,
   removePlugin,
   runPluginMaintenance,
-} from "./plugins/api.js";
+} = pluginHelpers;
 
 /**
  * List Agent-owned and user-owned spaces exposed by ego lite.

@@ -526,3 +526,46 @@ test("a cancelled plugin stops waiting for a slow selection, which stays seriali
   await next;
   assert.deepEqual(log, ["select:1", "selected:1", "select:2", "run:2"]);
 });
+
+test("a cancelled plugin's session setup keeps its space selected until it ends", async () => {
+  const { abortableWait, runAsSharedWork, runWithAbortSignal } =
+    await import("../dist/src/plugin-hooks.js");
+  const log = [];
+  let finishAttach;
+  let attach = null;
+  const gate = new NativeOperationGate({
+    selectSpace(spaceId) {
+      log.push(`select:${spaceId}`);
+    },
+    // Like ensureSession(): the attachment is shared work, and a cancelled
+    // caller only stops waiting for it.
+    ensureSession() {
+      attach ??= runAsSharedWork(
+        () =>
+          new Promise((resolve) => {
+            finishAttach = () => {
+              log.push("setup:1");
+              attach = null;
+              resolve("S1");
+            };
+          }),
+      );
+      return abortableWait(attach);
+    },
+    sessionAttachInProgress: () => attach,
+  });
+  const controller = new AbortController();
+  const cancelled = runWithAbortSignal(controller.signal, () =>
+    gate.withPage({ spaceId: 1, targetId: "A" }, () => "never"),
+  );
+  while (!finishAttach) await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.abort(new Error("plugin timed out"));
+  await assert.rejects(cancelled, /plugin timed out/);
+
+  const other = gate.withSpace(2, () => log.push("run:2"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(log, ["select:1"], "space 2 waits for space 1's setup");
+  finishAttach();
+  await other;
+  assert.deepEqual(log, ["select:1", "setup:1", "select:2", "run:2"]);
+});

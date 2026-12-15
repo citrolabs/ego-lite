@@ -133,3 +133,6 @@ These rules apply to every `SKILL.md` in this repo and to the files it points to
   in the ego lite it runs against. Without it the browser refuses
   `Target.attachToTarget` for a task space's first Page (the New Tab page) and
   for the PDF viewer with `Not allowed`, and about ten cases fail.
+  The site plugin cases also need `chrome://flags` "ego site plugins" (or
+  `--enable-features=EgoSitePlugins`). With it off they are skipped with that
+  reason, and the run is not recorded as a full pass.

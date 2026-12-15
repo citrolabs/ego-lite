@@ -1002,6 +1002,17 @@ export async function ensureSession(
 }
 
 /**
+ * The session attachment in progress for a target, if any. It is shared work
+ * that keeps sending setup commands after a cancelled caller stopped waiting
+ * for it, so the native gate keeps the caller's space selected until it ends.
+ */
+export function sessionAttachInProgress(
+  targetId: string,
+): Promise<unknown> | null {
+  return targetStates.get(targetId)?.sessionInflight ?? null;
+}
+
+/**
  * Attach sessions for every live OOPIF that belongs to one top-level Page.
  * Standard CDP reports an iframe target's parent as a frame id. The frame tree
  * and target metadata together recover the nearest Page/OOPIF target ancestor
