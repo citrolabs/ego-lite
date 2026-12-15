@@ -681,9 +681,13 @@ function trackHeldInput(
     held.set(pressed, {
       ...target,
       params: {
+        // CDP cannot cancel a press, and a release over the pressed element
+        // clicks it, so a cancelled plugin's click would still happen. The
+        // browser clicks the common ancestor of the press and release
+        // targets: release outside the viewport, where that is only <html>.
         type: "mouseReleased",
-        x: params.x,
-        y: params.y,
+        x: -10,
+        y: -10,
         button: params.button,
         clickCount: params.clickCount ?? 1,
       },

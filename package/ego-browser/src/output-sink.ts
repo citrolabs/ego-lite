@@ -87,11 +87,6 @@ export function markHardStop(message: string): void {
   }
 }
 
-/** True once this round recorded a hard stop (the user took control, ...). */
-export function hardStopRecorded(): boolean {
-  return hardStopMessage !== null;
-}
-
 /** Register a finalizer for the current round; see RoundFinalizer. */
 export function registerRoundFinalizer(finalizer: RoundFinalizer): void {
   finalizers.push(finalizer);

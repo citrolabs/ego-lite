@@ -2012,8 +2012,10 @@ test("a nested plugin releases its held input when the outer plugin times out", 
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
   const { ambientAbortSignal } = await import("../../dist/src/plugin-hooks.js");
   const releases = [];
+  const mouseReleases = [];
   const previous = state.cdpOverride;
   state.cdpOverride = async (method, params) => {
+    if (params.type === "mouseReleased") mouseReleases.push(params);
     if (params.type === "keyUp" || params.type === "mouseReleased") {
       // Cleanup must not run under a cancelled ambient signal (the native
       // gate would reject it before anything is sent).
@@ -2068,6 +2070,12 @@ test("a nested plugin releases its held input when the outer plugin times out", 
     ["keyUp", false],
     ["mouseReleased", false],
   ]);
+  // Released outside the viewport, not over the pressed element at (1, 1):
+  // a release there would complete the cancelled click.
+  assert.deepEqual(
+    mouseReleases.map(({ x, y }) => [x, y]),
+    [[-10, -10]],
+  );
 });
 
 test("a command whose loading outlasts the timeout never starts", async (t) => {
@@ -3004,4 +3012,64 @@ test("with the switch off, plugins are off as a whole and installed files stay",
     version: "1.0.0",
   });
   assert.equal(await start(true), true);
+});
+
+test("a waiter the plugin never awaits does not reject unhandled after a timeout", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", {
+    id: "popupwait",
+    version: "1.0.0",
+    body: `export default async (args, { page }) => { page.waitForEvent("popup"); await new Promise(() => {}); };\n`,
+  });
+  await box.maintain();
+  let rejectWaiter;
+  class Page {
+    label = "p1";
+    spaceId = 7;
+    waitForEvent() {
+      return new Promise((resolve, reject) => {
+        rejectWaiter = reject;
+      });
+    }
+  }
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  await assert.rejects(
+    runPluginCommand(new Page(), task, "popupwait/read", {}, { timeout: 50 }),
+    { code: "TIMEOUT" },
+  );
+  // What cleanup does to an armed waiter once the plugin was cancelled.
+  rejectWaiter(new Error("waiter disposed"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(unhandled, []);
+});
+
+test("without an official index, installs and updates say the index is unavailable", async (t) => {
+  const box = sandbox(t);
+  box.publish("remote", { id: "demo", version: "1.0.0" });
+  await box.maintain();
+  // The index goes away after demo was installed from it.
+  box.setEnv(
+    "EGO_BROWSER_PLUGIN_INDEX",
+    join(box.root, "missing", "index.json"),
+  );
+  await assert.rejects(installPlugin("other"), {
+    code: "PLUGIN_INSTALL_FAILED",
+    message:
+      /official plugin index is unavailable .*so other cannot be installed now/,
+  });
+  const [result] = await updatePlugin("demo");
+  assert.equal(result.id, "demo");
+  assert.match(
+    result.status,
+    /^failed: the official index could not be refreshed: /,
+    "not reported as up to date from a stale index",
+  );
+  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", "off");
+  await assert.rejects(installPlugin("other"), {
+    code: "PLUGIN_INSTALL_FAILED",
+    message: /\(the official index is disabled\)/,
+  });
 });

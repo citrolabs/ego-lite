@@ -671,7 +671,14 @@ function abortGuard(signal: AbortSignal, error: () => Error) {
         return Promise.reject(reason);
       }
       const result = fn.apply(self ?? this, args);
-      return result instanceof Promise ? result.then(wrap) : wrap(result);
+      if (!(result instanceof Promise)) return wrap(result);
+      const guarded = result.then(wrap);
+      // A plugin may never await a waiter that its cleanup rejects, such as
+      // a popup waiter armed before a click that timed out. Mark the new
+      // promise handled so that rejection cannot end the round; whoever
+      // awaits it still receives the error.
+      guarded.catch(() => {});
+      return guarded;
     };
   const guardObject = <T>(target: T): T => {
     if (!target || typeof target !== "object") return target;

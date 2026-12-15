@@ -91,7 +91,7 @@ export async function installPlugin(
       throw new TypeError(`installPlugin received unknown option: ${key}`);
     }
   }
-  await refreshOfficialIndex(INDEX_REFRESH_MS);
+  const refresh = await refreshOfficialIndex(INDEX_REFRESH_MS);
   const catalog = loadOfficialCatalog();
   if (catalog.plugins.has(source)) {
     const version = pickOfficialVersion(catalog, source);
@@ -113,6 +113,14 @@ export async function installPlugin(
   }
 
   if (/^[a-z0-9][a-z0-9.-]*$/.test(source)) {
+    // Without an index the SDK cannot tell whether the id is official.
+    if (!catalog.indexed) {
+      throw new PluginError(
+        "PLUGIN_INSTALL_FAILED",
+        `the official plugin index is unavailable (${refresh.error ?? "not fetched"}), so ${source} cannot be installed now`,
+        { plugin: source },
+      );
+    }
     throw new PluginError(
       "PLUGIN_NOT_FOUND",
       `${source} is not an official plugin id`,
@@ -213,7 +221,7 @@ const CHANGED_WHILE_DOWNLOADING =
   "skipped: removed or changed while downloading";
 
 export async function updatePlugin(id?: string) {
-  await refreshOfficialIndex(INDEX_REFRESH_MS);
+  const refresh = await refreshOfficialIndex(INDEX_REFRESH_MS);
   const catalog = loadOfficialCatalog();
   const lock = readLock();
   const ids = id ? [id] : Object.keys(lock.plugins);
@@ -231,6 +239,15 @@ export async function updatePlugin(id?: string) {
   for (const pluginId of ids) {
     const entry = lock.plugins[pluginId];
     try {
+      if (entry.source === "official" && !refresh.ok) {
+        // A cached index may be stale: do not report "up to date" from it.
+        results.push({
+          id: pluginId,
+          from: entry.version,
+          status: `failed: the official index could not be refreshed: ${refresh.error}`,
+        });
+        continue;
+      }
       if (entry.source === "official") {
         // The same decisions background maintenance makes, applied now.
         if (isDelisted(catalog, pluginId, entry)) {
