@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import { runMain } from "../dist/src/run.js";
 
@@ -349,8 +350,9 @@ test("the direct CLI rejects removed placeholder commands", async () => {
 });
 
 test("the direct CLI prints an ordinary uncaught error once", () => {
-  const entry = new URL("../dist/out/index.js", import.meta.url);
-  const result = spawnSync(process.execPath, [entry.pathname], {
+  // URL.pathname is "/C:/..." on Windows, which Node cannot load.
+  const entry = fileURLToPath(new URL("../dist/out/index.js", import.meta.url));
+  const result = spawnSync(process.execPath, [entry], {
     input: 'throw new Error("single-error-probe")\n',
     encoding: "utf8",
   });

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 function workflow(name) {
@@ -64,6 +64,23 @@ test("beta and stable tag pushes retain both release guards", () => {
   }
 });
 
+// On Windows a bare "bash" is the WSL launcher in System32, or nothing at all,
+// so use the Bash that Git for Windows installs.
+function findBash() {
+  if (process.platform !== "win32") return "bash";
+  const gitCore = spawnSync("git", ["--exec-path"], { encoding: "utf8" });
+  let directory = gitCore.stdout?.trim();
+  while (directory && dirname(directory) !== directory) {
+    directory = dirname(directory);
+    const candidate = join(directory, "bin", "bash.exe");
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+const bash = findBash();
+const needsBash = { skip: bash ? false : "Git Bash was not found" };
+
 function runSourceGuard(branch) {
   const source = workflow("main-pr-source");
   const script = source.split("        run: |\n")[1];
@@ -76,25 +93,35 @@ function runSourceGuard(branch) {
     env[match[1]] = branch;
   }
   return spawnSync(
-    "bash",
+    bash,
     ["-e", "-c", script.replaceAll("${{ github.head_ref }}", branch)],
     { env, encoding: "utf8", timeout: 5000 },
   );
 }
 
-test("main source guard allows dev and rejects other branches", () => {
-  assert.equal(runSourceGuard("dev").status, 0);
-  assert.equal(runSourceGuard("feature/change").status, 1);
-});
+test(
+  "main source guard allows dev and rejects other branches",
+  needsBash,
+  () => {
+    assert.equal(runSourceGuard("dev").status, 0);
+    assert.equal(runSourceGuard("feature/change").status, 1);
+  },
+);
 
-test("main source guard treats shell syntax in branch names as data", () => {
-  const directory = mkdtempSync(join(tmpdir(), "ego-branch-name-"));
-  const marker = join(directory, "unexpected-command");
-  try {
-    const result = runSourceGuard(`feature/$(touch\${IFS}${marker})`);
-    assert.equal(result.status, 1);
-    assert.equal(existsSync(marker), false, "branch name executed a command");
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
+test(
+  "main source guard treats shell syntax in branch names as data",
+  needsBash,
+  () => {
+    const directory = mkdtempSync(join(tmpdir(), "ego-branch-name-"));
+    const marker = join(directory, "unexpected-command");
+    try {
+      // Bash would drop the backslashes of a Windows path and touch another file.
+      const target = marker.replaceAll("\\", "/");
+      const result = runSourceGuard(`feature/$(touch\${IFS}${target})`);
+      assert.equal(result.status, 1);
+      assert.equal(existsSync(marker), false, "branch name executed a command");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
