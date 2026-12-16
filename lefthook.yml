@@ -67,7 +67,12 @@ pre-push:
         # origin/dev an ancestor of HEAD, so the merge-base diff lists them;
         # without origin/dev (offline, fresh clone) run the suite anyway.
         if git rev-parse --verify --quiet origin/dev >/dev/null; then
-          git diff --name-only origin/dev...HEAD | grep -Eq '^(package/ego-browser/|skills/ego-browser/)' || exit 0
+          # The suite runs the built SDK. Markdown (the Skill and the usage
+          # guide) and unit tests do not reach it, so a push that changes
+          # nothing else skips the suite.
+          git diff --name-only origin/dev...HEAD \
+            | grep -E '^(package/ego-browser/|skills/ego-browser/)' \
+            | grep -Evq '(\.md$|^package/ego-browser/src/.*\.test\.mjs$)' || exit 0
         fi
         cd package/ego-browser && npm run e2e
 

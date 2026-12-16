@@ -250,7 +250,8 @@ branch.
 
 The real-browser E2E suite is a pre-push hook rather than a pre-commit one: it
 runs when the commits being pushed touch `package/ego-browser/` or
-`skills/ego-browser/`, and it skips itself when nothing it tests changed since
+`skills/ego-browser/`, apart from Markdown files and the unit tests in
+`src/**/*.test.mjs`, and it skips itself when nothing it tests changed since
 the last full pass (see "Verify a change"). Run `npm run e2e` yourself before
 pushing browser-behavior changes if you want the result earlier.
 
