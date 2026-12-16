@@ -263,7 +263,7 @@ export async function runRealBrowserE2e() {
           const result = await completeTaskSpace(taskName, { keep: keepTaskSpace });
           cliLog(JSON.stringify({ cleanup: result }));
         } catch (error) {
-          if (!String(error?.message || error).includes("task space not found")) {
+          if (error?.error_code !== "EGO_TASK_SPACE_NOT_FOUND") {
             throw error;
           }
         }

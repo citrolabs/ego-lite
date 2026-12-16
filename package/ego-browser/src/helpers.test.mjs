@@ -1046,8 +1046,21 @@ test("claimTaskSpace throws on an unknown task space", async () => {
     async () => {
       await assert.rejects(
         () => claimTaskSpace("checkout-flow"),
-        /task space not found: checkout-flow/,
+        (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_NOT_FOUND");
+          assert.match(
+            error.message,
+            /^claimTaskSpace: Task space "checkout-flow" was not found/,
+          );
+          assert.match(error.message, /listTaskSpaces\(\)/);
+          assert.match(
+            error.message,
+            /do not recreate it on your own — stop and ask the user/,
+          );
+          return true;
+        },
       );
+      assert.deepEqual(calls, [["listTaskSpaces"]]);
     },
   );
   assert.deepEqual(calls, [["listTaskSpaces"]]);
@@ -1142,7 +1155,11 @@ test("useOrCreateTaskSpace rejects missing numeric ids instead of creating", asy
     async () => {
       await assert.rejects(
         () => useOrCreateTaskSpace(7),
-        /task space not found: 7/,
+        (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_NOT_FOUND");
+          assert.match(error.message, /Task space 7 was not found/);
+          return true;
+        },
       );
     },
   );
@@ -1731,6 +1748,53 @@ test("useTaskSpace rejects user-owned and finished spaces without claiming them"
           return true;
         },
       );
+    },
+  );
+});
+
+test("every helper that looks a task space up reports a missing one with EGO_TASK_SPACE_NOT_FOUND", async () => {
+  const nativeCalls = [];
+  const native = (name) =>
+    async function (...args) {
+      nativeCalls.push([name, ...args]);
+      return {};
+    };
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: [{ id: 14, name: "trip", ownership: "agent" }],
+        };
+      },
+      useTaskSpace: native("useTaskSpace"),
+      claimTaskSpace: native("claimTaskSpace"),
+      takeOverTaskSpace: native("takeOverTaskSpace"),
+      handOffTaskSpace: native("handOffTaskSpace"),
+      completeTaskSpace: native("completeTaskSpace"),
+      closeTaskSpace: native("closeTaskSpace"),
+      createTaskSpace: native("createTaskSpace"),
+    },
+    async () => {
+      const cases = {
+        claimTaskSpace: () => claimTaskSpace(100000),
+        takeOverTaskSpace: () => takeOverTaskSpace(100000),
+        handOffTaskSpace: () => handOffTaskSpace(100000),
+        switchTaskSpace: () => switchTaskSpace(100000),
+        completeTaskSpace: () => completeTaskSpace(100000, { keep: false }),
+      };
+      for (const [op, run] of Object.entries(cases)) {
+        await assert.rejects(run, (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_NOT_FOUND", op);
+          assert.ok(
+            error.message.startsWith(`${op}: Task space 100000 was not found`),
+            error.message,
+          );
+          assert.match(error.message, /Open Agent task spaces: "trip"/);
+          assert.match(error.message, /stop and ask the user/);
+          return true;
+        });
+      }
+      assert.deepEqual(nativeCalls, []);
     },
   );
 });

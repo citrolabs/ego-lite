@@ -33,19 +33,19 @@ export function taskSpaceCase() {
 
     await assertRejects(
       () => completeTaskSpace(scratch.id, { keep: false }),
-      "task space not found",
+      "was not found",
       "completeTaskSpace reports already-closed task space"
     );
 
     await switchTaskSpace(taskName);
     await assertRejects(
       () => switchTaskSpace(taskName + " missing"),
-      "task space not found",
+      "was not found",
       "switchTaskSpace reports missing task space"
     );
     await assertRejects(
       () => useOrCreateTaskSpace(99999999),
-      "task space not found",
+      "was not found",
       "useOrCreateTaskSpace rejects missing numeric id"
     );
     await assertRejects(
@@ -65,17 +65,17 @@ export function taskSpaceCase() {
     );
     await assertRejects(
       () => takeOverTaskSpace(taskName + " missing"),
-      "task space not found",
+      "was not found",
       "takeOverTaskSpace reports missing task space"
     );
     await assertRejects(
       () => claimTaskSpace(taskName + " missing"),
-      "task space not found",
+      "was not found",
       "claimTaskSpace reports missing task space"
     );
     await assertRejects(
       () => handOffTaskSpace(taskName + " missing"),
-      "task space not found",
+      "was not found",
       "handOffTaskSpace reports missing task space"
     );
 
