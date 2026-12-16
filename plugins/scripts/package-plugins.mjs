@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import {
   cp,
   lstat,
@@ -256,6 +257,18 @@ function run(command, args, options = {}) {
   return result.stdout;
 }
 
+// On Windows npm is a .cmd shim, which spawnSync cannot start without a shell.
+// There this runs npm's own CLI script with the current Node binary: the one
+// `npm run` names, or else the one installed next to node.exe.
+function npmCommand() {
+  if (process.platform !== "win32") return ["npm"];
+  const cli = [
+    process.env.npm_execpath,
+    join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js"),
+  ].find((path) => path && basename(path) === "npm-cli.js" && existsSync(path));
+  return cli ? [process.execPath, cli] : ["npm"];
+}
+
 // A Skill ships the files Git tracks, as they are on disk. Drafts and files
 // the OS leaves in the directory, such as .DS_Store, stay out of the artifacts.
 function trackedSkillFiles(repositoryRoot, skill) {
@@ -429,10 +442,12 @@ async function packagePlugin(repositoryRoot, name, outputRoot) {
       }
       await validateLinks(stagingRoot, `Staged ${target.title} plugin`);
       if (target.npm) {
+        const [npm, ...npmArguments] = npmCommand();
         const [packed] = JSON.parse(
           run(
-            "npm",
+            npm,
             [
+              ...npmArguments,
               "pack",
               "--json",
               "--ignore-scripts",
