@@ -97,6 +97,69 @@ test("Page click validates a top-level target once before the move and once befo
   );
 });
 
+test("Page click hit-tests the caller's position while resolving the target", async () => {
+  const resolverChecks = (calls) =>
+    calls
+      .filter(
+        ([method, params]) =>
+          method === "Runtime.evaluate" &&
+          params.expression.includes(
+            "interceptingElementAtPoint(element, point)",
+          ),
+      )
+      .map(([, params]) => params.expression);
+
+  const offset = topLevelClickServices();
+  await clickInPage(offset, "session:page", new RefMap(), "#button", {
+    position: { x: 20, y: 40 },
+  });
+  const offsetChecks = resolverChecks(offset.calls);
+  assert(offsetChecks.length > 0);
+  for (const check of offsetChecks) {
+    assert.match(
+      check,
+      /const point = \(\{ x: rect\.x \+ 20, y: rect\.y \+ 40 \}\);/,
+      "the resolver checks the point the click will use",
+    );
+  }
+
+  const automatic = topLevelClickServices();
+  await clickInPage(automatic, "session:page", new RefMap(), "#button");
+  const automaticChecks = resolverChecks(automatic.calls);
+  assert(automaticChecks.length > 0);
+  for (const check of automaticChecks) {
+    assert.match(check, /const point = actionPointForElement\(element\);/);
+  }
+
+  const forced = topLevelClickServices();
+  await clickInPage(forced, "session:page", new RefMap(), "#button", {
+    position: { x: 20, y: 40 },
+    force: true,
+  });
+  for (const check of resolverChecks(forced.calls)) {
+    assert.match(
+      check,
+      /if \(!false\) return true;/,
+      "a forced click is still resolved without a hit test",
+    );
+    assert.doesNotMatch(check, /rect\.x \+ 20/);
+  }
+
+  await assert.rejects(
+    () =>
+      clickInPage(
+        topLevelClickServices(),
+        "session:page",
+        new RefMap(),
+        "#button",
+        {
+          position: { x: Number.NaN, y: 40 },
+        },
+      ),
+    /page\.click position requires finite x and y offsets/,
+  );
+});
+
 test("Page click fails before any pointer input when the element is disabled", async () => {
   const services = topLevelClickServices({
     point: { error: "element is disabled" },

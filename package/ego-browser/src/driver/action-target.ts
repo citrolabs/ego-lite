@@ -165,8 +165,8 @@ const SCROLL_TARGET_FUNCTIONS = `
       };
       // Only pointer-checked, automatic targets can select another point.
       // Explicit offsets, forced actions and scroll-only calls stay unchanged.
-      return target.firstElementChild && typeof avoidNestedAction === "function"
-        ? avoidNestedAction(target, center, best)
+      return typeof avoidBlockedCenter === "function"
+        ? avoidBlockedCenter(target, center, best)
         : center;
     }
     return {
@@ -499,19 +499,27 @@ export const HIT_TARGET_HELPERS = `
 
     return hitElement;
   }
-  function avoidNestedAction(target, center, bounds) {
-    const nested = interceptingElementAtPoint(target, center);
-    if (!nested || !isSameOrDescendant(nested, target)) return center;
-    // A card's center may land on a separate button or link. Stay in the
-    // same visible fragment and require a hit on the card's own content.
+  function avoidBlockedCenter(target, center, bounds) {
+    if (!interceptingElementAtPoint(target, center)) return center;
+    // A center that still has to scroll into view is hit-tested after the
+    // scroll, so keep it.
+    if (scrollRequestForPoint(target, center)) return center;
+    // The center may land on a separate button or link inside a card, or
+    // under another element that leaves the rest of the target exposed. Stay
+    // in the same visible fragment and require a hit on the target's own
+    // content, so a fully covered target still fails the final hit check.
     const dx = (bounds.right - bounds.left) / 4;
     const dy = (bounds.bottom - bounds.top) / 4;
-    for (const [x,y] of [[-dx,0],[dx,0],[0,-dy],[0,dy]]) {
+    for (const [x,y] of [
+      [-dx,0],[dx,0],[0,-dy],[0,dy],
+      [-1.5*dx,0],[1.5*dx,0],[0,-1.5*dy],[0,1.5*dy],
+      [-dx,-dy],[dx,-dy],[-dx,dy],[dx,dy],
+    ]) {
       const point = { x: center.x + x, y: center.y + y };
       if (isSameOrDescendant(hitElementAtPoint(target, point), target) &&
           !interceptingElementAtPoint(target, point)) return point;
     }
-    return center; // The final hit check rejects the nested control.
+    return center; // The final hit check reports what covers it.
   }
   function accessibleName(element) {
     const labelledBy = String(element?.getAttribute?.("aria-labelledby") || "")

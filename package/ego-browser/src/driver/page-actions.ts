@@ -263,6 +263,7 @@ export async function clickInPage(
     {
       strict: true,
       actionability: options.force ? "enabled" : "pointer-enabled",
+      position: options.position,
     },
   );
   try {
@@ -1079,6 +1080,7 @@ export async function hoverInPage(
     {
       strict: true,
       actionability: options.force ? "visible" : "pointer",
+      position: options.position,
     },
   );
   try {
@@ -1132,6 +1134,7 @@ export async function dragAndDropInPage(
     {
       strict: true,
       actionability: options.force ? "visible" : "pointer",
+      position: options.sourcePosition,
     },
   );
   let target;
@@ -1145,6 +1148,7 @@ export async function dragAndDropInPage(
       {
         strict: true,
         actionability: options.force ? "visible" : "pointer",
+        position: options.targetPosition,
       },
     );
     const sourcePoint = await resolveElementPoint(

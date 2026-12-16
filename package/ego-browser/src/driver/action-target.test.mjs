@@ -186,6 +186,7 @@ test("action targeting chooses a real inline fragment instead of the bounding-bo
     ownerDocument: {
       defaultView: { innerWidth: 800, innerHeight: 600 },
     },
+    getRootNode: () => ({ nodeType: 9, elementsFromPoint: () => [target] }),
     getClientRects() {
       return [
         { left: 700, top: 100, right: 780, bottom: 120, width: 80, height: 20 },
@@ -242,11 +243,97 @@ test("a card's default point avoids independent controls but never bypasses over
     nested,
   );
   const overlay = element();
-  root.elementsFromPoint = (x) => [x === 100 ? overlay : text];
+  root.elementsFromPoint = () => [overlay];
   assert.equal(
     interceptingElementAtPoint(card, actionPointForElement(card)),
     overlay,
   );
+});
+
+/** A childless 280x80 button at (8, 8); `cover(x, y)` says where it is hidden. */
+function coveredButton(cover) {
+  const mask = element();
+  const button = element({ tagName: "BUTTON" });
+  button.ownerDocument = {
+    defaultView: { innerWidth: 800, innerHeight: 600 },
+  };
+  button.getBoundingClientRect = () => ({
+    left: 8,
+    right: 288,
+    top: 8,
+    bottom: 88,
+    width: 280,
+    height: 80,
+  });
+  const inside = (x, y) => x >= 8 && x < 288 && y >= 8 && y < 88;
+  const page = element();
+  button.getRootNode = () => ({
+    nodeType: 9,
+    elementsFromPoint: (x, y) => [
+      cover(x, y) ? mask : inside(x, y) ? button : page,
+    ],
+  });
+  return { button, mask };
+}
+
+function hitHelpers() {
+  return Function(`
+    ${HIT_TARGET_HELPERS}
+    return { actionPointForElement, interceptingElementAtPoint };
+  `)();
+}
+
+test("a default point moves off a covered center onto an exposed part of the target", () => {
+  const { actionPointForElement, interceptingElementAtPoint } = hitHelpers();
+
+  const sides = coveredButton((x) => x >= 80 && x < 200);
+  assert.deepEqual(actionPointForElement(sides.button), { x: 78, y: 48 });
+
+  // Only a narrow strip at each end is exposed: the quarter points are
+  // covered, the points nearer the edges are not.
+  const strips = coveredButton((x) => x >= 60 && x < 240);
+  const stripPoint = actionPointForElement(strips.button);
+  assert.deepEqual(stripPoint, { x: 43, y: 48 });
+  assert.equal(interceptingElementAtPoint(strips.button, stripPoint), null);
+
+  // Only one corner is exposed.
+  const corner = coveredButton((x, y) => !(x < 100 && y < 40));
+  assert.deepEqual(actionPointForElement(corner.button), { x: 78, y: 28 });
+});
+
+test("a fully covered target keeps its center, so the hit check names the cover", () => {
+  const { actionPointForElement, interceptingElementAtPoint } = hitHelpers();
+  const { button, mask } = coveredButton(() => true);
+
+  const point = actionPointForElement(button);
+  assert.deepEqual(point, { x: 148, y: 48 });
+  assert.equal(interceptingElementAtPoint(button, point), mask);
+});
+
+test("a center that still has to scroll into view is not replaced", () => {
+  const { actionPointForElement } = hitHelpers();
+  // The lower half of the button is clipped by its scroller, so the hit test
+  // at the center finds the element below the scroller.
+  const { button } = coveredButton((x, y) => y >= 40);
+  const body = { parentElement: null };
+  const view = {
+    innerWidth: 800,
+    innerHeight: 600,
+    getComputedStyle: () => ({ overflowX: "hidden", overflowY: "auto" }),
+  };
+  button.ownerDocument = { body, documentElement: {}, defaultView: view };
+  button.parentElement = {
+    parentElement: body,
+    scrollLeft: 0,
+    scrollTop: 0,
+    scrollWidth: 300,
+    clientWidth: 300,
+    scrollHeight: 900,
+    clientHeight: 40,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 300, bottom: 40 }),
+  };
+
+  assert.deepEqual(actionPointForElement(button), { x: 148, y: 48 });
 });
 
 test("elementLayoutDiagnostics rounds rect and viewport dimensions", () => {
