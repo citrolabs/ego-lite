@@ -153,12 +153,41 @@ export function readJsonFile<T>(path: string): T | undefined {
   }
 }
 
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Windows refuses to rename over a file that another process holds open,
+ * with EPERM, EACCES or EBUSY. Readers here take no lock and hold the file
+ * for well under a millisecond, so the rename is retried for about 1.3 s.
+ */
+const HELD_OPEN_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_RETRY_DELAYS_MS = [5, 10, 20, 40, 80, 160, 250, 250, 250, 250];
+
 /** Write through a temporary file so a crash never leaves half a JSON file. */
-export function writeJsonFile(path: string, value: unknown): void {
+export function writeJsonFile(
+  path: string,
+  value: unknown,
+  rename: (from: string, to: string) => void = renameSync,
+): void {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
-  renameSync(temporary, path);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rename(temporary, path);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const delay = RENAME_RETRY_DELAYS_MS[attempt];
+      if (!code || !HELD_OPEN_CODES.has(code) || delay === undefined) {
+        rmSync(temporary, { force: true });
+        throw error;
+      }
+      sleepSync(delay);
+    }
+  }
 }
 
 export function readLock(): Lockfile {
@@ -223,7 +252,7 @@ export function withStoreLock<T>(
           `the plugin store is locked by another ego-browser process (${path})`,
         );
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      sleepSync(25);
     }
   }
   storeLockDepth = 1;

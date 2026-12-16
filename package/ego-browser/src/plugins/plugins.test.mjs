@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -47,6 +48,7 @@ import {
   installedVersionDir,
   readLock,
   refreshOfficialIndex,
+  writeJsonFile,
 } from "../../dist/src/plugins/store.js";
 import {
   runPluginCommand,
@@ -1362,6 +1364,46 @@ test("concurrent processes keep every lockfile registration", async (t) => {
   };
   await Promise.all([install("a"), install("b"), install("c")]);
   assert.equal(Object.keys(readLock().plugins).length, 12);
+});
+
+test("a JSON write waits out a reader that holds the file open on Windows", (t) => {
+  const box = sandbox(t);
+  const path = join(box.root, "held.json");
+  const held = () =>
+    Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+  let calls = 0;
+  writeJsonFile(path, { ok: true }, (from, to) => {
+    calls += 1;
+    if (calls < 3) throw held();
+    renameSync(from, to);
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { ok: true });
+
+  assert.throws(
+    () =>
+      writeJsonFile(path, { ok: false }, () => {
+        throw held();
+      }),
+    { code: "EPERM" },
+  );
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { ok: true });
+  assert.deepEqual(
+    readdirSync(box.root).filter((name) => name.endsWith(".tmp")),
+    [],
+    "a failed write leaves no temporary file",
+  );
+
+  let other = 0;
+  assert.throws(
+    () =>
+      writeJsonFile(path, {}, () => {
+        other += 1;
+        throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+      }),
+    { code: "ENOSPC" },
+  );
+  assert.equal(other, 1, "other errors are not retried");
 });
 
 test("plugin ids that name Object properties are ordinary ids", async (t) => {
