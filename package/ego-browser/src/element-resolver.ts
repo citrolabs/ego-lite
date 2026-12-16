@@ -4,11 +4,17 @@ import {
   HIT_TARGET_HELPERS,
 } from "./driver/action-target.js";
 
-type ElementActionability =
+type ElementActionabilityMode =
   | "visible"
   | "enabled"
   | "pointer"
   | "pointer-enabled";
+type ElementOffset = { x: number; y: number };
+// A pointer check that carries the caller's offset from the element's
+// top-left corner hit-tests that point instead of the default action point.
+type ElementActionability =
+  | ElementActionabilityMode
+  | { mode: "pointer" | "pointer-enabled"; position: ElementOffset };
 type RoleNameMode = "exact" | "substring" | "any";
 type PageRuntimeContext = {
   sessionId: string;
@@ -134,12 +140,21 @@ export async function resolveElementObjectId(
   refMap,
   selectorOrRef,
   iframeSessions = new Map(),
-  options: {
+  {
+    position,
+    ...rest
+  }: {
     strict?: boolean;
     strictGlobal?: boolean;
-    actionability?: ElementActionability;
+    actionability?: ElementActionabilityMode;
+    /** Offset the pointer action will use; the hit test follows it. */
+    position?: ElementOffset;
   } = {},
 ): Promise<{ objectId: string; sessionId: string; frameId?: string }> {
+  const options = {
+    ...rest,
+    actionability: actionabilityAtPosition(rest.actionability, position),
+  };
   const refId = parseRef(selectorOrRef);
   if (refId) {
     const entry = refMap.get(refId);
@@ -1540,7 +1555,7 @@ async function roleMatchActionability(
             isActionTargetDisabled(this)
           ) return { actionable: false, blocker: "element is disabled" };
           if (${JSON.stringify(actionabilityRequiresPointer(actionability))}) {
-            const point = actionPointForElement(this);
+            const point = ${actionabilityPointJs(actionability, "this")};
             if (!point) {
               return { actionable: false, blocker: "element has no actionable point" };
             }
@@ -1891,7 +1906,7 @@ function buildActionableElementsJs(
                 isActionTargetDisabled(element)
               ) return false;
               if (!${JSON.stringify(actionabilityRequiresPointer(actionability))}) return true;
-              const point = actionPointForElement(element);
+              const point = ${actionabilityPointJs(actionability, "element")};
               if (!point) return false;
               return Boolean(scrollRequestForPoint(element, point)) ||
                 !interceptingElementAtPoint(element, point);
@@ -1935,7 +1950,7 @@ async function firstActionabilityBlocker(
               isActionTargetDisabled(element)
             ) return "element is disabled";
             if (!${JSON.stringify(actionabilityRequiresPointer(actionability))}) continue;
-            const point = actionPointForElement(element);
+            const point = ${actionabilityPointJs(actionability, "element")};
             if (!point) return "element has no actionable point";
             if (scrollRequestForPoint(element, point)) continue;
             const interceptor = interceptingElementAtPoint(element, point);
@@ -2057,16 +2072,59 @@ function buildMatchDiagnosticsJs(elementsExpression) {
           })()`;
 }
 
+function actionabilityMode(
+  actionability: ElementActionability,
+): ElementActionabilityMode {
+  return typeof actionability === "object" ? actionability.mode : actionability;
+}
+
 function actionabilityRequiresEnabled(
   actionability: ElementActionability,
 ): boolean {
-  return actionability === "enabled" || actionability === "pointer-enabled";
+  const mode = actionabilityMode(actionability);
+  return mode === "enabled" || mode === "pointer-enabled";
 }
 
 function actionabilityRequiresPointer(
   actionability: ElementActionability,
 ): boolean {
-  return actionability === "pointer" || actionability === "pointer-enabled";
+  const mode = actionabilityMode(actionability);
+  return mode === "pointer" || mode === "pointer-enabled";
+}
+
+/**
+ * Attach the caller's offset to a pointer check. An offset that is not two
+ * finite numbers is left out: the action rejects it with its own error.
+ */
+function actionabilityAtPosition(
+  actionability: ElementActionabilityMode | undefined,
+  position: ElementOffset | undefined,
+): ElementActionability | undefined {
+  if (
+    (actionability !== "pointer" && actionability !== "pointer-enabled") ||
+    !position ||
+    !Number.isFinite(position.x) ||
+    !Number.isFinite(position.y)
+  ) {
+    return actionability;
+  }
+  return {
+    mode: actionability,
+    position: { x: position.x, y: position.y },
+  };
+}
+
+/**
+ * Browser-side point a pointer check hit-tests. `rect` is the element's
+ * bounding client rect at the call site, as in the action's own point.
+ */
+function actionabilityPointJs(
+  actionability: ElementActionability,
+  element: string,
+): string {
+  return typeof actionability === "object"
+    ? `({ x: rect.x + ${actionability.position.x}, y: rect.y + ${actionability.position.y} })`
+    : `actionPointForElement(${element})`;
 }
 
 function buildLocatorCenterJs(locator) {
