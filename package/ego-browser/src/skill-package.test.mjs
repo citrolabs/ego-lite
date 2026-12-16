@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readdir, readFile, readlink } from "node:fs/promises";
+import { lstat, readdir, readFile, readlink } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -273,9 +273,12 @@ test("the shared install guide routes to a file per operating system", async () 
 
 test("project Agent and Codex entries share the canonical Skill", async () => {
   for (const directory of [".agents", ".codex"]) {
-    assert.equal(
-      await readlink(join(repoRoot, directory, "skills/ego-browser")),
-      "../../skills/ego-browser",
-    );
+    const entry = join(repoRoot, directory, "skills/ego-browser");
+    // Windows reports the target with backslashes. A Windows checkout without
+    // core.symlinks has a text file holding the target in place of the link.
+    const target = (await lstat(entry)).isSymbolicLink()
+      ? (await readlink(entry)).replaceAll("\\", "/")
+      : await readFile(entry, "utf8");
+    assert.equal(target, "../../skills/ego-browser", directory);
   }
 });
