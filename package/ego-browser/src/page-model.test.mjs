@@ -16,6 +16,7 @@ import { NativeOperationGate } from "../dist/src/native-gate.js";
 import {
   CdpRequestTimeoutError,
   PageUnresponsiveError,
+  cdpReplyError,
 } from "../dist/src/browser-runtime.js";
 import { PageLedgerStore } from "../dist/src/page-ledger.js";
 import {
@@ -60,6 +61,7 @@ function createFixture(rootDir) {
   let timeoutNextMouseDispatch = false;
   let loseSessionOnNextMouseRelease = false;
   let loseFrameOnNextResolution = null;
+  const cdpErrorReplies = new Map();
   let dialogOnNextClick = null;
   let dialogOnNextFileSet = null;
   const pendingDialogs = new Map();
@@ -165,6 +167,9 @@ function createFixture(rootDir) {
       const call = ["cdp", method, params, sessionId];
       if (timeoutMs !== undefined) call.push(timeoutMs);
       calls.push(call);
+      if (cdpErrorReplies.has(method)) {
+        throw cdpReplyError(method, cdpErrorReplies.get(method), sessionId);
+      }
       if (method === "Page.getFrameTree")
         return {
           frameTree: {
@@ -919,6 +924,9 @@ function createFixture(rootDir) {
     },
     loseFrameOnNextResolution(failure) {
       loseFrameOnNextResolution = failure;
+    },
+    replyWithCdpError(method, reply) {
+      cdpErrorReplies.set(method, reply);
     },
     openDialogOnNextClick(dialog = {}) {
       dialogOnNextClick = {
@@ -7264,6 +7272,56 @@ test("Page and TaskSpace CDP commands preserve their intended scope", async () =
       ),
       "task.cdp must use the selected space without a Page session",
     );
+  });
+});
+
+test("Page and TaskSpace CDP errors name the command and keep the browser's code and data", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(task, "https://example.test/first");
+    const data =
+      "Failed to deserialize params.clip.x - BINDINGS: double value expected";
+    fixture.replyWithCdpError("Page.captureScreenshot", {
+      code: -32602,
+      message: "Invalid parameters",
+      data,
+    });
+    fixture.replyWithCdpError("Page.notAMethod", {
+      code: -32601,
+      message: "'Page.notAMethod' wasn't found",
+    });
+    fixture.replyWithCdpError("Browser.setWindowBounds", {
+      code: -32602,
+      message: "Invalid parameters",
+      data: "Failed to deserialize params.windowId",
+    });
+
+    await assert.rejects(
+      page.cdp("Page.captureScreenshot", { clip: { x: "a" } }),
+      (error) => {
+        assert.equal(
+          error.message,
+          `Page.captureScreenshot: Invalid parameters (${data})`,
+        );
+        assert.equal(error.method, "Page.captureScreenshot");
+        assert.equal(error.code, -32602);
+        assert.equal(error.data, data);
+        assert.equal(error.sessionId, "session:target-1");
+        assert.equal(error.cause.message, "Invalid parameters");
+        return true;
+      },
+    );
+    await assert.rejects(page.cdp("Page.notAMethod"), (error) => {
+      assert.equal(error.message, "'Page.notAMethod' wasn't found");
+      assert.equal(error.code, -32601);
+      assert.equal(error.data, undefined);
+      return true;
+    });
+    await assert.rejects(task.cdp("Browser.setWindowBounds"), {
+      message:
+        "Browser.setWindowBounds: Invalid parameters (Failed to deserialize params.windowId)",
+      code: -32602,
+    });
   });
 });
 
