@@ -351,8 +351,11 @@ export type SelectorWaitState = {
   visible: number;
 };
 
-const ELEMENT_VISIBILITY_CALL_FUNCTION =
-  "function(){if(!this||!this.isConnected)return false;if(typeof this.checkVisibility==='function')return this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const s=getComputedStyle(this);const r=this.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0'&&r.width>0&&r.height>0;}";
+// checkVisibility() reports an element with a box as visible even when the box
+// is 0x0, and an action on it then fails on the empty box. Visible means the
+// element also has a box with positive width and height.
+export const ELEMENT_VISIBILITY_CALL_FUNCTION =
+  "function(){if(!this||!this.isConnected)return false;const r=this.getBoundingClientRect();if(!(r.width>0&&r.height>0))return false;if(typeof this.checkVisibility==='function')return this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const s=getComputedStyle(this);return s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0';}";
 
 /**
  * Inspect how many nodes match a selector and whether at least one is visible,
@@ -457,15 +460,8 @@ async function inspectDomElementsState(
     if (!${JSON.stringify(checkVisibility)}) {
       return { matched: __egoMatches.length, visible: 0 };
     }
-    const __egoIsVisible = (element) => {
-      if (!element || !element.isConnected) return false;
-      if (typeof element.checkVisibility === "function") {
-        return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
-      }
-      const s = getComputedStyle(element);
-      const r = element.getBoundingClientRect();
-      return s.display !== "none" && s.visibility !== "hidden" && s.opacity !== "0" && r.width > 0 && r.height > 0;
-    };
+    const __egoIsVisible = (element) =>
+      (${ELEMENT_VISIBILITY_CALL_FUNCTION}).call(element);
     return {
       matched: __egoMatches.length,
       visible: __egoMatches.some(__egoIsVisible) ? 1 : 0,
