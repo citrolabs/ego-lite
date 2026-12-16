@@ -1,7 +1,7 @@
 {
   "name": "ego",
   "displayName": "ego",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Browser automation with the ego-browser Skill",
   "author": {
     "name": "citrolabs",

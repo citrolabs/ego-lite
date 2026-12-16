@@ -410,6 +410,13 @@ test("portable Skill includes Codex UI metadata", () => {
   assert.match(metadata, /default_prompt: ["'][^"']*\$ego-browser/);
 });
 
+test("versioned guide carries the entry Skill version", () => {
+  // An agent reads both versions: the entry Skill's and the one
+  // `ego-browser skill` prints. They name the same release.
+  const guide = read("package/ego-browser/skill-body/SKILL.md");
+  assert.equal(guide.match(/^version: "([^"]+)"$/m)?.[1], skillVersion);
+});
+
 test("versioned guide remains the heredoc source of truth", () => {
   const guide = read("package/ego-browser/skill-body/SKILL.md");
   assert.match(guide, /ego-browser nodejs <<'EOF'/);
