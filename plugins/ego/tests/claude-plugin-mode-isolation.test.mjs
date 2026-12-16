@@ -10,13 +10,18 @@ const guidePath = "package/ego-browser/skill-body/SKILL.md";
 const claudePluginRoot = "plugins/ego";
 const claudeManifestPath = `${claudePluginRoot}/.claude-plugin/plugin.json`;
 const claudeSkillPath = `${claudePluginRoot}/skills/ego-browser/SKILL.md`;
-const claudeSkillSupportPaths = [
+const claudeMcpReferencePath = `${claudePluginRoot}/skills/ego-browser/references/mcp.md`;
+const claudeCliSupportPaths = [
   `${claudePluginRoot}/skills/ego-browser/references/install.md`,
   `${claudePluginRoot}/skills/ego-browser/references/install-macos.md`,
   `${claudePluginRoot}/skills/ego-browser/references/install-windows.md`,
   `${claudePluginRoot}/skills/ego-browser/references/clearing-state.md`,
   `${claudePluginRoot}/skills/ego-browser/scripts/install.sh`,
   `${claudePluginRoot}/skills/ego-browser/scripts/install.ps1`,
+];
+const claudeSkillSupportPaths = [
+  ...claudeCliSupportPaths,
+  claudeMcpReferencePath,
 ];
 const runtimeTerms =
   /\b(?:REPL|MCP|Bun)\b|\brepl_(?:start|eval|read|status|interrupt|stop)\b/i;
@@ -133,29 +138,71 @@ test("Claude plugin publishes under the ego install and slash namespace", () => 
   assert.doesNotMatch(pluginReadme, /ego-skills|browser-skills/);
 });
 
+function stripMcpPointer(value) {
+  return value.replaceAll(
+    /ego-browser MCP|references\/mcp\.md/g,
+    "ego-browser",
+  );
+}
+
 test("standalone Skill defers usage to the versioned guide", () => {
   const skill = readRequiredFile(standaloneSkillPath);
 
   assert.match(skill, /^ego-browser skill$/m);
-  assertPureSkillText(skill, "standalone Skill");
+  assert.match(skill, /references\/mcp\.md/);
+  assertPureSkillText(stripMcpPointer(skill), "standalone Skill");
 });
 
 test("versioned guide keeps the heredoc execution contract", () => {
   const guide = readRequiredFile(guidePath);
 
   assert.match(guide, /ego-browser nodejs <<'EOF'/);
-  assertPureSkillText(guide, "versioned guide");
+  assert.match(guide, /references\/mcp\.md/);
+  assertPureSkillText(stripMcpPointer(guide), "versioned guide");
+});
+
+test("dedicated MCP reference guides client setup through the browser CLI", () => {
+  const install = readRequiredFile(
+    `${claudePluginRoot}/skills/ego-browser/references/install.md`,
+  );
+  const mcpGuide = readRequiredFile(claudeMcpReferencePath);
+  assertPureSkillText(install, "install guide");
+  assert.doesNotMatch(install, /## Start ego lite|built-in app launcher/);
+  assert.doesNotMatch(mcpGuide, /EGO_BROWSER_MCP_REQUEST_DIR|\.requests\b/);
+  assert.deepEqual(mcpGuide.match(/ego-browser mcp .*$/gm), [
+    "ego-browser mcp request status codex --json",
+    "ego-browser mcp request init codex --json",
+    "ego-browser mcp request wait REQUEST_ID --json",
+  ]);
+  const collapsed = mcpGuide.replace(/\s+/g, " ");
+  assert.match(
+    collapsed,
+    /Wait for confirmation\. .*confirm ego lite is running before sending `init`.*request init/,
+  );
+  assert.match(collapsed, /do not open or launch ego lite yourself/);
+  assert.match(collapsed, /do not send `init` yet/);
+  assert.match(collapsed, /100 ms/);
+  assert.match(collapsed, /two[- ]second/);
+  assert.match(collapsed, /never repeat `init` on timeout/);
+  // Only the installed browser's MCP interface and CLI transport are documented here.
+  assertPureSkillText(
+    mcpGuide.replaceAll(/ego-browser\s+(?:MCP|mcp request)\b/g, "ego-browser"),
+    "MCP reference",
+  );
 });
 
 test("portable Skill and support files use the same heredoc contract", () => {
   const standalone = readRequiredFile(standaloneSkillPath);
   const portable = readRequiredFile(claudeSkillPath);
-  const support = claudeSkillSupportPaths.map(readRequiredFile).join("\n");
+  const support = claudeCliSupportPaths.map(readRequiredFile).join("\n");
 
   assert.equal(portable, standalone);
   assert.match(portable, /^ego-browser skill$/m);
   assert.match(support, /ego-browser nodejs <<'EOF'/);
-  assertPureSkillText(`${portable}\n${support}`, "portable Skill package");
+  assertPureSkillText(
+    `${stripMcpPointer(portable)}\n${support}`,
+    "portable Skill package",
+  );
 });
 
 test("versioned guide restores v2 Pages across script rounds", () => {
