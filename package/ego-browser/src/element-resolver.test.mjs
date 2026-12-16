@@ -5,6 +5,7 @@ import {
   resolveElementBackendNode,
   resolveElementCenter,
   resolveElementObjectId,
+  ELEMENT_VISIBILITY_CALL_FUNCTION,
   inspectSelectorState,
   ElementResolutionError,
 } from "../dist/src/element-resolver.js";
@@ -1810,4 +1811,44 @@ test("resolveElementBackendNode resolves role, DOM, and raw selectors without ac
       error.kind === "permanent" &&
       /matched 2 elements/.test(error.message),
   );
+});
+
+test("visibility requires a box with positive width and height", async () => {
+  const isVisible = new Function(
+    `return (${ELEMENT_VISIBILITY_CALL_FUNCTION})`,
+  )();
+  const element = (width, height, checkVisibility = true) => ({
+    isConnected: true,
+    getBoundingClientRect: () => ({ width, height }),
+    checkVisibility: () => checkVisibility,
+  });
+  assert.equal(isVisible.call(element(69, 21)), true);
+  // Chromium's checkVisibility() is true for a styled 0x0 button.
+  assert.equal(isVisible.call(element(0, 0)), false);
+  assert.equal(isVisible.call(element(100, 0)), false);
+  assert.equal(isVisible.call(element(69, 21, false)), false);
+  assert.equal(
+    isVisible.call({ ...element(69, 21), isConnected: false }),
+    false,
+  );
+
+  // Selector waits run the same predicate inside the page.
+  let expression = "";
+  const cdp = new FakeCDP(async (method, params) => {
+    if (method !== "Runtime.evaluate") return {};
+    expression = params.expression;
+    return { result: { value: { matched: 1, visible: 0 } } };
+  });
+  assert.deepEqual(
+    await inspectSelectorState(
+      cdp,
+      "session:page",
+      new RefMap(),
+      "#zero",
+      new Map(),
+      { checkVisibility: true },
+    ),
+    { matched: 1, visible: 0 },
+  );
+  assert.ok(expression.includes(ELEMENT_VISIBILITY_CALL_FUNCTION));
 });
