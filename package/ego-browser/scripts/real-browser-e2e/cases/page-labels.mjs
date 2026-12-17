@@ -17,9 +17,7 @@ export function pageLabelCreateCase() {
     assertEqual(typeof page.targetId, "string", "new page exposes its target id");
     const snapshot = await page.snapshot();
     assertIncludes(snapshot, "Helper e2e fixture", "p1 snapshot addresses the created page");
-    const refLine = snapshot.split("\\n").find((line) => line.includes("Increment counter"));
-    const refMatch = refLine && refLine.match(/\\[ref=([0-9]+)/);
-    assert(refMatch, "snapshot exposes a ref for the cross-round action");
+    const ref = namedSnapshotRef(snapshot, "Increment counter");
     const inventory = await task.tabs();
     const managed = inventory.find((item) => item.label === page.label);
     const managedPages = await task.pages();
@@ -43,7 +41,7 @@ export function pageLabelCreateCase() {
     );
     await writeFile(
       join(tempDir, "managed-page.json"),
-      JSON.stringify({ label: page.label, targetId: page.targetId, ref: "@" + refMatch[1] })
+      JSON.stringify({ label: page.label, targetId: page.targetId, ref })
     );
   `;
 }

@@ -250,12 +250,7 @@ export function snapshotWorkflowCase() {
 
     const firstSnapshot = await first.snapshot();
     const secondSnapshot = await second.snapshot();
-    const refFor = (snapshot) => {
-      const line = snapshot.split("\\n").find((entry) => entry.includes("Increment counter"));
-      const match = line && line.match(/\\[ref=([0-9]+)/);
-      if (!match) throw new Error("snapshot workflow did not expose the click ref");
-      return "@" + match[1];
-    };
+    const refFor = (snapshot) => namedSnapshotRef(snapshot, "Increment counter");
     const firstRef = refFor(firstSnapshot);
     const secondRef = refFor(secondSnapshot);
     await first.click(firstRef);

@@ -156,11 +156,11 @@ export function pageActionabilityCase() {
       nestedLines
         .slice(0, nestedTextIndex + 1)
         .reverse()
-        .map((line) => line.match(/\\[ref=([0-9]+)/))
+        .map(snapshotRef)
         .find(Boolean);
     assert(nestedRef, "snapshot exposes the disabled button ref");
     await assertRejectsAny(
-      () => page.click("@" + nestedRef[1], { timeout: 150 }),
+      () => page.click(nestedRef, { timeout: 150 }),
       "the final action check also protects the ref path"
     );
 

@@ -5,6 +5,18 @@ import {
   closeFixtureServer,
   startFixtureServer,
 } from "../scripts/real-browser-e2e/fixture.mjs";
+import { snapshotRef } from "../scripts/real-browser-e2e/ego-source.mjs";
+
+test("real-browser cases read node refs in compact and legacy snapshots", () => {
+  assert.equal(snapshotRef('  @8 role:button[name="Save @42"]'), "@8");
+  assert.equal(snapshotRef('button "Save @42" @9 [disabled]'), "@9");
+  assert.equal(snapshotRef("clickable @10"), "@10");
+  assert.equal(snapshotRef('button "Save [ref=42]" [ref=11, disabled]'), "@11");
+  assert.equal(snapshotRef("iframe [ref=12]"), "@12");
+  assert.ok(!snapshotRef('  "quoted @42 [ref=43]"'));
+  assert.ok(!snapshotRef('button "Save @42 [ref=43]"'));
+  assert.ok(!snapshotRef('button css:input[placeholder="@42"]'));
+});
 
 test("the real-browser fixture uses a non-recursive cross-site iframe", async () => {
   const fixture = await startFixtureServer("fixture contract test");

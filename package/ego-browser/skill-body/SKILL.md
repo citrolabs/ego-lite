@@ -126,10 +126,9 @@ const task = await useTaskSpace("trip");
 const page = task.page("p1");
 
 await page.fill("@21", "user@example.com");
-await page.click("loc=role:button[name='Sign in']");
-await page.waitForSelector("loc=role:button[name='Sign in']", {
-  state: "hidden",
-});
+const signIn = 'role:button[name="Sign in"]';
+await page.click(signIn);
+await page.waitForSelector(signIn, { state: "hidden" });
 console.log(await page.snapshot());
 ```
 
@@ -196,20 +195,20 @@ page changes, take a new snapshot and use the refs from it.
 
 Element actions accept these target forms:
 
-| Form                | Use                                |
-| ------------------- | ---------------------------------- |
-| `@21`, `ref=21`     | Ref from a snapshot                |
-| `text=...`          | Page text                          |
-| `loc=css:`, raw CSS | CSS selector                       |
-| `loc=role:`         | Accessibility role (optional name) |
-| `loc=href:`         | Link address                       |
-| `xpath=...`         | XPath                              |
+| Form            | Use                                      |
+| --------------- | ---------------------------------------- |
+| `@21`, `ref=21` | Ref from a snapshot                      |
+| `text=...`      | Page text                                |
+| `css:`, raw CSS | CSS selector                             |
+| `role:`         | Accessibility role (optional name)       |
+| `href:`         | URL or path including query and fragment |
+| `xpath=...`     | XPath                                    |
 
-Snapshot node names are accessibility roles and work directly in `loc=role:`.
-Use a ref for the current action, and `loc=...` to find the element again later.
-When the node you need has no ref, build a selector from its role, text, or
-context. A selector must match exactly one element; see "Selectors and page
-scope" for the matching rules.
+Prefer refs for actions. For `@22 role:button[name="Sign in"]`, use `@22` or
+copy the full locator `role:button[name="Sign in"]`. You can also copy `css:`
+and `href:` locators directly. If a ref goes stale, try the locator shown
+alongside it. If neither a ref nor a locator is available, use text or CSS
+that matches exactly one element.
 
 `page.snapshot()` covers only the current viewport by default;
 `page.snapshot({ scope: "full_page" })` covers the whole page. For an iframe,
@@ -586,7 +585,7 @@ const userPage = task.userPage();
 - **Only part of Playwright's selector syntax works.** Supported: `css=...`; a
   trailing `:has-text("...")` or `:text-is("...")`; `>> nth=N` after a role,
   CSS, text, or href selector (`N` is `-1` or a non-negative integer); and
-  `loc=role:<role>` (with optional `[name="..."]` or `[name*="..."]`, which
+  `role:<role>` (with optional `[name="..."]` or `[name*="..."]`, which
   matches part of the accessible name). No other Playwright selector syntax is
   supported.
 - **A selector matches both a top-level element and one inside an iframe.** It
