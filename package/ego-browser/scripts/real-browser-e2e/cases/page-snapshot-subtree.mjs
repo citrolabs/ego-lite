@@ -13,9 +13,8 @@ export function pageSnapshotSubtreeCase() {
     const rootLine = fullSnapshot
       .split("\\n")
       .find((line) => line.includes("Increment counter"));
-    const rootMatch = rootLine && rootLine.match(/\\[ref=([0-9]+)/);
-    assert(rootMatch, "full snapshot exposes the subtree root ref");
-    const root = "@" + rootMatch[1];
+    const root = snapshotRef(rootLine);
+    assert(root, "full snapshot exposes the subtree root ref");
 
     const subtree = await page.snapshot({ scope: "subtree", root });
     assertIncludes(subtree, "Increment counter", "subtree includes its root");
@@ -145,9 +144,8 @@ export function pageSnapshotSubtreeCase() {
         const iframeLine = initial
           .split("\\n")
           .find((line) => line.trimStart().startsWith("iframe "));
-        const iframeMatch = iframeLine && iframeLine.match(/\\[ref=([0-9]+)/);
-        assert(iframeMatch, frameLabel + " iframe exposes a subtree root ref");
-        const iframeRoot = "@" + iframeMatch[1];
+        const iframeRoot = snapshotRef(iframeLine);
+        assert(iframeRoot, frameLabel + " iframe exposes a subtree root ref");
 
         const frameSubtree = await framePage.snapshot({
           scope: "subtree",
@@ -171,14 +169,14 @@ export function pageSnapshotSubtreeCase() {
         const actionLine = frameSubtree
           .split("\\n")
           .find((line) => line.includes(actionName));
-        const actionMatch = actionLine && actionLine.match(/\\[ref=([0-9]+)/);
+        const actionRef = snapshotRef(actionLine);
         assert(actionLine, frameLabel + " subtree includes its action");
         assert(
-          actionMatch,
+          actionRef,
           frameLabel + " subtree returns an actionable ref: " + frameSubtree
         );
 
-        await framePage.click("@" + actionMatch[1]);
+        await framePage.click(actionRef);
         assertIncludes(
           await framePage.snapshot({ scope: "full_page" }),
           frameLabel + " clicked",
@@ -243,13 +241,12 @@ export function pageSnapshotLazyIframeCase() {
       const lazyIframeLine = lazyVisible
         .split("\\n")
         .find((line) => line.trimStart().startsWith("iframe "));
-      const lazyIframeMatch =
-        lazyIframeLine && lazyIframeLine.match(/\\[ref=([0-9]+)/);
-      assert(lazyIframeMatch, "the visible lazy iframe exposes a subtree root ref");
+      const lazyIframeRef = snapshotRef(lazyIframeLine);
+      assert(lazyIframeRef, "the visible lazy iframe exposes a subtree root ref");
       assertIncludes(
         await lazyPage.snapshot({
           scope: "subtree",
-          root: "@" + lazyIframeMatch[1],
+          root: lazyIframeRef,
         }),
         "Same-origin iframe subtree content",
         "the lazy iframe subtree expands after loading"
@@ -309,9 +306,8 @@ export function pageSnapshotSiblingIframeCase() {
       const siblingRoots = siblingInitial
         .split("\\n")
         .filter((line) => line.trimStart().startsWith("iframe "))
-        .map((line) => line.match(/\\[ref=([0-9]+)/))
-        .filter(Boolean)
-        .map((match) => "@" + match[1]);
+        .map(snapshotRef)
+        .filter(Boolean);
       assertEqual(siblingRoots.length, 2, "both sibling iframe roots are visible");
       assert(
         siblingInitial.includes("First sibling iframe subtree content") &&
@@ -351,17 +347,15 @@ export function pageSnapshotSiblingIframeCase() {
         .find((line) =>
           line.includes("Run First sibling iframe subtree action")
         );
-      const firstActionMatch =
-        firstActionLine && firstActionLine.match(/\\[ref=([0-9]+)/);
-      assert(firstActionMatch, "the first sibling action has a ref");
-      await siblingPage.click("@" + firstActionMatch[1]);
+      const firstActionRef = snapshotRef(firstActionLine);
+      assert(firstActionRef, "the first sibling action has a ref");
+      await siblingPage.click(firstActionRef);
       const siblingAfterClick = await siblingPage.snapshot();
       const siblingRootsAfterClick = siblingAfterClick
         .split("\\n")
         .filter((line) => line.trimStart().startsWith("iframe "))
-        .map((line) => line.match(/\\[ref=([0-9]+)/))
-        .filter(Boolean)
-        .map((match) => "@" + match[1]);
+        .map(snapshotRef)
+        .filter(Boolean);
       assertEqual(
         siblingRootsAfterClick.length,
         2,
@@ -415,13 +409,12 @@ export function pageSnapshotNestedIframeCase() {
       const innerActionLine = nestedInitial
         .split("\\n")
         .find((line) => line.includes("Run Nested inner iframe subtree action"));
-      const innerActionMatch =
-        innerActionLine && innerActionLine.match(/\\[ref=([0-9]+)/);
+      const innerActionRef = snapshotRef(innerActionLine);
       assert(
-        innerActionMatch,
+        innerActionRef,
         "the default snapshot exposes an inner iframe action ref"
       );
-      await nestedPage.click("@" + innerActionMatch[1]);
+      await nestedPage.click(innerActionRef);
       const afterInnerAction = await nestedPage.snapshot();
       assertIncludes(
         afterInnerAction,
@@ -436,11 +429,11 @@ export function pageSnapshotNestedIframeCase() {
       const outerLine = afterInnerAction
         .split("\\n")
         .find((line) => line.trimStart().startsWith("iframe "));
-      const outerMatch = outerLine && outerLine.match(/\\[ref=([0-9]+)/);
-      assert(outerMatch, "the outer iframe exposes a subtree root ref");
+      const outerRef = snapshotRef(outerLine);
+      assert(outerRef, "the outer iframe exposes a subtree root ref");
       const outerSubtree = await nestedPage.snapshot({
         scope: "subtree",
-        root: "@" + outerMatch[1],
+        root: outerRef,
       });
       assertIncludes(
         outerSubtree,
@@ -455,12 +448,11 @@ export function pageSnapshotNestedIframeCase() {
       const nestedIframeLines = outerSubtree
         .split("\\n")
         .filter((line) => line.trimStart().startsWith("iframe "));
-      const innerMatch =
-        nestedIframeLines[1] && nestedIframeLines[1].match(/\\[ref=([0-9]+)/);
-      assert(innerMatch, "the expanded outer subtree exposes the inner iframe ref");
+      const innerRef = snapshotRef(nestedIframeLines[1]);
+      assert(innerRef, "the expanded outer subtree exposes the inner iframe ref");
       const innerSubtree = await nestedPage.snapshot({
         scope: "subtree",
-        root: "@" + innerMatch[1],
+        root: innerRef,
       });
       assertIncludes(
         innerSubtree,
@@ -493,19 +485,17 @@ export function pageSnapshotReplacedIframeCase() {
       const oldFrameLine = beforeReplacement
         .split("\\n")
         .find((line) => line.trimStart().startsWith("iframe "));
-      const oldFrameMatch =
-        oldFrameLine && oldFrameLine.match(/\\[ref=([0-9]+)/);
-      assert(oldFrameMatch, "the original iframe exposes a root ref");
+      const oldFrameRef = snapshotRef(oldFrameLine);
+      assert(oldFrameRef, "the original iframe exposes a root ref");
       const originalSubtree = await replacedPage.snapshot({
         scope: "subtree",
-        root: "@" + oldFrameMatch[1],
+        root: oldFrameRef,
       });
       const oldActionLine = originalSubtree
         .split("\\n")
         .find((line) => line.includes("Run Same-origin iframe subtree action"));
-      const oldActionMatch =
-        oldActionLine && oldActionLine.match(/\\[ref=([0-9]+)/);
-      assert(oldActionMatch, "the original iframe action exposes a ref");
+      const oldActionRef = snapshotRef(oldActionLine);
+      assert(oldActionRef, "the original iframe action exposes a ref");
       await replacedPage.evaluate(() => {
         const previous = document.querySelector("#snapshot-subtree-frame");
         const replacement = document.createElement("iframe");
@@ -522,7 +512,7 @@ export function pageSnapshotReplacedIframeCase() {
         { state: "visible" }
       );
       await assertRejects(
-        () => replacedPage.click("@" + oldActionMatch[1]),
+        () => replacedPage.click(oldActionRef),
         "Stale ref",
         "an iframe replacement invalidates its former descendant refs"
       );
@@ -539,13 +529,12 @@ export function pageSnapshotReplacedIframeCase() {
       const replacementLine = afterReplacement
         .split("\\n")
         .find((line) => line.trimStart().startsWith("iframe "));
-      const replacementMatch =
-        replacementLine && replacementLine.match(/\\[ref=([0-9]+)/);
-      assert(replacementMatch, "the replacement iframe exposes a fresh root ref");
+      const replacementRef = snapshotRef(replacementLine);
+      assert(replacementRef, "the replacement iframe exposes a fresh root ref");
       assertIncludes(
         await replacedPage.snapshot({
           scope: "subtree",
-          root: "@" + replacementMatch[1],
+          root: replacementRef,
         }),
         "Replacement iframe subtree content",
         "a fresh snapshot expands the replacement iframe"
@@ -716,15 +705,15 @@ export function pageSnapshotFrameRootCollisionCase() {
       const rootLine = fullSnapshot
         .split("\\n")
         .find((line) => line.includes(rootName));
-      const rootMatch = rootLine && rootLine.match(/\\[ref=([0-9]+)/);
+      const rootRef = snapshotRef(rootLine);
       assert(
-        rootMatch,
+        rootRef,
         "the full-page snapshot exposes the in-frame button ref: " + fullSnapshot
       );
 
       const subtree = await page.snapshot({
         scope: "subtree",
-        root: "@" + rootMatch[1],
+        root: rootRef,
       });
       assertIncludes(
         subtree,
@@ -740,12 +729,12 @@ export function pageSnapshotFrameRootCollisionCase() {
       const actionLine = subtree
         .split("\\n")
         .find((line) => line.includes(rootName));
-      const actionMatch = actionLine && actionLine.match(/\\[ref=([0-9]+)/);
+      const actionRef = snapshotRef(actionLine);
       assert(
-        actionMatch,
+        actionRef,
         "the in-frame subtree returns an actionable ref: " + subtree
       );
-      await page.click("@" + actionMatch[1]);
+      await page.click(actionRef);
       assertEqual(
         await js(
           "return [...document.querySelectorAll('button')].find((button) => button.getAttribute('aria-label') === " +
@@ -798,14 +787,14 @@ export function pageSnapshotIframeViewportCase() {
         const actionLine = initial
           .split("\\n")
           .find((line) => line.includes(actionName));
-        const actionMatch = actionLine && actionLine.match(/\\[ref=([0-9]+)/);
+        const actionRef = snapshotRef(actionLine);
         assert(actionLine, frameLabel + " viewport includes its action: " + initial);
         assert(
-          actionMatch,
+          actionRef,
           frameLabel + " viewport returns an actionable ref: " + initial
         );
 
-        await page.click("@" + actionMatch[1]);
+        await page.click(actionRef);
         assertIncludes(
           await page.snapshot(),
           frameLabel + " clicked",
