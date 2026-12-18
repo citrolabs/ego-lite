@@ -505,11 +505,12 @@ first; look into installation or CLI problems only after it fails. For
 installation problems, read `references/install.md` in the ego-browser Skill
 directory and follow the instructions for your operating system.
 
-- **A sandbox blocks `ego-browser nodejs`, or the user asks about ego-browser MCP.**
-  Read `references/mcp.md` in the ego-browser Skill directory when the user asks
-  to enable or check ego-browser MCP, or when a sandbox or permission error
-  blocks passing a script to `ego-browser nodejs` or starting or connecting to
-  ego lite.
+- **`ego-browser nodejs` fails to start or connect to ego lite, a sandbox or permission error blocks it, or the user asks about ego-browser MCP.**
+  `ego-browser nodejs` normally starts ego lite automatically, so
+  `Failed to start ego lite`, `Failed to connect`, or any sandbox, permission,
+  or script-input error means the CLI is blocked — read `references/mcp.md` in
+  the ego-browser Skill directory instead of asking the user to open ego lite
+  first, and when the user asks to enable or check ego-browser MCP.
 - **The script cannot read environment variables.** It does not inherit the
   shell's environment variables; write each input into the script instead of
   reading `process.env`. The script is an ES module; load built-in modules with

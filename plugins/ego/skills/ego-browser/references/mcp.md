@@ -1,7 +1,13 @@
 # ego-browser MCP
 
-Enable or check ego-browser MCP for the current client, or switch to it when a
-sandbox or permission error blocks `ego-browser nodejs`.
+Enable or check ego-browser MCP for the current client, or switch to it
+whenever `ego-browser nodejs` fails to start or connect to ego lite (such as
+`Failed to start ego lite` or `Failed to connect to ego_cli bootstrap`) or any
+sandbox or permission error blocks `ego-browser nodejs` or passing a script to
+it. Because `ego-browser nodejs` normally launches ego lite automatically,
+these launch or connection failures indicate a sandbox block even when no
+permission error is printed — follow the steps below directly instead of asking
+the user to open ego lite and retrying `ego-browser nodejs`.
 
 1. If this session already has ego-browser MCP tools (such as `space_open` and
    `code_run`), use them to continue the user's task. Check the current page
