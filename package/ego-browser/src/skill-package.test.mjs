@@ -232,6 +232,7 @@ test("the bundled entry Skill matches the published entry Skill", async () => {
     "install-macos.md",
     "install-windows.md",
     "install.md",
+    "mcp.md",
   ]);
   assert.equal(
     await readFile(join(entry, "SKILL.md"), "utf8"),
@@ -250,6 +251,7 @@ test("the entry Skill defers usage to ego-browser skill", async () => {
   assert.match(entry, /references\/install\.md/);
   assert.match(entry, /references\/install-macos\.md/);
   assert.match(entry, /references\/install-windows\.md/);
+  assert.match(entry, /references\/mcp\.md/);
   assert.match(entry, /references\/clearing-state\.md/);
 });
 

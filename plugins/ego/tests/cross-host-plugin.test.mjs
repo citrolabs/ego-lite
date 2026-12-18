@@ -356,13 +356,20 @@ test("every host that shows a plugin logo uses the Skill logo", () => {
   assert.equal(existsSync(repoFile(`${pluginRoot}/${logo}`)), true);
 });
 
+function stripMcpPointer(value) {
+  return value.replaceAll(
+    /ego-browser\s+MCP|references\/mcp\.md/g,
+    "ego-browser",
+  );
+}
+
 test("portable Skill is the standalone entry Skill without runtime tools", () => {
   const standalone = read("skills/ego-browser/SKILL.md");
   const portable = read(`${pluginRoot}/skills/ego-browser/SKILL.md`);
 
   assert.equal(portable, standalone);
   assert.match(portable, /^ego-browser skill$/m);
-  assertPureSkillText(portable, "portable Skill");
+  assertPureSkillText(stripMcpPointer(portable), "portable Skill");
 });
 
 test("DeepSeek Harness adapter registers only the packaged Skill", () => {
@@ -420,7 +427,7 @@ test("versioned guide carries the entry Skill version", () => {
 test("versioned guide remains the heredoc source of truth", () => {
   const guide = read("package/ego-browser/skill-body/SKILL.md");
   assert.match(guide, /ego-browser nodejs <<'EOF'/);
-  assertPureSkillText(guide, "versioned guide");
+  assertPureSkillText(stripMcpPointer(guide), "versioned guide");
 });
 
 test("plugin README documents every host as a pure-Skill install", () => {
