@@ -358,7 +358,7 @@ test("every host that shows a plugin logo uses the Skill logo", () => {
 
 function stripMcpPointer(value) {
   return value.replaceAll(
-    /ego-browser MCP|references\/mcp\.md/g,
+    /ego-browser\s+MCP|references\/mcp\.md/g,
     "ego-browser",
   );
 }

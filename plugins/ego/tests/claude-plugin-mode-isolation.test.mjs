@@ -140,7 +140,7 @@ test("Claude plugin publishes under the ego install and slash namespace", () => 
 
 function stripMcpPointer(value) {
   return value.replaceAll(
-    /ego-browser MCP|references\/mcp\.md/g,
+    /ego-browser\s+MCP|references\/mcp\.md/g,
     "ego-browser",
   );
 }

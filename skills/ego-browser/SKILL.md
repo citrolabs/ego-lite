@@ -26,8 +26,8 @@ and read the rest.
 ## References
 
 - [ego-browser MCP](references/mcp.md) — read when the user asks to enable or
-  check ego-browser MCP, or when a sandbox or permission error blocks heredoc
-  input or prevents `ego-browser nodejs` from connecting to ego lite.
+  check ego-browser MCP, or when a sandbox or permission error blocks passing a
+  script to `ego-browser nodejs` or starting or connecting to ego lite.
 - [Install or upgrade ego lite](references/install.md) — read when
   `ego-browser` is not found, or `skill` is an unknown command. It links to
   the steps for your operating system:
