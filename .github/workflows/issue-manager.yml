@@ -1,0 +1,50 @@
+name: Issue Manager
+
+# Closes an issue that carries the `awaiting-reply` label once 30 days pass
+# without a new comment. The support bot adds the label right after it posts a
+# reply; any later comment removes it again, so only silence closes an issue.
+
+on:
+  schedule:
+    # Daily at 03:43 UTC. Off the hour to avoid the top-of-hour Actions rush.
+    - cron: '43 3 * * *'
+  issue_comment:
+    types:
+      - created
+  workflow_dispatch:
+
+# The action only comments, closes, and removes a label.
+permissions:
+  issues: write
+
+jobs:
+  issue-manager:
+    # A comment matters only on an issue that is already waiting, where it
+    # clears the label at once instead of at the next daily run. Skipping every
+    # other comment avoids a container build per comment in the repository.
+    if: >-
+      github.event_name != 'issue_comment' ||
+      contains(github.event.issue.labels.*.name, 'awaiting-reply')
+    runs-on: ubuntu-latest
+    steps:
+      # Third-party action, pinned to the commit behind tag 0.8.1.
+      - uses: tiangolo/issue-manager@dc846170c36eb62fb434b3d943b36399fe240fb5
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # Passing a config replaces the action's defaults. Those would also
+          # close anything labelled `invalid` immediately, a label this
+          # repository already uses by hand.
+          #
+          # The 30 days count from the last comment; the reminder goes out 7
+          # days before the label turns 30 days old.
+          config: >
+            {
+              "awaiting-reply": {
+                "delay": "P30D",
+                "message": "Closing this issue because there has been no reply for 30 days. If it is still a problem, leave a comment here or open a new issue.",
+                "reminder": {
+                  "before": "P7D",
+                  "message": "This issue is waiting for a reply and will be closed in 7 days if there is none."
+                }
+              }
+            }
