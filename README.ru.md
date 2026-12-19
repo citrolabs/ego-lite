@@ -11,7 +11,7 @@
   <a href="https://cdn.ego.app/setup/macos/x64/egolite-Y7MbxKIuhzFB.dmg"><img src="https://img.shields.io/badge/Download-Intel-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Intel" /></a>
   <a href="https://cdn.ego.app/setup/windows/x64/egoliteSetup-Y7MbxKIuhzFB.exe"><img src="https://img.shields.io/badge/Download-Windows-000000?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMGgxMS4zNzd2MTEuMzcySDB6bTEyLjYyMyAwSDI0djExLjM3MkgxMi42MjN6TTAgMTIuNjIzaDExLjM3N1YyNEgwem0xMi42MjMgMEgyNFYyNEgxMi42MjN6Ii8%2BPC9zdmc%2B" alt="Download for Windows" /></a>
   <a href="https://discord.gg/5eGZVvHbTq"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord" /></a>
-  <a href="https://x.com/ego_agent"><img src="https://img.shields.io/badge/Follow-%40ego__agent-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @ego_agent on X" /></a>
+  <a href="https://x.com/ego_lite"><img src="https://img.shields.io/badge/Follow-%40ego__lite-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @ego_lite on X" /></a>
   <a href="https://lite.ego.app/document/"><img src="https://img.shields.io/badge/Docs-lite.ego.app-1E90FF?style=for-the-badge&logo=gitbook&logoColor=white" alt="Docs" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3DA639?style=for-the-badge" alt="License MIT" /></a>
 </p>
@@ -81,7 +81,7 @@ npx skills add citrolabs/ego-lite
 В CLI вашего агента наберите `/ego-browser`, а через пробел своими словами опишите задачу:
 
 ```
-ego-browser, подпишись за меня на @ego_agent в x.com
+ego-browser, подпишись за меня на @ego_lite в x.com
 ```
 
 Агент подхватывает Skill `ego-browser`, открывает страницу в своём Space, считывает Snapshot — текстовый слепок страницы, по которому модель понимает, что на ней есть, — выполняет действия на странице и отчитывается — а ваши собственные вкладки остаются нетронутыми.
@@ -137,7 +137,7 @@ ego-browser, подпишись за меня на @ego_agent в x.com
 
 - [Discord](https://discord.gg/5eGZVvHbTq) — вопросы, помощь с настройкой и обмен готовыми Skill
 - [GitHub Discussions](https://github.com/citrolabs/ego-lite/discussions) — идеи и развёрнутые обсуждения
-- [X/Twitter](https://x.com/ego_agent) — обновления и релизы
+- [X/Twitter](https://x.com/ego_lite) — обновления и релизы
 
 ## История звёзд
 
