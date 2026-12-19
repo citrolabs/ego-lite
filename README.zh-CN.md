@@ -11,7 +11,7 @@
   <a href="https://cdn.ego.app/setup/macos/x64/egolite-Y7MbxKIuhzFB.dmg"><img src="https://img.shields.io/badge/Download-Intel-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Intel" /></a>
   <a href="https://cdn.ego.app/setup/windows/x64/egoliteSetup-Y7MbxKIuhzFB.exe"><img src="https://img.shields.io/badge/Download-Windows-000000?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMGgxMS4zNzd2MTEuMzcySDB6bTEyLjYyMyAwSDI0djExLjM3MkgxMi42MjN6TTAgMTIuNjIzaDExLjM3N1YyNEgwem0xMi42MjMgMEgyNFYyNEgxMi42MjN6Ii8%2BPC9zdmc%2B" alt="Download for Windows" /></a>
   <a href="https://discord.gg/5eGZVvHbTq"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord" /></a>
-  <a href="https://x.com/ego_agent"><img src="https://img.shields.io/badge/Follow-%40ego__agent-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @ego_agent on X" /></a>
+  <a href="https://x.com/ego_lite"><img src="https://img.shields.io/badge/Follow-%40ego__lite-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @ego_lite on X" /></a>
   <a href="https://lite.ego.app/document/"><img src="https://img.shields.io/badge/Docs-lite.ego.app-1E90FF?style=for-the-badge&logo=gitbook&logoColor=white" alt="Docs" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3DA639?style=for-the-badge" alt="License MIT" /></a>
 </p>
@@ -81,7 +81,7 @@ Agent 第一次执行浏览器任务时，会带你完成 ego lite 应用的安�
 在 Agent 的 CLI 里输入 `/ego-browser`，空一格，然后用大白话描述你想要什么：
 
 ```
-ego-browser 帮我关注 x.com 上的 @ego_agent
+ego-browser 帮我关注 x.com 上的 @ego_lite
 ```
 
 Agent 会加载 `ego-browser` Skill，在自己的 Space 里打开页面，读取 Snapshot，在页面上执行操作，再把结果汇报给你，整个过程你的标签页完全不受影响。
@@ -137,7 +137,7 @@ Agent 会加载 `ego-browser` Skill，在自己的 Space 里打开页面，读�
 
 - [Discord](https://discord.gg/5eGZVvHbTq)：提问、安装求助、技能分享
 - [GitHub Discussions](https://github.com/citrolabs/ego-lite/discussions)：想法和长文讨论
-- [X/Twitter](https://x.com/ego_agent)：动态和版本发布
+- [X/Twitter](https://x.com/ego_lite)：动态和版本发布
 
 ## Star 历史
 

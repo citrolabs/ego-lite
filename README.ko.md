@@ -11,7 +11,7 @@
   <a href="https://cdn.ego.app/setup/macos/x64/egolite-Y7MbxKIuhzFB.dmg"><img src="https://img.shields.io/badge/Download-Intel-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Intel" /></a>
   <a href="https://cdn.ego.app/setup/windows/x64/egoliteSetup-Y7MbxKIuhzFB.exe"><img src="https://img.shields.io/badge/Download-Windows-000000?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMGgxMS4zNzd2MTEuMzcySDB6bTEyLjYyMyAwSDI0djExLjM3MkgxMi42MjN6TTAgMTIuNjIzaDExLjM3N1YyNEgwem0xMi42MjMgMEgyNFYyNEgxMi42MjN6Ii8%2BPC9zdmc%2B" alt="Download for Windows" /></a>
   <a href="https://discord.gg/5eGZVvHbTq"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord" /></a>
-  <a href="https://x.com/ego_agent"><img src="https://img.shields.io/badge/Follow-%40ego__agent-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @ego_agent on X" /></a>
+  <a href="https://x.com/ego_lite"><img src="https://img.shields.io/badge/Follow-%40ego__lite-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @ego_lite on X" /></a>
   <a href="https://lite.ego.app/document/"><img src="https://img.shields.io/badge/Docs-lite.ego.app-1E90FF?style=for-the-badge&logo=gitbook&logoColor=white" alt="Docs" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3DA639?style=for-the-badge" alt="License MIT" /></a>
 </p>
@@ -81,7 +81,7 @@ ego lite를 설정해 주세요: https://github.com/citrolabs/ego-lite
 에이전트 CLI에서 `/ego-browser`를 입력하고 한 칸 띄운 뒤, 원하는 작업을 자연스러운 말로 설명하세요:
 
 ```
-ego-browser로 x.com에서 @ego_agent를 팔로우해 주세요
+ego-browser로 x.com에서 @ego_lite를 팔로우해 주세요
 ```
 
 에이전트는 `ego-browser` Skill을 불러와 자신의 Space에서 페이지를 열고, 페이지 구조를 요약한 Snapshot을 읽고, 클릭·입력 같은 조작을 한 뒤 결과를 보고합니다. 이 모든 과정에서 사용자가 보던 탭은 전혀 영향을 받지 않습니다.
@@ -137,7 +137,7 @@ ego-browser로 x.com에서 @ego_agent를 팔로우해 주세요
 
 - [Discord](https://discord.gg/5eGZVvHbTq): 질문, 설치 도움, Skill 공유
 - [GitHub Discussions](https://github.com/citrolabs/ego-lite/discussions): 아이디어와 깊이 있는 논의
-- [X/Twitter](https://x.com/ego_agent): 업데이트와 릴리스
+- [X/Twitter](https://x.com/ego_lite): 업데이트와 릴리스
 
 ## Star History
 
