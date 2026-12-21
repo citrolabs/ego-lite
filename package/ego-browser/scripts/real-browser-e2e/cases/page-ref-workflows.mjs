@@ -18,17 +18,11 @@ export function pageRefDialogWorkflowCase() {
         };
       });
       const snapshot = await page.snapshot({ scope: 'full_page' });
-      const refFor = (name) => {
-        const line = snapshot.split('\n').find((line) => line.includes('"' + name + '"') && line.includes('[ref='));
-        const match = line && line.match(/\[ref=(\d+)/);
-        assert(match, 'snapshot publishes ' + name + ': ' + snapshot);
-        return '@' + match[1];
-      };
-      const dialogRef = refFor('Edit saved link');
-      const categoryRef = refFor('Choose category');
-      const nameRef = refFor('Link name');
-      const urlRef = refFor('Link URL');
-      const saveRef = refFor('Save link');
+      const dialogRef = namedSnapshotRef(snapshot, 'Edit saved link');
+      const categoryRef = namedSnapshotRef(snapshot, 'Choose category');
+      const nameRef = namedSnapshotRef(snapshot, 'Link name');
+      const urlRef = namedSnapshotRef(snapshot, 'Link URL');
+      const saveRef = namedSnapshotRef(snapshot, 'Save link');
 
       // Redfin's filter and Expedia's calendar keep their root while selection changes.
       await page.click(categoryRef);
@@ -73,13 +67,7 @@ export function pageRefFailedActionPrepareCase() {
       };
     });
     const snapshot = await page.snapshot();
-    const refFor = (name) => {
-      const line = snapshot.split('\n').find((line) => line.includes('"' + name + '"') && line.includes('[ref='));
-      const match = line && line.match(/\[ref=(\d+)/);
-      assert(match, 'snapshot publishes ' + name + ': ' + snapshot);
-      return '@' + match[1];
-    };
-    const saved = { label: page.label, searchRef: refFor('Bookmark search'), menuRef: refFor('Result menu') };
+    const saved = { label: page.label, searchRef: namedSnapshotRef(snapshot, 'Bookmark search'), menuRef: namedSnapshotRef(snapshot, 'Result menu') };
 
     // RockAuto ambiguity and bookmark locator misses must not poison published refs.
     await assertRejects(
@@ -136,14 +124,8 @@ export function pageRefUploadPrepareCase() {
       };
     });
     const snapshot = await page.snapshot({ scope: 'full_page' });
-    const refFor = (name) => {
-      const line = snapshot.split('\n').find((line) => line.includes('"' + name + '"') && line.includes('[ref='));
-      const match = line && line.match(/\[ref=(\d+)/);
-      assert(match, 'snapshot publishes ' + name + ': ' + snapshot);
-      return '@' + match[1];
-    };
-    const addressRef = refFor('Cell address');
-    const browseRef = refFor('Browse file');
+    const addressRef = namedSnapshotRef(snapshot, 'Cell address');
+    const browseRef = namedSnapshotRef(snapshot, 'Browse file');
     const chooserPromise = page.waitForFileChooser({ timeout: 5_000 });
     await page.click(browseRef);
     const chooser = await chooserPromise;

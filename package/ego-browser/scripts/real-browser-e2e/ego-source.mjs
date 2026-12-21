@@ -73,6 +73,15 @@ function saveSdkEnvironmentSource() {
   `;
 }
 
+// Only read the ref at the start of a node, after its optional role and name.
+// Quoted page text and locator values can themselves contain @N or [ref=N].
+export function snapshotRef(line) {
+  const match = line?.match(
+    /^ *(?:[a-z][\w-]*(?: "(?:[^"\\]|\\.)*")? )?(?:@(\d+)(?= |$)|\[ref=(\d+)(?=, |\]))/,
+  );
+  return match && "@" + (match[1] ?? match[2]);
+}
+
 export function egoSource(body, context) {
   const {
     taskName,
@@ -172,6 +181,18 @@ export function egoSource(body, context) {
     }
 
     let __assertionCount = 0;
+
+    ${snapshotRef.toString()}
+
+    function namedSnapshotRef(snapshot, name) {
+      const quoted = JSON.stringify(name);
+      for (const line of snapshot.split("\\n")) {
+        if (!line.includes(quoted)) continue;
+        const ref = snapshotRef(line);
+        if (ref) return ref;
+      }
+      throw new Error("Missing snapshot ref for " + quoted + ": " + snapshot);
+    }
 
     function assert(condition, message) {
       __assertionCount++;
