@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { clickInPage } from "../dist/src/driver/page-actions.js";
+import { clickInPage, fillInPage } from "../dist/src/driver/page-actions.js";
 import { HIT_TARGET_HELPERS } from "../dist/src/driver/action-target.js";
 import { RefMap } from "../dist/src/ref-map.js";
 
@@ -663,4 +663,133 @@ test("Page click surfaces rect and viewport diagnostics on visibility failures",
     () => clickInPage(stuckOffscreen, "session:page", new RefMap(), "#button"),
     /page\.click failed: element is not visible in the viewport \(rect 120x36 at 40,1480; viewport 1280x720\)/,
   );
+});
+
+/**
+ * A date/range/color style input for the fill preparation to run against,
+ * with the own-property "value" tracker React installs on controlled inputs:
+ * `onChange` counts input events that carry a value the tracker has not seen.
+ */
+function trackedDirectInput(type, initialValue, sanitize = (value) => value) {
+  let domValue = initialValue;
+  const stats = { tracked: initialValue, onChange: 0, events: [] };
+  class FakeHTMLInputElement {
+    get value() {
+      return domValue;
+    }
+    set value(next) {
+      domValue = sanitize(String(next));
+    }
+  }
+  const native = Object.getOwnPropertyDescriptor(
+    FakeHTMLInputElement.prototype,
+    "value",
+  );
+  const element = Object.assign(new FakeHTMLInputElement(), {
+    isConnected: true,
+    nodeName: "INPUT",
+    type,
+    readOnly: false,
+    disabled: false,
+    ownerDocument: {
+      defaultView: {
+        innerWidth: 1280,
+        innerHeight: 720,
+        HTMLInputElement: FakeHTMLInputElement,
+        getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+      },
+    },
+    getBoundingClientRect: () => ({
+      left: 10,
+      top: 10,
+      right: 110,
+      bottom: 40,
+      width: 100,
+      height: 30,
+    }),
+    focus() {},
+    matches: () => false,
+    closest: () => null,
+    getAttribute: () => null,
+    dispatchEvent(event) {
+      stats.events.push(event.type);
+      if (event.type === "input" && element.value !== stats.tracked) {
+        stats.tracked = element.value;
+        stats.onChange += 1;
+      }
+      return true;
+    },
+  });
+  Object.defineProperty(element, "value", {
+    configurable: true,
+    get() {
+      return native.get.call(this);
+    },
+    set(next) {
+      stats.tracked = String(next);
+      native.set.call(this, next);
+    },
+  });
+  return { element, stats, value: () => domValue };
+}
+
+/** Run page.fill with its in-page preparation applied to `element`. */
+async function fillDirectInput(element, value) {
+  const services = {
+    async cdp(method, params = {}) {
+      if (method === "Runtime.evaluate") {
+        return params.returnByValue === false
+          ? { result: { objectId: "input-1" } }
+          : { result: { value: 1 } };
+      }
+      if (method !== "Runtime.callFunctionOn") return {};
+      if (params.returnByValue === false) {
+        return { result: { objectId: "input-1" } };
+      }
+      if (params.functionDeclaration.includes("function fillPreparation")) {
+        const prepare = new Function(
+          `return (${params.functionDeclaration});`,
+        )();
+        const args = params.arguments.map((argument) => argument.value);
+        return { result: { value: prepare.apply(element, args) } };
+      }
+      return { result: { value: { x: 10, y: 20, ok: true } } };
+    },
+    async showAgentMousePosition() {},
+    async showAgentTaskState() {},
+    async sleep() {},
+  };
+  await fillInPage(services, "session:page", new RefMap(), "#target", value);
+}
+
+test("Page fill on a date input reaches a React-style value tracker", async () => {
+  const input = trackedDirectInput("date", "2026-01-01");
+  await fillDirectInput(input.element, "2026-06-15");
+  assert.equal(input.value(), "2026-06-15");
+  assert.deepEqual(input.stats, {
+    tracked: "2026-06-15",
+    onChange: 1,
+    events: ["input", "change"],
+  });
+});
+
+test("Page fill accepts a color the browser lowercases", async () => {
+  const input = trackedDirectInput("color", "#000000", (value) =>
+    /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : "#000000",
+  );
+  await fillDirectInput(input.element, "#FF00AA");
+  assert.equal(input.value(), "#ff00aa");
+  assert.equal(input.stats.onChange, 1);
+});
+
+test("Page fill restores a direct input when the browser rejects the value", async () => {
+  const input = trackedDirectInput("range", "10", (value) =>
+    String(Math.min(100, Number(value))),
+  );
+  await assert.rejects(
+    () => fillDirectInput(input.element, "150"),
+    /page\.fill failed: malformed value: input\[type=range\] does not accept "150"/,
+  );
+  assert.equal(input.value(), "10");
+  assert.deepEqual(input.stats, { tracked: "10", onChange: 0, events: [] });
 });

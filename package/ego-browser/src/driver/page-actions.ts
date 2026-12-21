@@ -463,8 +463,32 @@ export async function fillInPage(
           const nextValue = value.trim();
           this.focus({ preventScroll: true });
           if (isActionTargetDisabled(this)) return { error: "element is disabled" };
-          this.value = nextValue;
-          if (this.value !== nextValue) return { error: "malformed value" };
+          // React and similar libraries shadow "value" on the element to
+          // record the last value they saw. Assigning through that property
+          // makes them read the input event below as "no change" and skip
+          // onChange, so write through the prototype accessor instead.
+          const native = Object.getOwnPropertyDescriptor(
+            view.HTMLInputElement?.prototype ?? {},
+            "value",
+          );
+          const read = () => (native?.get ? native.get.call(this) : this.value);
+          const write = (next) => {
+            if (native?.set) native.set.call(this, next);
+            else this.value = next;
+          };
+          const previous = read();
+          write(nextValue);
+          // The browser lowercases a color it accepts.
+          const expected = type === "color" ? nextValue.toLowerCase() : nextValue;
+          if (read() !== expected) {
+            // No event is sent for a rejected value, so do not leave the
+            // browser's replacement (empty, clamped) behind either.
+            write(previous);
+            return {
+              error: "malformed value: input[type=" + type + "] does not accept " +
+                JSON.stringify(nextValue),
+            };
+          }
           this.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
           this.dispatchEvent(new Event("change", { bubbles: true }));
           return { status: "done", kind: "input", cursorPoint: visibleCursorPoint() };
