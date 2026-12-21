@@ -2149,17 +2149,16 @@ function hrefElementsJs(href) {
 function cssTextElementsJs(locator) {
   return `(() => {
             const spec = {
-              selector: ${JSON.stringify(locator.selector)},
-              mode: ${JSON.stringify(locator.mode)},
-              text: ${JSON.stringify(locator.text)}
+              compounds: ${JSON.stringify(locator.compounds)},
+              combinators: ${JSON.stringify(locator.combinators)}
             };
             const normalize = (value) =>
               String(value ?? "")
                 .replace(/[\\u200b\\u00ad]/g, "")
                 .replace(/[\\r\\n\\s\\t]+/g, " ")
                 .trim();
-            const expected = normalize(spec.text);
             const elements = ${buildCssQueryAllJs(locator.selector)};
+            const textCache = new Map();
 
             function shouldSkip(element) {
               return (
@@ -2203,16 +2202,51 @@ function cssTextElementsJs(locator) {
               return { full, normalized: normalize(full), immediate };
             }
 
-            return elements.filter((element) => {
-              const text = elementText(element);
-              if (spec.mode === "exact") {
+            function textMatches(element, condition) {
+              let text = textCache.get(element);
+              if (!text) textCache.set(element, (text = elementText(element)));
+              const expected = normalize(condition.text);
+              if (condition.mode === "exact") {
                 return (
                   (expected === "" && text.immediate.length === 0) ||
                   text.immediate.some((value) => normalize(value) === expected)
                 );
               }
               return text.normalized.toLowerCase().includes(expected.toLowerCase());
-            });
+            }
+
+            // The query above matched the selector without its text pseudos.
+            // Walk each candidate back through the combinators and keep it
+            // when every compound, with its text conditions, has a match.
+            function matchesThrough(element, position) {
+              const compound = spec.compounds[position];
+              if (
+                !element.matches(compound.css) ||
+                !compound.texts.every((condition) => textMatches(element, condition))
+              ) return false;
+              if (position === 0) return true;
+              const combinator = spec.combinators[position - 1];
+              if (combinator === ">") {
+                return Boolean(element.parentElement) &&
+                  matchesThrough(element.parentElement, position - 1);
+              }
+              if (combinator === "+") {
+                return Boolean(element.previousElementSibling) &&
+                  matchesThrough(element.previousElementSibling, position - 1);
+              }
+              const next = (current) =>
+                combinator === "~"
+                  ? current.previousElementSibling
+                  : current.parentElement;
+              for (let current = next(element); current; current = next(current)) {
+                if (matchesThrough(current, position - 1)) return true;
+              }
+              return false;
+            }
+
+            return elements.filter((element) =>
+              matchesThrough(element, spec.compounds.length - 1)
+            );
           })()`;
 }
 
@@ -2431,7 +2465,7 @@ function parseLocatorCore(value, raw, allowRawCss) {
     };
   }
 
-  if (allowRawCss || hasTerminalCssTextPseudo(value)) {
+  if (allowRawCss || hasCssTextPseudo(value)) {
     return parseCssLocator(value, raw);
   }
   return null;
@@ -2440,18 +2474,17 @@ function parseLocatorCore(value, raw, allowRawCss) {
 function parseCssLocator(selector, raw) {
   const trimmed = selector.trim();
   if (!trimmed) return null;
-  const text = parseTerminalCssText(trimmed);
+  const text = parseCssTextSelector(trimmed);
   if (text?.valid) {
     return {
       kind: "cssText",
       selector: text.selector,
-      mode: text.mode,
-      text: text.text,
+      compounds: text.compounds,
+      combinators: text.combinators,
       raw,
     };
   }
   if (text) return null;
-  if (containsUnquotedTextPseudo(trimmed)) return null;
   return { kind: "css", selector: trimmed, raw };
 }
 
@@ -2469,7 +2502,7 @@ function parseLocatorOrThrow(input) {
     hasPlaywrightCompatibilitySyntax(value)
   ) {
     throw new ElementResolutionError(
-      `Invalid locator: ${value}. Expected loc=role:<role>, loc=role:<role>[name="<exact name>"], loc=role:<role>[name*="<name part>"], loc=css:<selector>, loc=href:<substring>, text=..., css=..., a terminal :has-text(...) or :text-is(...), or a terminal >> nth=N`,
+      `Invalid locator: ${value}. Expected loc=role:<role>, loc=role:<role>[name="<exact name>"], loc=role:<role>[name*="<name part>"], loc=css:<selector>, loc=href:<substring>, text=..., css=..., a CSS selector with :has-text("...") or :text-is("...") (quoted text; not inside :not() or :is(), not in a comma list), or a terminal >> nth=N`,
       "permanent",
     );
   }
@@ -2490,44 +2523,126 @@ function parseTerminalNth(value) {
   return { valid: true, base, index };
 }
 
-function parseTerminalCssText(selector) {
+/**
+ * Splits a CSS selector that uses `:has-text()` or `:text-is()` into its
+ * compound selectors, so the text conditions can be checked on the compound
+ * they are written on: `tr:has-text("Alice") button` is a button inside a row
+ * whose text contains "Alice". Returns undefined for a selector without these
+ * pseudos, which the browser's own CSS engine handles.
+ */
+function parseCssTextSelector(selector) {
+  if (!containsUnquotedTextPseudo(selector)) return undefined;
   const pseudos = [
     { token: ":has-text(", mode: "substring" },
     { token: ":text-is(", mode: "exact" },
   ];
-  for (let index = 0; index < selector.length; index += 1) {
-    if (!isTopLevelPosition(selector, index)) continue;
+  const compounds = [];
+  const combinators = [];
+  let css = "";
+  let texts = [];
+  const endCompound = () => {
+    if (!css) return false;
+    compounds.push({ css, texts });
+    css = "";
+    texts = [];
+    return true;
+  };
+
+  let index = 0;
+  while (index < selector.length) {
+    const character = selector[index];
+    if (character === "\\") {
+      css += selector.slice(index, index + 2);
+      index += 2;
+      continue;
+    }
+    if (character === '"' || character === "'" || character === "[") {
+      const end =
+        character === "["
+          ? matchingBracketPosition(selector, index)
+          : closingQuotePosition(selector, index);
+      if (end === -1) return { valid: false };
+      css += selector.slice(index, end + 1);
+      index = end + 1;
+      continue;
+    }
     const pseudo = pseudos.find(({ token }) =>
       selector.startsWith(token, index),
     );
-    if (!pseudo) continue;
-    const open = index + pseudo.token.length - 1;
-    const close = matchingParenPosition(selector, open);
-    if (close === -1 || selector.slice(close + 1).trim()) {
-      return { valid: false };
+    if (pseudo) {
+      const open = index + pseudo.token.length - 1;
+      const close = matchingParenPosition(selector, open);
+      if (close === -1) return { valid: false };
+      const string = parseCssString(selector.slice(open + 1, close).trim());
+      if (!string.valid) return { valid: false };
+      texts.push({ mode: pseudo.mode, text: string.value });
+      index = close + 1;
+      continue;
     }
-    const base = selector.slice(0, index).trim();
-    const argument = selector.slice(open + 1, close).trim();
-    const string = parseCssString(argument);
-    if (
-      !base ||
-      topLevelTokenPositions(base, ",").length > 0 ||
-      !string.valid
-    ) {
-      return { valid: false };
+    if (character === "(") {
+      const close = matchingParenPosition(selector, index);
+      if (close === -1) return { valid: false };
+      const group = selector.slice(index, close + 1);
+      // The text pseudos are matched by the SDK, so the browser cannot
+      // evaluate one nested in :not(), :is() or :has().
+      if (containsUnquotedTextPseudo(group)) return { valid: false };
+      css += group;
+      index = close + 1;
+      continue;
     }
-    return {
-      valid: true,
-      selector: base,
-      mode: pseudo.mode,
-      text: string.value,
-    };
+    if (character === ",") return { valid: false };
+    const combinator = /^\s*([>+~])\s*|^\s+/.exec(selector.slice(index));
+    if (combinator) {
+      if (!endCompound()) return { valid: false };
+      combinators.push(combinator[1] || " ");
+      index += combinator[0].length;
+      continue;
+    }
+    css += character;
+    index += 1;
   }
-  return undefined;
+  if (!endCompound()) return { valid: false };
+
+  return {
+    valid: true,
+    selector: compounds
+      .map(
+        (compound, position) =>
+          (position === 0 || combinators[position - 1] === " "
+            ? ""
+            : `${combinators[position - 1]} `) + compound.css,
+      )
+      .join(" "),
+    compounds,
+    combinators,
+  };
 }
 
-function hasTerminalCssTextPseudo(value) {
-  return Boolean(parseTerminalCssText(value));
+function closingQuotePosition(value, open) {
+  for (let index = open + 1; index < value.length; index += 1) {
+    if (value[index] === "\\") index += 1;
+    else if (value[index] === value[open]) return index;
+  }
+  return -1;
+}
+
+function matchingBracketPosition(value, open) {
+  for (let index = open + 1; index < value.length; index += 1) {
+    const character = value[index];
+    if (character === "\\") {
+      index += 1;
+    } else if (character === '"' || character === "'") {
+      index = closingQuotePosition(value, index);
+      if (index === -1) return -1;
+    } else if (character === "]") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function hasCssTextPseudo(value) {
+  return Boolean(parseCssTextSelector(value));
 }
 
 function hasPlaywrightCompatibilitySyntax(value) {
