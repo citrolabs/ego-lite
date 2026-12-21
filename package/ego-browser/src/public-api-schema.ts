@@ -213,6 +213,12 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     summary: "Give control of this space to the user.",
   },
   {
+    name: "TaskSpace.show",
+    signature: "await task.show()",
+    summary:
+      "Bring this space's window to the front for the user; you keep control. Call it only when the user asks to see the space.",
+  },
+  {
     name: "TaskSpace.finish",
     signature: "await task.finish({ keep })",
     summary:

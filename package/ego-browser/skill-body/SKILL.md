@@ -322,6 +322,10 @@ const userPage = task.userPage();
 `waitForControl()` only when the current script must itself wait for control to
 come back. To claim other spaces, see "Space names and resuming".
 
+A space stays in the background, also after `handOff()`. When the user asks to
+see it, call `await task.show()`: it brings the space's window to the front and
+you keep control.
+
 ### Finishing when done
 
 Wait for `finish()` to complete before reporting to the user:
@@ -481,6 +485,7 @@ For exact signatures and less common options, call `help()` or
 | State and Page references | `spaceId`, `name`, `ownership`, `page(label)`, `userPage()` |
 | Page management           | `await task.pages()`, `await task.tabs()`, `newPage()`      |
 | Control and finishing     | `waitForControl(options)`, `handOff()`, `finish({ keep })`  |
+| Showing to the user       | `show()`                                                    |
 | Protocol                  | `cdp(method, params, options)`                              |
 
 ### Page

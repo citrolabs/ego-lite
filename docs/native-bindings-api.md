@@ -679,6 +679,32 @@ Current implementations return a string such as
 Throws `TypeError` when any argument is passed. The thrown error has
 `error_code: 'EGO_INVALID_ARGUMENT'`.
 
+### `await ego.showTaskSpace(id)`
+
+Shows the task space with that id in its window, in front, as picking it in the
+Spaces overview does: it closes the overview and brings the window and the app
+to the front. Ownership does not change, so the agent keeps control. It needs no
+user gesture. Creating a task space and handing it off leave it in the
+background, so call this only when the user asks to see the space.
+
+```js
+await ego.showTaskSpace(task.id);
+```
+
+Arguments:
+
+- `id`: required numeric task space id. Unlike the older task calls, it does not
+  fall back to the task space selected with `ego.useTaskSpace(id)`.
+
+Returns a string such as `"<id> is shown."`, or an error object with `error` and
+`error_code` (for example `EGO_TASK_SPACE_NOT_FOUND`) if the task does not
+exist.
+
+Throws `TypeError` unless exactly one numeric argument is passed.
+
+`(await ego.getFeatures()).showTaskSpace` is `true` in browsers that have this
+binding. The SDK exposes it as `task.show()`.
+
 ### `await ego.takeOverTaskSpace()`
 
 Returns the current task space to agent control.
