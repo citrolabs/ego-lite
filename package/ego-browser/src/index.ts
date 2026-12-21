@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { createRequire } from "node:module";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import * as helpers from "./helpers.js";
@@ -53,6 +55,28 @@ const SYNC_HELPERS = new Set(["help"]);
 // second installEgoSdk call cannot double-wrap createTab / task-space methods.
 const EGO_WRAPPED = Symbol.for("egoBrowser.sdkWrapped");
 
+function createScriptRequire() {
+  try {
+    return createRequire(
+      pathToFileURL(join(process.cwd(), "__ego_script__.cjs")),
+    );
+  } catch {
+    return createRequire(import.meta.url);
+  }
+}
+
+function installScriptRequire(target: Record<string, unknown>) {
+  if (Object.getOwnPropertyDescriptor(target, "require")) {
+    return;
+  }
+  Object.defineProperty(target, "require", {
+    value: createScriptRequire(),
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
 export function installEgoSdk(
   target: InstallTarget = globalThis,
   options: InstallEgoSdkOptions = {},
@@ -61,6 +85,7 @@ export function installEgoSdk(
     return target;
   }
   if (target === globalThis) installPageContextGuard(target);
+  installScriptRequire(target);
   const usingDefaultCliLog = !options.cliLog;
   const cliLogFn = options.cliLog || createCliLog();
   const context =
