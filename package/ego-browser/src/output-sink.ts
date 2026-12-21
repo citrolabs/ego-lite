@@ -18,6 +18,12 @@ import {
  * stop cannot be recalled. A hard stop discards business output and Page notices,
  * then emits its owned guidance once. The short-lived process makes this state
  * round-local; reset functions exist only for in-process tests.
+ *
+ * The round has two streams. `console.log`, `console.info`, `cliLog`, plugin
+ * hints and the status line are the round's result and go to stdout.
+ * `console.warn`, `console.error` and the hard-stop guidance go to stderr,
+ * where the host also reports the error that ended a script, so a caller that
+ * reads only stdout gets the result without the diagnostics.
  */
 
 type WritableLike = { write(chunk: string): unknown; fd?: number };
@@ -27,7 +33,9 @@ type LifecycleLike = {
 
 export type RoundConsole = Pick<Console, "log" | "info" | "warn" | "error">;
 
-let buffer: string[] = [];
+type BufferedChunk = { chunk: string; error: boolean };
+
+let buffer: BufferedChunk[] = [];
 let hardStopMessage: string | null = null;
 let flushed = false;
 let lifecycleHooked = false;
@@ -56,22 +64,31 @@ const FINALIZER_TIMEOUT_MS = 5_000;
 
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 export function bufferOutput(chunk: string): void {
-  buffer.push(chunk);
+  buffer.push({ chunk, error: false });
 }
 
-/** Create the console object injected into one agent round. */
+/** Buffer one chunk for stderr; it keeps its place among the stdout chunks. */
+export function bufferErrorOutput(chunk: string): void {
+  buffer.push({ chunk, error: true });
+}
+
+/**
+ * Create the console object injected into one agent round. `log` and `info`
+ * go to stdout, `warn` and `error` to stderr. A host that passes its own
+ * `writeLine` has one output channel, so it receives all four.
+ */
 export function createRoundConsole(
-  writeLine: (line: string) => void = bufferOutput,
+  writeLine?: (line: string) => void,
 ): RoundConsole {
-  const append = (prefix: string, args: unknown[]) => {
-    const body = args.map(formatCliLogValue).join(" ");
-    writeLine(`${prefix}${body}\n`);
-  };
+  const out = writeLine ?? bufferOutput;
+  const err = writeLine ?? bufferErrorOutput;
+  const line = (prefix: string, args: unknown[]) =>
+    `${prefix}${args.map(formatCliLogValue).join(" ")}\n`;
   return Object.freeze({
-    log: (...args: unknown[]) => append("", args),
-    info: (...args: unknown[]) => append("", args),
-    warn: (...args: unknown[]) => append("[warn] ", args),
-    error: (...args: unknown[]) => append("[error] ", args),
+    log: (...args: unknown[]) => out(line("", args)),
+    info: (...args: unknown[]) => out(line("", args)),
+    warn: (...args: unknown[]) => err(line("[warn] ", args)),
+    error: (...args: unknown[]) => err(line("[error] ", args)),
   });
 }
 
@@ -144,8 +161,16 @@ async function runFinalizer(finalizer: RoundFinalizer): Promise<void> {
  * uncaught error the propagating Error already surfaces the message (the host prints it),
  * so we stay silent and only drop the buffer. Non-hard-stop output is flushed either way,
  * so an ordinary failure still shows what the script logged before it threw.
+ *
+ * `errorStream` takes what `console.warn` and `console.error` logged and the hard-stop
+ * message. It defaults to `stream` for a caller that has one channel; the chunks then
+ * keep the order they were logged in.
  */
-export function flushSink(stream: WritableLike, thrown: boolean): void {
+export function flushSink(
+  stream: WritableLike,
+  thrown: boolean,
+  errorStream: WritableLike = stream,
+): void {
   if (flushed) return;
   flushed = true;
   const pageNotices = consumeUnhandledPageNotices();
@@ -153,7 +178,7 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
     // Drop every buffered line — business logs, success rows, and the repeated error
     // echoes — so the owned guidance is all that remains.
     if (!thrown) {
-      stream.write(
+      errorStream.write(
         hardStopMessage.endsWith("\n")
           ? hardStopMessage
           : `${hardStopMessage}\n`,
@@ -161,7 +186,9 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
     }
   } else {
     if (!thrown) for (const chunk of preface) stream.write(chunk);
-    for (const chunk of buffer) stream.write(chunk);
+    for (const { chunk, error } of buffer) {
+      (error ? errorStream : stream).write(chunk);
+    }
     const status = formatRoundStatus(pageNotices);
     if (status.remainingNotices.length > 0) {
       stream.write(formatPageNotices(status.remainingNotices));
@@ -231,32 +258,39 @@ function oneLine(value: string): string {
 export function installLifecycleFlush(
   stream: WritableLike,
   lifecycle: LifecycleLike = process,
+  errorStream: WritableLike = stream,
 ): void {
   if (lifecycleHooked) return;
   lifecycleHooked = true;
-  const writer = Number.isInteger(stream.fd)
-    ? {
-        write(chunk: string) {
-          // `exit` cannot wait for a piped Writable to drain. A synchronous fd
-          // write preserves the final buffered lines on both lifecycle paths.
-          writeSync(stream.fd!, chunk);
-        },
-      }
-    : stream;
+  const writer = syncWriter(stream);
+  const errorWriter = errorStream === stream ? writer : syncWriter(errorStream);
   lifecycle.on("beforeExit", () => {
     if (flushed || finalizing) return;
     if (
       hardStopMessage !== null ||
       (!roundStatusNeedsRefresh() && finalizers.length === 0)
     ) {
-      flushSink(writer, false);
+      flushSink(writer, false, errorWriter);
       return;
     }
     // `beforeExit` may schedule more work: the refresh keeps the loop alive,
     // and the flush runs once it settles. An `exit` in the meantime still
     // flushes with the last cached status.
     finalizing = true;
-    void finalizeRoundStatus().then(() => flushSink(writer, false));
+    void finalizeRoundStatus().then(() =>
+      flushSink(writer, false, errorWriter),
+    );
   });
-  lifecycle.on("exit", () => flushSink(writer, true));
+  lifecycle.on("exit", () => flushSink(writer, true, errorWriter));
+}
+
+function syncWriter(stream: WritableLike): WritableLike {
+  if (!Number.isInteger(stream.fd)) return stream;
+  return {
+    write(chunk: string) {
+      // `exit` cannot wait for a piped Writable to drain. A synchronous fd
+      // write preserves the final buffered lines on both lifecycle paths.
+      writeSync(stream.fd!, chunk);
+    },
+  };
 }

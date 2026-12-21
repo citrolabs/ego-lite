@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import {
   bufferOutput,
+  createRoundConsole,
   flushSink,
   installLifecycleFlush,
   markHardStop,
@@ -73,6 +74,40 @@ test("a swallowed hard stop discards the buffer and prints the owned message onc
   const out = fakeStream();
   flushSink(out, false);
   assert.equal(out.text(), "HARD STOP MESSAGE\n");
+});
+
+test("warn and error chunks and the hard-stop message go to the error stream", () => {
+  resetSink();
+  const roundConsole = createRoundConsole();
+  roundConsole.log("result");
+  roundConsole.warn("careful");
+  roundConsole.info("more");
+  roundConsole.error("broken");
+  const out = fakeStream();
+  const err = fakeStream();
+  flushSink(out, false, err);
+  assert.equal(out.text(), "result\nmore\n");
+  assert.equal(err.text(), "[warn] careful\n[error] broken\n");
+
+  resetSink();
+  bufferOutput("visiting\n");
+  markHardStop("HARD STOP MESSAGE");
+  const stoppedOut = fakeStream();
+  const stoppedErr = fakeStream();
+  flushSink(stoppedOut, false, stoppedErr);
+  assert.equal(stoppedOut.text(), "");
+  assert.equal(stoppedErr.text(), "HARD STOP MESSAGE\n");
+});
+
+test("a caller with one stream gets warn and error in logging order", () => {
+  resetSink();
+  const roundConsole = createRoundConsole();
+  roundConsole.log("one");
+  roundConsole.error("two");
+  roundConsole.log("three");
+  const out = fakeStream();
+  flushSink(out, false);
+  assert.equal(out.text(), "one\n[error] two\nthree\n");
 });
 
 test("a thrown hard stop stays silent so the propagating error is not echoed twice", () => {

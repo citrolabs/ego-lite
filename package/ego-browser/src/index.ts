@@ -114,7 +114,7 @@ export function installEgoSdk(
     // SDK path: the host runs each heredoc in a fresh short-lived process and never
     // calls execute(), so reset the per-run sink and flush it on process teardown.
     resetSink();
-    installLifecycleFlush(process.stdout);
+    installLifecycleFlush(process.stdout, process, process.stderr);
     // Official plugins download in a background round, never in this one.
     installBackgroundMaintenance(
       target.ego && typeof target.ego === "object" ? target.ego : undefined,

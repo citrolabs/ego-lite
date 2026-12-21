@@ -114,7 +114,7 @@ test("the embedded SDK prints help() through the host cliLog and returns the tex
   assert.deepEqual(lines, [text]);
 });
 
-test("round console methods share the buffered output channel", async () => {
+test("round console sends log and info to stdout, warn and error to stderr", async () => {
   const result = await runScript(`
     console.log("plain", { value: 1 });
     console.info("info");
@@ -124,10 +124,20 @@ test("round console methods share the buffered output channel", async () => {
   `);
 
   assert.equal(result.exitCode, 0);
-  assert.equal(
-    result.stdout,
-    "plain { value: 1 }\ninfo\n[warn] careful\n[error] broken\nlegacy\n",
-  );
+  assert.equal(result.stdout, "plain { value: 1 }\ninfo\nlegacy\n");
+  assert.equal(result.stderr, "[warn] careful\n[error] broken\n");
+});
+
+test("an ordinary uncaught error still flushes console.error to stderr", async () => {
+  const result = await runScript(`
+    console.log("partial result");
+    console.error("diagnostic");
+    throw new Error("boom");
+  `);
+
+  assert.ok(result.error, "expected runMain to reject");
+  assert.equal(result.stdout, "partial result\n");
+  assert.equal(result.stderr, "[error] diagnostic\n");
 });
 
 test("a hard stop discards console output together with cliLog output", async () => {
@@ -141,8 +151,9 @@ test("a hard stop discards console output together with cliLog output", async ()
     ego,
   );
 
-  assert.match(result.stdout, /Control of this task space is with the user/);
-  assert.doesNotMatch(result.stdout, /before|after/);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /Control of this task space is with the user/);
+  assert.doesNotMatch(result.stderr, /before|after/);
 });
 
 test("a swallowed user-control hard stop discards all output and prints the guidance once", async () => {
@@ -164,12 +175,13 @@ test("a swallowed user-control hard stop discards all output and prints the guid
   );
 
   assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, "");
   // Only the owned guidance survives — none of the script's own logging.
-  assert.match(result.stdout, /Control of this task space is with the user/);
-  assert.match(result.stdout, /takeOverTaskSpace\(name\)/);
-  assert.doesNotMatch(result.stdout, /visiting|failed|ok |summary/);
+  assert.match(result.stderr, /Control of this task space is with the user/);
+  assert.match(result.stderr, /takeOverTaskSpace\(name\)/);
+  assert.doesNotMatch(result.stderr, /visiting|failed|ok |summary/);
   // Printed exactly once, even though every loop iteration re-reported the hard stop.
-  assert.equal(result.stdout.match(/takeOverTaskSpace\(name\)/g).length, 1);
+  assert.equal(result.stderr.match(/takeOverTaskSpace\(name\)/g).length, 1);
   assert.ok(ego.calls >= 3, "every iteration should have hit the hard stop");
 });
 
@@ -185,12 +197,13 @@ test("a swallowed 1.3 skill mismatch discards business output and explains recov
   `);
 
   assert.equal(result.exitCode, 0);
-  assert.match(result.stdout, /\[ego-browser:skill-stale\]/);
-  assert.match(result.stdout, /Run `ego-browser skill`/);
-  assert.match(result.stdout, /createTaskSpace\(name\)/);
-  assert.match(result.stdout, /useTaskSpace\(nameOrId\)/);
-  assert.doesNotMatch(result.stdout, /before stale|caught:|after stale/);
-  assert.equal(result.stdout.match(/\[ego-browser:skill-stale\]/g).length, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /\[ego-browser:skill-stale\]/);
+  assert.match(result.stderr, /Run `ego-browser skill`/);
+  assert.match(result.stderr, /createTaskSpace\(name\)/);
+  assert.match(result.stderr, /useTaskSpace\(nameOrId\)/);
+  assert.doesNotMatch(result.stderr, /before stale|caught:|after stale/);
+  assert.equal(result.stderr.match(/\[ego-browser:skill-stale\]/g).length, 1);
 });
 
 test("a permission hard stop discards business output and keeps its specific guidance", async () => {
@@ -205,10 +218,11 @@ test("a permission hard stop discards business output and keeps its specific gui
   );
 
   assert.equal(result.exitCode, 0);
-  assert.match(result.stdout, /camera access/);
-  assert.match(result.stdout, /takeOverTaskSpace\(name\)/);
-  assert.doesNotMatch(result.stdout, /before permission|after permission/);
-  assert.equal(result.stdout.match(/camera access/g).length, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /camera access/);
+  assert.match(result.stderr, /takeOverTaskSpace\(name\)/);
+  assert.doesNotMatch(result.stderr, /before permission|after permission/);
+  assert.equal(result.stderr.match(/camera access/g).length, 1);
 });
 
 test("an inactive / unassigned task space is also a hard stop", async () => {
@@ -226,9 +240,10 @@ test("an inactive / unassigned task space is also a hard stop", async () => {
   );
 
   assert.equal(result.exitCode, 0);
-  assert.match(result.stdout, /no longer assigned to the agent/);
-  assert.match(result.stdout, /claimTaskSpace\(name\)/);
-  assert.doesNotMatch(result.stdout, /swallowed|business/);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /no longer assigned to the agent/);
+  assert.match(result.stderr, /claimTaskSpace\(name\)/);
+  assert.doesNotMatch(result.stderr, /swallowed|business/);
 });
 
 test("a swallowed snapshot hard stop (rejected, not resolved) also collapses to one message", async () => {
@@ -252,12 +267,13 @@ test("a swallowed snapshot hard stop (rejected, not resolved) also collapses to 
   );
 
   assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, "");
   // The owned guidance survives once; the native wording and business logs are dropped.
-  assert.match(result.stdout, /Control of this task space is with the user/);
-  assert.match(result.stdout, /takeOverTaskSpace\(name\)/);
-  assert.doesNotMatch(result.stdout, /native wording/);
-  assert.doesNotMatch(result.stdout, /visiting|failed|ok |summary/);
-  assert.equal(result.stdout.match(/takeOverTaskSpace\(name\)/g).length, 1);
+  assert.match(result.stderr, /Control of this task space is with the user/);
+  assert.match(result.stderr, /takeOverTaskSpace\(name\)/);
+  assert.doesNotMatch(result.stderr, /native wording/);
+  assert.doesNotMatch(result.stderr, /visiting|failed|ok |summary/);
+  assert.equal(result.stderr.match(/takeOverTaskSpace\(name\)/g).length, 1);
   assert.ok(
     ego.calls >= 3,
     "every iteration should have hit the snapshot hard stop",
