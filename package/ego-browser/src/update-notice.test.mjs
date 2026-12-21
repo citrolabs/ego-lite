@@ -86,8 +86,8 @@ test("a hard stop discards a queued update notice", () => {
   `);
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /\[ego-browser:skill-stale\]/);
-  assert.doesNotMatch(result.stdout, /\[ego-browser:notice\]/);
+  assert.match(result.stderr, /\[ego-browser:skill-stale\]/);
+  assert.equal(result.stdout, "");
 });
 
 function runSdk(source) {

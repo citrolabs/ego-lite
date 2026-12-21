@@ -83,11 +83,15 @@ export async function runMain(options: RunMainOptions = {}) {
     return 2;
   }
 
-  await execute(code, stdout);
+  await execute(code, stdout, stderr);
   return 0;
 }
 
-async function execute(code: string, stdout: WritableLike) {
+async function execute(
+  code: string,
+  stdout: WritableLike,
+  stderr: WritableLike,
+) {
   resetSink();
   const ego = (globalThis as { ego?: unknown }).ego;
   // Official plugins download in a background round, never in this one.
@@ -107,7 +111,7 @@ async function execute(code: string, stdout: WritableLike) {
   try {
     fn = new AsyncFunction(...names, `"use strict";\n${code}`);
   } catch (error) {
-    flushSink(stdout, true);
+    flushSink(stdout, true, stderr);
     throw userScriptSyntaxError(code, error);
   }
   try {
@@ -117,11 +121,11 @@ async function execute(code: string, stdout: WritableLike) {
     // completion (drop the buffer, stay silent) and let it propagate. A script that
     // failed for another reason still reports where its task spaces were left.
     await finalizeRoundStatus({ thrown: true });
-    flushSink(stdout, true);
+    flushSink(stdout, true, stderr);
     throw addPageContextHint(error);
   }
   await finalizeRoundStatus();
-  flushSink(stdout, false);
+  flushSink(stdout, false, stderr);
 }
 
 function userScriptSyntaxError(code: string, original: unknown): SyntaxError {
