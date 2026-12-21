@@ -98,6 +98,9 @@ const USER_CONTROL_REASON_MESSAGES = Object.freeze({
   permission_prompt: userPromptGuidance(
     "A browser permission prompt or device chooser has appeared.",
   ),
+  proxy_auth: userPromptGuidance(
+    "A proxy sign-in prompt has appeared (the proxy needs a username and password).",
+  ),
   manual_takeover: USER_CONTROL_GUIDANCE,
 });
 
