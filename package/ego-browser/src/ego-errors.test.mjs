@@ -101,6 +101,10 @@ for (const [reason, firstLine] of [
     "permission_prompt",
     "A browser permission prompt or device chooser has appeared.",
   ],
+  [
+    "proxy_auth",
+    "A proxy sign-in prompt has appeared (the proxy needs a username and password).",
+  ],
 ]) {
   test(`the ${reason} reason names the prompt the user must handle`, () => {
     const { code, message } = resolveEgoError({
