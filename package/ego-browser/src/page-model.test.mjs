@@ -148,6 +148,7 @@ function createFixture(rootDir) {
     gate,
     pageRefs: new PageRefRegistry(),
     hostNavigationTimeouts: new Map(),
+    pageWaiters: new Map(),
     async createTab(url) {
       assert.equal(selectedSpace, 7);
       const targetId = `target-${nextTarget++}`;
@@ -7155,6 +7156,105 @@ test("Page.waitForFileChooser handles a dynamically created file input", async (
     );
     assert.deepEqual(uploadCall[2].files, ["/tmp/one.txt", "/tmp/two.txt"]);
     assert.equal(fixture.systemFileChooserOpened(), false);
+  });
+});
+
+test("separate handles of one Page share its file chooser wait", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(
+      task,
+      "https://example.test/dynamic-upload",
+    );
+    fixture.openFileChooserOnNextClick({ backendNodeId: 94 });
+
+    const chooserPromise = task.page(page.label).waitForFileChooser();
+    assert.throws(
+      () => task.page(page.label).waitForFileChooser(),
+      /already waiting for a file chooser/,
+    );
+    // A second TaskSpace handle of the same space sees the wait too.
+    await taskForRound(fixture, "round-a")
+      .page(page.label)
+      .click("#open-upload");
+    const chooser = await chooserPromise;
+    await chooser.setFiles("/tmp/shared.txt");
+
+    const prepared = fixture.calls.filter(
+      ([kind]) => kind === "prepareFileChooser",
+    );
+    assert.equal(prepared.length, 1);
+    assert.equal(prepared[0][2].cancel, false);
+  });
+});
+
+test("separate handles of one Page share its download wait", async () => {
+  await withFixture(async (fixture) => {
+    const calls = [];
+    let resolveDownload;
+    const event = new Promise((resolve) => {
+      resolveDownload = resolve;
+    });
+    let releaseReady;
+    const readyGate = new Promise((resolve) => {
+      releaseReady = resolve;
+    });
+    const artifact = {
+      url: "https://example.test/report",
+      suggestedFilename: "report.txt",
+      finished: Promise.resolve(),
+    };
+    const task = taskForRound(fixture, "round-a", {
+      prepareDownload() {
+        return {
+          async ready() {
+            await readyGate;
+            calls.push("ready");
+          },
+          event,
+          async dispose() {},
+        };
+      },
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          params.type === "mousePressed"
+        ) {
+          calls.push("click");
+        }
+        const result = await fixture.services.cdp(
+          method,
+          params,
+          sessionId,
+          timeoutMs,
+        );
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          params.type === "mouseReleased"
+        ) {
+          resolveDownload(artifact);
+        }
+        return result;
+      },
+    });
+    const source = await openTestPage(task, "https://example.test/source");
+
+    const downloadPromise = task
+      .page(source.label)
+      .waitForEvent("download", { timeout: 1_000 });
+    await assert.rejects(
+      async () => task.page(source.label).waitForEvent("download"),
+      /already has an active download wait/,
+    );
+    const clicked = task.page(source.label).click("#download");
+    setTimeout(releaseReady, 20);
+    await clicked;
+    const download = await downloadPromise;
+
+    assert.equal(download.url(), "https://example.test/report");
+    // The click waits until the download wait is armed.
+    assert.equal(calls[0], "ready");
+    assert(calls.includes("click"));
   });
 });
 
