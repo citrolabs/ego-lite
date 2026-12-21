@@ -7158,6 +7158,88 @@ test("Page.waitForFileChooser handles a dynamically created file input", async (
   });
 });
 
+test("a file chooser wait is seen by another handle to the same Page", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const { label } = await openTestPage(
+      task,
+      "https://example.test/dynamic-upload",
+    );
+    fixture.openFileChooserOnNextClick({ backendNodeId: 94 });
+
+    const [chooser] = await Promise.all([
+      task.page(label).waitForFileChooser(),
+      task.page(label).click("#open-upload"),
+    ]);
+    await chooser.setFiles("/tmp/one.txt");
+
+    // The click must not add its own cancelling guard next to the wait.
+    assert.deepEqual(
+      fixture.calls
+        .filter(([kind]) => kind === "prepareFileChooser")
+        .map(([, , options]) => options.cancel),
+      [false],
+    );
+    assert.throws(() => {
+      void task.page(label).waitForFileChooser();
+      void task.page(label).waitForFileChooser();
+    }, /already waiting for a file chooser/);
+  });
+});
+
+test("a download wait is seen by another handle to the same Page", async () => {
+  await withFixture(async (fixture) => {
+    let resolveDownload;
+    const event = new Promise((resolve) => {
+      resolveDownload = resolve;
+    });
+    const calls = [];
+    const artifact = {
+      url: "https://example.test/report",
+      suggestedFilename: "report.txt",
+      finished: Promise.resolve(),
+    };
+    const task = taskForRound(fixture, "round-a", {
+      prepareDownload() {
+        return {
+          async ready() {
+            calls.push("ready");
+          },
+          event,
+          async dispose() {},
+        };
+      },
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (method === "Input.dispatchMouseEvent") calls.push(params.type);
+        const result = await fixture.services.cdp(
+          method,
+          params,
+          sessionId,
+          timeoutMs,
+        );
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          params.type === "mouseReleased"
+        ) {
+          resolveDownload(artifact);
+        }
+        return result;
+      },
+    });
+    const { label } = await openTestPage(task, "https://example.test/source");
+
+    const [download] = await Promise.all([
+      task.page(label).waitForEvent("download", { timeout: 1_000 }),
+      task.page(label).click("#download"),
+    ]);
+
+    assert.equal(download.url(), "https://example.test/report");
+    // Armed by the wait, then applied again by the click before its input.
+    assert.deepEqual(calls.slice(0, 2), ["ready", "ready"]);
+    assert.ok(calls.includes("mousePressed"));
+  });
+});
+
 test("FileChooser.setFiles returns a dialog opened by the upload", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
