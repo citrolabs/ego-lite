@@ -1175,6 +1175,8 @@ class TaskSpace {
   /** Labels requested through the legacy adopt(page, { as }) in this process. */
   readonly #legacyLabels = new Map<string, string>();
   #stopBrowserEvents?: () => void;
+  /** Popup adoptions started by Target.targetCreated, in event order. */
+  #popupDiscovery: Promise<void> = Promise.resolve();
   #backgroundDiscoveryInitialized = false;
   #finished = false;
 
@@ -1959,24 +1961,34 @@ class TaskSpace {
       return;
     }
 
-    void this.#services.gate
-      .withSpace(
-        this.id,
-        async () => {
-          const before = await this.#services.ledger.read(this.id);
-          const tabs = await this.#services.listTabs();
-          const tab = tabs.find(
-            (candidate) => candidate.targetId === info.targetId,
-          );
-          if (!tab) return;
-          await this.#adoptDiscoveredChildPage(before, {
-            ...tab,
-            openerId: info.openerId,
-            url: tab.url || info.url,
-          });
-        },
-        SHARED,
-      )
+    // Target.targetCreated is broadcast for every space. Entering the space
+    // gate selects this space, and a change of the selected space drops every
+    // CDP session, so a popup in another space must be ruled out before the
+    // gate: only a popup whose opener is one of this space's Pages goes on.
+    // The chain keeps events in order, so a popup opened by a popup that is
+    // still being adopted finds its opener in the ledger.
+    this.#popupDiscovery = this.#popupDiscovery
+      .then(async () => {
+        const known = await this.#services.ledger.read(this.id);
+        if (!labelForTarget(known, info.openerId)) return;
+        await this.#services.gate.withSpace(
+          this.id,
+          async () => {
+            const before = await this.#services.ledger.read(this.id);
+            const tabs = await this.#services.listTabs();
+            const tab = tabs.find(
+              (candidate) => candidate.targetId === info.targetId,
+            );
+            if (!tab) return;
+            await this.#adoptDiscoveredChildPage(before, {
+              ...tab,
+              openerId: info.openerId,
+              url: tab.url || info.url,
+            });
+          },
+          SHARED,
+        );
+      })
       .catch(() => {
         // The next task.tabs() reconciliation remains the fallback.
       });

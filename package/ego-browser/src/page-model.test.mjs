@@ -1250,6 +1250,55 @@ test("background target discovery adopts a delayed popup and reports its opener"
   });
 });
 
+test("a popup opened in another task space does not take the space gate", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const gated = [];
+    const gate = fixture.services.gate;
+    const task = taskForRound(fixture, "round-a", {
+      ledger,
+      gate: {
+        withPage: gate.withPage.bind(gate),
+        withSpace(spaceId, operation, mode) {
+          gated.push(spaceId);
+          return gate.withSpace(spaceId, operation, mode);
+        },
+      },
+    });
+    await initializeTaskSpaceHandle(task);
+    const source = await openTestPage(task, "https://example.test/source");
+    fixture.addExternalTab("target-own", "https://example.test/own", {
+      openerId: source.targetId,
+    });
+    gated.length = 0;
+
+    // Target.targetCreated reaches every TaskSpace. Entering the gate for a
+    // popup of another space would select this space and drop that space's
+    // CDP sessions (an armed file chooser, for one).
+    fixture.emitBrowserEvent("Target.targetCreated", {
+      targetInfo: {
+        targetId: "target-other-popup",
+        type: "page",
+        url: "https://example.test/other-popup",
+        openerId: "target-other-opener",
+      },
+    });
+    // Discovery handles events in order: once this space's own popup is
+    // adopted, the other space's event has been handled as well.
+    fixture.emitBrowserEvent("Target.targetCreated", {
+      targetInfo: {
+        targetId: "target-own",
+        type: "page",
+        url: "https://example.test/own",
+        openerId: source.targetId,
+      },
+    });
+    await waitForLedgerTarget(ledger, 7, "target-own");
+
+    assert.deepEqual(gated, [7]);
+  });
+});
+
 test("using a delayed popup suppresses its notice before round output", async () => {
   await withFixture(async (fixture) => {
     resetPageNotices();
