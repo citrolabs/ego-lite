@@ -536,6 +536,7 @@ type PageModelServices = {
    */
   taskSpaceOwnership?(spaceId: number): Promise<string | null | undefined>;
   handOffTaskSpace(): Promise<void>;
+  showTaskSpace(spaceId: number): Promise<void>;
   completeTaskSpace(): Promise<void>;
   closeTaskSpace(): Promise<void>;
   cdp(
@@ -1017,6 +1018,16 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     }
     await invokeEgo("task.handOff", () => ego.handOffTaskSpace());
   },
+  async showTaskSpace(spaceId) {
+    const ego = browserEgo();
+    if (typeof ego.showTaskSpace !== "function") {
+      // The binding and getFeatures().showTaskSpace arrive in the same build.
+      throw new Error(
+        "task.show is not supported by this ego lite version. Ask the user to update ego lite, or to open the space from the Spaces overview.",
+      );
+    }
+    await invokeEgo("task.show", () => ego.showTaskSpace(spaceId));
+  },
   async completeTaskSpace() {
     const ego = browserEgo();
     if (typeof ego.completeTaskSpace !== "function") {
@@ -1450,6 +1461,16 @@ class TaskSpace {
         throw error;
       }
     });
+  }
+
+  /**
+   * Bring this space's window to the front so the user can see it. Control
+   * stays with the Agent. Creating a space and handOff() leave it in the
+   * background, so call this only when the user asks to see the space.
+   */
+  async show(): Promise<void> {
+    this[touchRoundToken]();
+    await this.#services.showTaskSpace(this.spaceId);
   }
 
   /** Finish the task with an explicit managed-Page retention policy. */
