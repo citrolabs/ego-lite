@@ -70,6 +70,7 @@ import {
 import { pageApiAlignmentCase } from "./page-api-alignment.mjs";
 import { pageActionabilityCase } from "./page-actionability.mjs";
 import { pageFillCodeEditorCase } from "./page-fill-code-editor.mjs";
+import { pageFillDirectInputsCase } from "./page-fill-direct-inputs.mjs";
 import { pageEvaluateTimeoutCase } from "./page-evaluate-timeout.mjs";
 import {
   pagePendingNavigationCase,
@@ -292,6 +293,10 @@ export const e2eCases = [
   { name: "Page API alignment", body: pageApiAlignmentCase },
   { name: "Page actionability", body: pageActionabilityCase },
   { name: "Page fill into a code editor", body: pageFillCodeEditorCase },
+  {
+    name: "Page fill into date, range and color inputs",
+    body: pageFillDirectInputsCase,
+  },
   {
     name: "Page evaluate timeout recovery",
     body: pageEvaluateTimeoutCase,
