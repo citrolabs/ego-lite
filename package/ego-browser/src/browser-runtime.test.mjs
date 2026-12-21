@@ -44,6 +44,46 @@ test("browserCdp exposes a typed transport timeout", async () => {
   }
 });
 
+test("a CDP error reply keeps the browser's message and carries method, code and data", async () => {
+  const previous = globalThis.ego;
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      queueMicrotask(() => {
+        runtime.onCDPMessage(
+          JSON.stringify({
+            id: request.id,
+            error: {
+              code: -32602,
+              message: "Invalid parameters",
+              data: "Failed to deserialize params.bounds",
+            },
+          }),
+        );
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    invalidateSession();
+    await assert.rejects(
+      () => browserCdp("Browser.setWindowBounds", { windowId: 1 }),
+      (error) => {
+        // Unchanged: the SDK's own recovery matches on the browser's text.
+        assert.equal(error.message, "Invalid parameters");
+        assert.equal(error.method, "Browser.setWindowBounds");
+        assert.equal(error.code, -32602);
+        assert.equal(error.data, "Failed to deserialize params.bounds");
+        return true;
+      },
+    );
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
 test("frame sessions follow one Page target and are invalidated with it", async () => {
   const previous = globalThis.ego;
   const attachCounts = new Map();

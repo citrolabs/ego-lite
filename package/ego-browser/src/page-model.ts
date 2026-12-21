@@ -19,6 +19,7 @@ import {
   isCdpRequestTimeoutError,
   isPageUnresponsiveError,
   PageUnresponsiveError,
+  describeCdpReplyError,
   isBrowserRuntime,
   isExecutionContextLostError,
   isFrameLifecycleError,
@@ -1668,7 +1669,11 @@ class TaskSpace {
       );
     }
     return this.#sharedSpace(() =>
-      this.#services.cdp(method, params, undefined, options.timeout),
+      this.#services
+        .cdp(method, params, undefined, options.timeout)
+        .catch((error) => {
+          throw describeCdpReplyError(error);
+        }),
     );
   }
 
@@ -2898,6 +2903,8 @@ class Page {
             sessionId,
             options.timeout,
           );
+        } catch (error) {
+          throw describeCdpReplyError(error);
         } finally {
           // Raw CDP can navigate or mutate the document, so existing refs are no
           // longer safe even when the command looked observational.
