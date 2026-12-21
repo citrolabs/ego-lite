@@ -502,14 +502,15 @@ For exact signatures and less common options, call `help()` or
 
 When the user explicitly asks you to use ego-browser, run a real browser command
 first; look into installation or CLI problems only after it fails. For
-installation or connection problems, read `references/install.md` in the
-ego-browser Skill directory and follow the instructions for your operating
-system.
+installation problems, read `references/install.md` in the ego-browser Skill
+directory and follow the instructions for your operating system.
 
-- **The sandbox rejects heredoc.** Use `ego-browser nodejs -e '<code>'` instead.
-  Wrap the code in single quotes and use double quotes for JavaScript strings;
-  if the code itself contains single quotes, escape them the way your shell
-  requires.
+- **`ego-browser nodejs` fails to start or connect to ego lite, a sandbox or permission error blocks it, or the user asks about ego-browser MCP.**
+  `ego-browser nodejs` normally starts ego lite automatically, so
+  `Failed to start ego lite`, `Failed to connect`, or any sandbox, permission,
+  or script-input error means the CLI is blocked — read `references/mcp.md` in
+  the ego-browser Skill directory instead of asking the user to open ego lite
+  first, and when the user asks to enable or check ego-browser MCP.
 - **The script cannot read environment variables.** It does not inherit the
   shell's environment variables; write each input into the script instead of
   reading `process.env`. The script is an ES module; load built-in modules with

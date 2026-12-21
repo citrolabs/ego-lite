@@ -25,6 +25,11 @@ and read the rest.
 
 ## References
 
+- [ego-browser MCP](references/mcp.md) — read when `ego-browser nodejs` fails
+  to start or connect to ego lite (for example `Failed to start ego lite` or
+  `Failed to connect`), when a sandbox or permission error blocks
+  `ego-browser nodejs` or passing a script to it, or when the user asks to
+  enable or check ego-browser MCP.
 - [Install or upgrade ego lite](references/install.md) — read when
   `ego-browser` is not found, or `skill` is an unknown command. It links to
   the steps for your operating system:
