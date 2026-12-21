@@ -460,10 +460,10 @@ test("Playwright has-text and text-is pseudos keep their matching semantics", as
     "loc=css:button:text-is('Save')",
   );
 
-  assert.match(expressions[0], /selector: "button"/);
-  assert.match(expressions[0], /mode: "substring"/);
+  assert.match(expressions[0], /"css":"button"/);
+  assert.match(expressions[0], /"mode":"substring"/);
   assert.match(expressions[0], /toLowerCase\(\)\.includes/);
-  assert.match(expressions[1], /mode: "exact"/);
+  assert.match(expressions[1], /"mode":"exact"/);
   assert.match(expressions[1], /immediate\.some/);
 });
 
@@ -489,7 +489,7 @@ test("Playwright text pseudos strictly decode quoted CSS strings", async () => {
 test("Playwright text pseudos decode CSS hex escapes and their terminator", async () => {
   const cdp = new FakeCDP(async (method, params) => {
     if (method === "Runtime.evaluate") {
-      assert.match(params.expression, /text: "AB"/);
+      assert.match(params.expression, /"text":"AB"/);
       return { result: { value: { x: 10, y: 12 } } };
     }
     return {};
@@ -585,6 +585,53 @@ test("Playwright text filters compose with nth=-1 and quoted parentheses", async
   assert.deepEqual(point, { x: 19, y: 23, sessionId: undefined });
 });
 
+test("a text pseudo filters the compound it is written on, anywhere in the selector", async () => {
+  const expressions = [];
+  const cdp = new FakeCDP(async (method, params) => {
+    if (method === "Runtime.evaluate") {
+      expressions.push(params.expression);
+      return { result: { value: { x: 21, y: 25 } } };
+    }
+    return {};
+  });
+
+  for (const selector of [
+    "loc=css:section:has-text('弹窗区') button >> nth=0",
+    "css=section:has-text('弹窗区') button >> nth=0",
+    'tr:has-text("Alice"):not(.archived)>td + td ~ td button.primary:text-is("Edit")',
+    String.raw`.w-1\/2:has-text("a,b") [data-x="] > :has-text("] a`,
+  ]) {
+    await resolveElementCenter(cdp, undefined, new RefMap(), selector);
+  }
+
+  for (const expression of expressions.slice(0, 2)) {
+    assert.match(expression, /__egoQueryAllOpenShadow\("section button"\)/);
+    assert.ok(
+      expression.includes(
+        'compounds: [{"css":"section","texts":[{"mode":"substring","text":"弹窗区"}]},{"css":"button","texts":[]}]',
+      ),
+    );
+    assert.ok(expression.includes('combinators: [" "]'));
+    assert.match(expression, /const index = 0 === -1/);
+  }
+  assert.ok(
+    expressions[2].includes(
+      '__egoQueryAllOpenShadow("tr:not(.archived) > td + td ~ td button.primary")',
+    ),
+  );
+  assert.ok(
+    expressions[2].includes(
+      'compounds: [{"css":"tr:not(.archived)","texts":[{"mode":"substring","text":"Alice"}]},{"css":"td","texts":[]},{"css":"td","texts":[]},{"css":"td","texts":[]},{"css":"button.primary","texts":[{"mode":"exact","text":"Edit"}]}]',
+    ),
+  );
+  assert.ok(expressions[2].includes('combinators: [">","+","~"," "]'));
+  assert.ok(
+    expressions[3].includes(
+      String.raw`compounds: [{"css":".w-1\\/2","texts":[{"mode":"substring","text":"a,b"}]},{"css":"[data-x=\"] > :has-text(\"]","texts":[]},{"css":"a","texts":[]}]`,
+    ),
+  );
+});
+
 test("unsupported Playwright selector combinations fail before CDP", async () => {
   const cdp = new FakeCDP(async () => {
     throw new Error("unsupported selector syntax must not reach CDP");
@@ -595,6 +642,11 @@ test("unsupported Playwright selector combinations fail before CDP", async () =>
     'button:has-text("a" "b")',
     'button, a:has-text("Docs")',
     'loc=css:button:not(:has-text("Save"))',
+    'tr:has-text("Alice") button:is(:text-is("Edit"))',
+    ':has-text("Save")',
+    'section :has-text("Save")',
+    '> button:has-text("Save")',
+    'section:has-text("Save") >',
     ".row >> visible=true",
   ]) {
     await assert.rejects(

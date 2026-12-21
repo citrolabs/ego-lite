@@ -67,6 +67,21 @@ export function pageSelectorCompatibilityCase() {
         document.documentElement.dataset.hrefNthClicked = "true";
       });
 
+      const scopedSections = ["Alice", "Bob"].map((owner) => {
+        const section = document.createElement("section");
+        section.className = "text-scope";
+        const heading = document.createElement("h2");
+        heading.textContent = owner;
+        const button = document.createElement("button");
+        button.textContent = "Edit";
+        button.addEventListener("click", () => {
+          document.documentElement.dataset.scopedClicked = owner;
+        });
+        section.append(heading, button);
+        return section;
+      });
+      document.querySelector("main").append(...scopedSections);
+
       document
         .querySelector("main")
         .prepend(
@@ -134,6 +149,32 @@ export function pageSelectorCompatibilityCase() {
       await page.evaluate("document.documentElement.dataset.emptyTextClicked"),
       "true",
       ":text-is matches a candidate with no immediate text"
+    );
+
+    await page.click('section.text-scope:has-text("bob") button');
+    assertEqual(
+      await page.evaluate("document.documentElement.dataset.scopedClicked"),
+      "Bob",
+      ":has-text on an ancestor scopes the descendant that is clicked"
+    );
+
+    await page.click("loc=css:section.text-scope:has-text('Edit') button >> nth=0");
+    assertEqual(
+      await page.evaluate("document.documentElement.dataset.scopedClicked"),
+      "Alice",
+      "loc=css: accepts a mid-selector :has-text with a terminal nth"
+    );
+
+    await page.click('.text-scope > h2:text-is("Bob") + button:has-text("Edit")');
+    assertEqual(
+      await page.evaluate("document.documentElement.dataset.scopedClicked"),
+      "Bob",
+      "text pseudos compose across child and sibling combinators"
+    );
+
+    await assertRejectsAny(
+      () => page.click('section.text-scope:has-text("Carol") button', { timeout: 500 }),
+      "a text scope that matches no ancestor matches nothing"
     );
 
     await assertRejects(

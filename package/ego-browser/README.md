@@ -83,8 +83,9 @@ existing scripts.
   when the top document has no match usable for that action, then require one
   usable frame match.
 - The selector parser supports the documented Ego forms plus a narrow
-  Playwright-compatible subset: `css=`, terminal `:has-text()`, `:text-is()`,
-  `>> nth=N` after CSS/text/href selectors (`N >= 0` or `-1`), and role
+  Playwright-compatible subset: `css=`, `:has-text()` and `:text-is()` on any
+  compound of a CSS selector (not inside `:not()` / `:is()`, not in a selector
+  list), `>> nth=N` after CSS/text/href selectors (`N >= 0` or `-1`), and role
   `name*=` matching.
 - Clicks require an enabled element and a real hit target. Hover and drag keep
   the hit-target requirement but may address disabled elements. DOM-backed

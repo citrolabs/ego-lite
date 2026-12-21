@@ -584,8 +584,10 @@ const userPage = task.userPage();
 - **Text matching differs from what you expect.** Unquoted `text=...` normalizes
   whitespace, ignores case, and matches substrings; `text="Save changes"` is
   case-sensitive and exact.
-- **Only part of Playwright's selector syntax works.** Supported: `css=...`; a
-  trailing `:has-text("...")` or `:text-is("...")`; `>> nth=N` after a role,
+- **Only part of Playwright's selector syntax works.** Supported: `css=...`;
+  `:has-text("...")` and `:text-is("...")` in a CSS selector
+  (`tr:has-text("Alice") button`), but not inside `:not()` or `:is()` or in a
+  comma list; `>> nth=N` after a role,
   CSS, text, or href selector (`N` is `-1` or a non-negative integer); and
   `loc=role:<role>` (with optional `[name="..."]` or `[name*="..."]`, which
   matches part of the accessible name). No other Playwright selector syntax is
