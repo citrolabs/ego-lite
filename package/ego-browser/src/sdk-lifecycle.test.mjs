@@ -175,3 +175,65 @@ test("the embedded SDK removes owned download files when the process exits witho
     rmSync(outputDir, { recursive: true, force: true });
   }
 });
+
+test("the embedded SDK provides require() alongside top-level await", () => {
+  const sdkUrl = new URL("../dist/src/index.js", import.meta.url).href;
+  const script = `
+    globalThis.ego = {};
+    await import(${JSON.stringify(sdkUrl)});
+    const fs = require("node:fs");
+    const path = require("path");
+    await Promise.resolve();
+    if (typeof fs.readFileSync !== "function" || typeof path.join !== "function") {
+      throw new Error("require() did not load built-in modules");
+    }
+    process.stderr.write("require ok");
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "--eval", script],
+    { encoding: "utf8" },
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /require ok/);
+});
+
+test("installEgoSdk installs require() without overwriting a host-provided require", async () => {
+  const { installEgoSdk } = await import("../dist/src/index.js");
+  const targetWithoutRequire = {};
+  installEgoSdk(targetWithoutRequire, { cliLog: () => {} });
+  assert.equal(typeof targetWithoutRequire.require, "function");
+  assert.equal(
+    typeof targetWithoutRequire.require("node:fs").readFileSync,
+    "function",
+  );
+
+  const hostRequire = () => "from-host";
+  const targetWithRequire = { require: hostRequire };
+  installEgoSdk(targetWithRequire, { cliLog: () => {} });
+  assert.equal(targetWithRequire.require, hostRequire);
+});
+
+test("standalone runMain supports require() alongside top-level await", async () => {
+  const { runMain } = await import("../dist/src/run.js");
+  let output = "";
+  let errorOutput = "";
+  await runMain({
+    argv: [],
+    stdinText:
+      'const fs = require("fs"); await Promise.resolve(); console.log(typeof fs.readFileSync);',
+    stdout: {
+      write(chunk) {
+        output += chunk;
+      },
+    },
+    stderr: {
+      write(chunk) {
+        errorOutput += chunk;
+      },
+    },
+  });
+  assert.equal(errorOutput, "");
+  assert.match(output, /^function\b/m);
+});

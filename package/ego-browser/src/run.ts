@@ -1,8 +1,11 @@
+import { createRequire } from "node:module";
+import { join } from "node:path";
 import {
   stdin as processStdin,
   stdout as processStdout,
   stderr as processStderr,
 } from "node:process";
+import { pathToFileURL } from "node:url";
 import { parse } from "acorn";
 
 import { formatCliLogValue } from "./format.js";
@@ -173,6 +176,15 @@ export async function executionContext() {
   };
   // A lexical parameter shadows Node's global console without mutating it.
   context.console = createRoundConsole();
+  if (!Object.hasOwn(context, "require")) {
+    try {
+      context.require = createRequire(
+        pathToFileURL(join(process.cwd(), "__ego_script__.cjs")),
+      );
+    } catch {
+      context.require = createRequire(import.meta.url);
+    }
+  }
   return context;
 }
 
