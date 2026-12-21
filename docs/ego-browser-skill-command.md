@@ -56,9 +56,10 @@ Ship `dist/out/` as one unit inside the app, keeping `ego-browser/` next to
    Git Bash, PowerShell, and cmd.
 3. Write it to stdout unchanged and exit 0. The build already adds the first
    line (`[ego-browser:skill] ego-browser usage guide v<version> (<platform>)`,
-   without the parenthesis in the all-platform `SKILL.md`) and the last line
-   (`[ego-browser:skill] end of guide v<version>`); do not add or parse
-   anything else.
+   without the parenthesis in the all-platform `SKILL.md`), a mid-guide marker
+   (`[ego-browser:skill] mid-guide`) near the middle outside code fences, and
+   the last line (`[ego-browser:skill] end of guide v<version>`); do not add or
+   parse anything else.
 4. When the SDK is not the bundled one, print one extra line before the guide so
    developers notice the override:
 

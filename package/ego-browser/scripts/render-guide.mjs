@@ -14,6 +14,8 @@
 
 export const guidePlatforms = ["macos", "windows"];
 
+export const midGuideMarker = "[ego-browser:skill] mid-guide";
+
 // Claude Code keeps 30,000 characters of command output; leave headroom.
 export const maxGuideLength = 25_000;
 
@@ -31,10 +33,13 @@ export function renderGuide(source, { platform = null, name = "guide" } = {}) {
     throw new Error(`${name} needs frontmatter with a version`);
   }
   const label = platform ? `v${version} (${platform})` : `v${version}`;
+  const body = insertMidGuideMarker(
+    compactTables(unwrapProse(selectPlatform(match[2], platform, name).trim())),
+  );
   const guide = [
     `[ego-browser:skill] ego-browser usage guide ${label}`,
     "",
-    compactTables(unwrapProse(selectPlatform(match[2], platform, name).trim())),
+    body,
     "",
     `[ego-browser:skill] end of guide v${version}`,
     "",
@@ -110,6 +115,33 @@ export function unwrapProse(markdown) {
     }
     if (fence) inFence = !inFence;
   }
+  return lines.join("\n");
+}
+
+// Insert a mid-guide marker at the blank line outside code fences closest to
+// the middle, so middle-truncating harnesses cannot keep head and tail intact.
+export function insertMidGuideMarker(markdown) {
+  const lines = markdown.split("\n");
+  const targetOffset = markdown.length / 2;
+  let inFence = false;
+  let offset = 0;
+  let bestIndex = -1;
+  let bestDistance = Infinity;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+    } else if (!inFence && line === "") {
+      const distance = Math.abs(offset - targetOffset);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestIndex = i;
+      }
+    }
+    offset += line.length + 1;
+  }
+  if (bestIndex === -1) return markdown;
+  lines.splice(bestIndex, 1, "", midGuideMarker, "");
   return lines.join("\n");
 }
 

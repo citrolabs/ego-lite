@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   guidePlatforms,
+  midGuideMarker,
   renderGuide,
   selectPlatform,
 } from "../scripts/render-guide.mjs";
@@ -26,6 +27,8 @@ const words = (markdown) =>
     .filter(Boolean);
 
 const platformMarker = /^\s*<!--\s*\/?platform\b.*-->\s*$/gm;
+const stripMidGuideMarker = (markdown) =>
+  markdown.replace(`\n\n${midGuideMarker}\n\n`, "\n\n");
 
 test("the bundled usage guide is the unwrapped source guide between version and end markers", async () => {
   const bundled = await readFile(join(outDir, "ego-browser/SKILL.md"), "utf8");
@@ -48,12 +51,25 @@ test("the bundled usage guide is the unwrapped source guide between version and 
     .replace(platformMarker, "")
     .trim();
   const bundledBody = lines.slice(2, -2).join("\n");
-  assert.deepEqual(words(bundledBody), words(body));
+  assert.deepEqual(words(stripMidGuideMarker(bundledBody)), words(body));
   assert.deepEqual(codeFences(bundledBody), codeFences(body));
   assert.ok(bundledBody.split("\n").length < body.split("\n").length);
   assert.ok(!/^ {2,}\S/m.test(bundledBody.replace(/^```[\s\S]*?^```$/gm, "")));
   assert.ok(!/<!--/.test(bundled));
   assert.ok(bundled.length <= 25_000);
+  const midMatches = bundled.match(/^\[ego-browser:skill\] mid-guide$/gm) ?? [];
+  assert.equal(midMatches.length, 1);
+  const midOffset = bundled.indexOf("[ego-browser:skill] mid-guide");
+  assert.ok(
+    midOffset >= bundled.length * 0.35 && midOffset <= bundled.length * 0.65,
+    `mid-guide marker offset ${midOffset} out of 35%–65% range of ${bundled.length}`,
+  );
+  assert.ok(
+    !(codeFences(bundled) ?? []).some((fence) =>
+      fence.includes("[ego-browser:skill] mid-guide"),
+    ),
+    "mid-guide marker must sit outside code fences",
+  );
 });
 
 test("the guide hands login, verification and manual steps back to the user", async () => {
@@ -105,10 +121,23 @@ test("each platform guide keeps only its own passages", async () => {
     assert.equal(lines.at(-1), `[ego-browser:skill] end of guide v${version}`);
     assert.ok(!/<!--/.test(guide));
     assert.ok(guide.length <= 25_000);
+    const midMatches = guide.match(/^\[ego-browser:skill\] mid-guide$/gm) ?? [];
+    assert.equal(midMatches.length, 1);
+    const midOffset = guide.indexOf("[ego-browser:skill] mid-guide");
+    assert.ok(
+      midOffset >= guide.length * 0.35 && midOffset <= guide.length * 0.65,
+      `${platform} mid-guide marker offset ${midOffset} out of 35%–65% range of ${guide.length}`,
+    );
+    assert.ok(
+      !(codeFences(guide) ?? []).some((fence) =>
+        fence.includes("[ego-browser:skill] mid-guide"),
+      ),
+      `${platform} mid-guide marker must sit outside code fences`,
+    );
     // The platform guide is the source with the other platforms' blocks removed.
     const expected = selectPlatform(sourceBody, platform).trim();
     const bundledBody = lines.slice(2, -2).join("\n");
-    assert.deepEqual(words(bundledBody), words(expected));
+    assert.deepEqual(words(stripMidGuideMarker(bundledBody)), words(expected));
     assert.deepEqual(codeFences(bundledBody), codeFences(expected));
     assert.ok(words(bundledBody).length <= words(all).length);
     guides[platform] = guide;
@@ -139,7 +168,9 @@ test("renderGuide drops table column padding outside code fences", () => {
     "```",
     "",
   ].join("\n");
-  const body = renderGuide(source).trim().split("\n").slice(2, -2).join("\n");
+  const body = stripMidGuideMarker(
+    renderGuide(source).trim().split("\n").slice(2, -2).join("\n"),
+  );
   assert.equal(
     body,
     `| Form | Use |\n| --- | --- |\n| \`@21\` | Ref |\n\n\`\`\`text\n${table}\n\`\`\``,
@@ -166,11 +197,13 @@ test("renderGuide selects platform blocks and strips the markers", () => {
     "",
   ].join("\n");
   const body = (platform) =>
-    renderGuide(source, { platform })
-      .trim()
-      .split("\n")
-      .slice(2, -2)
-      .join("\n");
+    stripMidGuideMarker(
+      renderGuide(source, { platform })
+        .trim()
+        .split("\n")
+        .slice(2, -2)
+        .join("\n"),
+    );
   assert.equal(
     body("windows"),
     "Shared start. Windows only, same paragraph.\n\nBoth.",
@@ -247,7 +280,10 @@ test("the entry Skill defers usage to ego-browser skill", async () => {
   );
   assert.match(entry, /^\s+bootstrap: "true"$/m);
   assert.match(entry, /^ego-browser skill$/m);
+  assert.match(entry, /\[ego-browser:skill\] mid-guide/);
   assert.match(entry, /\[ego-browser:skill\] end of guide/);
+  assert.match(entry, /truncation notice/i);
+  assert.doesNotMatch(entry, /ego-browser skill\s*>/);
   assert.match(entry, /references\/install\.md/);
   assert.match(entry, /references\/install-macos\.md/);
   assert.match(entry, /references\/install-windows\.md/);

@@ -19,9 +19,11 @@ and follow its output. It prints the usage guide that matches the installed
 ego lite version. Run it again after `ego-browser upgrade`, after the
 conversation is summarized or compacted, or when any output says to.
 
-Read the output directly; it ends with `[ego-browser:skill] end of guide`. Only
-if that line is missing was the output truncated — then save it to a temp file
-and read the rest.
+Read the output directly; it contains `[ego-browser:skill] mid-guide` near the
+middle and ends with `[ego-browser:skill] end of guide`. Only if either marker
+is missing, or the tool output shows a truncation notice, was the output
+truncated — then read the saved full output file if provided, or save the
+output to a temp file and read the missing parts.
 
 ## References
 
