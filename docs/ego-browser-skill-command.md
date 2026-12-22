@@ -27,7 +27,8 @@ dist/out/
 ├── ego-browser/
 │   ├── SKILL.md                 all-platform usage guide (fallback)
 │   ├── SKILL.macos.md           usage guide printed by `ego-browser skill` on macOS
-│   └── SKILL.windows.md         usage guide printed by `ego-browser skill` on Windows
+│   ├── SKILL.windows.md         usage guide printed by `ego-browser skill` on Windows
+│   └── SKILL.linux.md           usage guide printed by `ego-browser skill` on Linux
 └── agent-skills/
     └── ego-browser/             entry Skill to install into ~/.agents/skills/ego-browser
         ├── SKILL.md
@@ -49,9 +50,12 @@ Ship `dist/out/` as one unit inside the app, keeping `ego-browser/` next to
    different builds.
 2. Pick the guide for the operating system the launcher runs on, from the
    directory that contains the resolved `index.js`: `ego-browser/SKILL.macos.md`
-   on macOS, `ego-browser/SKILL.windows.md` on Windows. When that file does not
-   exist (an older SDK passed through `--sdk-path`, or a platform without its
-   own guide, such as Linux), read `ego-browser/SKILL.md` instead. Choose by
+   on macOS, `ego-browser/SKILL.windows.md` on Windows,
+   `ego-browser/SKILL.linux.md` on Linux. This applies to the guide compiled
+   into the launcher as well. When that file does not exist (an older SDK
+   passed through `--sdk-path`; the Linux guide was added after the other
+   two), read
+   `ego-browser/SKILL.md` instead. Choose by
    operating system, not by the parent shell: the Windows guide already covers
    Git Bash, PowerShell, and cmd.
 3. Write it to stdout unchanged and exit 0. The build already adds the first
@@ -99,10 +103,10 @@ upgrades only replace the bundled payload.
 ## Acceptance checks
 
 - [ ] `ego-browser skill` output is byte-identical to the bundled
-      `ego-browser/SKILL.macos.md` on macOS and `ego-browser/SKILL.windows.md`
-      on Windows, starts with the version line naming that platform, and ends
+      `ego-browser/SKILL.macos.md` on macOS, `ego-browser/SKILL.windows.md` on
+      Windows and `ego-browser/SKILL.linux.md` on Linux, starts with the version line naming that platform, and ends
       with `[ego-browser:skill] end of guide v<version>`.
-- [ ] On macOS the printed guide has no `### PowerShell` section; on Windows it
+- [ ] On macOS and Linux the printed guide has no `### PowerShell` section; on Windows it
       has both the `### Bash, Zsh, Git Bash` and `### PowerShell` sections.
 - [ ] With an SDK directory that only contains `ego-browser/SKILL.md`, the
       command prints that file.

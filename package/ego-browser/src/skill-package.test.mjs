@@ -34,6 +34,7 @@ test("the bundled usage guide is the unwrapped source guide between version and 
   const lines = bundled.trimEnd().split("\n");
 
   assert.deepEqual((await readdir(join(outDir, "ego-browser"))).sort(), [
+    "SKILL.linux.md",
     "SKILL.macos.md",
     "SKILL.md",
     "SKILL.windows.md",
@@ -123,6 +124,16 @@ test("each platform guide keeps only its own passages", async () => {
     /PowerShell|### cmd|Get-Content|forward slashes/,
   );
   assert.ok(guides.macos.length < guides.windows.length);
+  // Linux runs the same shells as macOS, so only the first line differs.
+  assert.match(guides.linux, /^ego-browser nodejs <<'EOF'$/m);
+  assert.doesNotMatch(
+    guides.linux,
+    /PowerShell|### cmd|Get-Content|forward slashes/,
+  );
+  assert.equal(
+    guides.linux.split("\n").slice(1).join("\n"),
+    guides.macos.split("\n").slice(1).join("\n"),
+  );
 });
 
 test("renderGuide drops table column padding outside code fences", () => {
@@ -164,6 +175,10 @@ test("renderGuide selects platform blocks and strips the markers", () => {
     "Both.",
     "<!-- /platform -->",
     "",
+    "<!-- platform: macos, linux -->",
+    "Unix.",
+    "<!-- /platform -->",
+    "",
   ].join("\n");
   const body = (platform) =>
     renderGuide(source, { platform })
@@ -175,10 +190,14 @@ test("renderGuide selects platform blocks and strips the markers", () => {
     body("windows"),
     "Shared start. Windows only, same paragraph.\n\nBoth.",
   );
-  assert.equal(body("macos"), "Shared start.\n\n## macOS heading\n\nBoth.");
+  assert.equal(
+    body("macos"),
+    "Shared start.\n\n## macOS heading\n\nBoth.\n\nUnix.",
+  );
+  assert.equal(body("linux"), "Shared start.\n\nUnix.");
   assert.equal(
     body(null),
-    "Shared start. Windows only, same paragraph.\n\n## macOS heading\n\nBoth.",
+    "Shared start. Windows only, same paragraph.\n\n## macOS heading\n\nBoth.\n\nUnix.",
   );
   assert.match(
     renderGuide(source, { platform: "macos" }),
@@ -189,7 +208,7 @@ test("renderGuide selects platform blocks and strips the markers", () => {
     /^\[ego-browser:skill\] ego-browser usage guide v9\.9\.9\n/,
   );
   assert.throws(
-    () => renderGuide(source, { platform: "linux" }),
+    () => renderGuide(source, { platform: "freebsd" }),
     /unknown guide platform/,
   );
 });
@@ -213,8 +232,8 @@ test("selectPlatform rejects malformed platform blocks", () => {
   );
   assert.throws(
     () =>
-      selectPlatform("<!-- platform: linux -->\n<!-- /platform -->", "macos"),
-    /unknown platform "linux"/,
+      selectPlatform("<!-- platform: freebsd -->\n<!-- /platform -->", "macos"),
+    /unknown platform "freebsd"/,
   );
 });
 
