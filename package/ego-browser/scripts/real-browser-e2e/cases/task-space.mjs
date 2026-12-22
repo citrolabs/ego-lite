@@ -155,6 +155,11 @@ export function taskSpaceCase() {
       (await listTaskSpaces()).some((space) => space.id === finishSpaceId),
       "task.finish keeps the browser space when one Page is retained"
     );
+    await assertRejects(
+      () => useTaskSpace(finishSpaceId),
+      "claimTaskSpace(" + finishSpaceId + ")",
+      "a finished space points to the explicit claim without stopping the round"
+    );
     const reclaimedFinishedTask = await claimTaskSpace(finishSpaceId);
     const retainedTabs = await reclaimedFinishedTask.tabs();
     assert(
