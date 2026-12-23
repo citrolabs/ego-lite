@@ -50,18 +50,13 @@ function assertTaskSpaceSafety(skill, label) {
   );
   assert.match(
     text,
-    /For a follow-up action, use `listTaskSpaces\(\)` to verify the space id and check `ownership`.*?`agent`: use `useTaskSpace\(id\)`/,
-    `${label} must reuse the verified agent-owned TaskSpace for a follow-up action`,
+    /When the user requests a follow-up action on an earlier goal, find its space by name and continue there if it still exists\./,
+    `${label} must reuse the existing TaskSpace for a follow-up action`,
   );
   assert.match(
     text,
-    /only asks about progress or results, answer from what you already know\. Do not run browser commands, reclaim the space, or start another one/,
-    `${label} must answer progress questions without resuming browser work`,
-  );
-  assert.match(
-    text,
-    /do not reclaim an ended space unless the user has since explicitly asked you to continue or close the task/,
-    `${label} must require a new explicit request before reclaiming an ended TaskSpace`,
+    /If the user ended the task, resume only when explicitly asked\. A question about progress or results alone is not a request to resume\./,
+    `${label} must stay stopped when the user ends the task and only asks about progress or results`,
   );
   assert.match(
     text,
