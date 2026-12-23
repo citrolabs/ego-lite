@@ -181,6 +181,7 @@ test("dedicated MCP reference guides client setup through the browser CLI", () =
   );
   assert.match(collapsed, /do not open or launch ego lite yourself/);
   assert.match(collapsed, /do not send `init` yet/);
+  assert.match(collapsed, /Computer Use/);
   assert.match(collapsed, /100 ms/);
   assert.match(collapsed, /two[- ]second/);
   assert.match(collapsed, /never repeat `init` on timeout/);

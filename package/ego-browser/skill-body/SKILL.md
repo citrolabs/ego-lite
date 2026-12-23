@@ -23,7 +23,7 @@ date: "2026-11-29"
   FileChooser, mouse, and keyboard APIs listed in this guide; do not assume
   `locator()`, `getByRole()`, `context()`, `expect()`, or `route()` exist. For
   anything not listed, use `page.evaluate()` or `page.cdp()`; do not import
-  Playwright or start another browser.
+  Playwright, start another browser, or drive ego lite via Computer Use.
 - **One goal, one space.** Use more than one only when the user explicitly asks.
   When a page is stuck, blocked, timed out, or misbehaving, recover in the
   current space rather than creating a new one; if you cannot, stop and ask the
@@ -501,15 +501,16 @@ For exact signatures and less common options, call `help()` or
 
 When the user explicitly asks you to use ego-browser, run a real browser command
 first; look into installation or CLI problems only after it fails. For
-installation problems, read `references/install.md` in the ego-browser Skill
-directory and follow the instructions for your operating system.
+installation problems (`ego-browser` missing or `skill` unknown), follow
+`references/install.md` in the ego-browser Skill directory.
 
 - **`ego-browser nodejs` fails to start or connect to ego lite, a sandbox or permission error blocks it, or the user asks about ego-browser MCP.**
-  `ego-browser nodejs` normally starts ego lite automatically, so
+  `ego-browser nodejs` starts ego lite automatically, so
   `Failed to start ego lite`, `Failed to connect`, or any sandbox, permission,
-  or script-input error means the CLI is blocked — read `references/mcp.md` in
-  the ego-browser Skill directory instead of asking the user to open ego lite
-  first, and when the user asks to enable or check ego-browser MCP.
+  or script-input error means the CLI is blocked — follow `references/mcp.md`
+  in the ego-browser Skill directory (also when asked about ego-browser MCP)
+  instead of asking the user to open ego lite or falling back to Computer Use
+  or other browser tools.
 - **The script cannot read environment variables.** It does not inherit the
   shell's environment variables; write each input into the script instead of
   reading `process.env`. The script is an ES module; load built-in modules with

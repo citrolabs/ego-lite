@@ -9,6 +9,12 @@ these launch or connection failures indicate a sandbox block even when no
 permission error is printed — follow the steps below directly instead of asking
 the user to open ego lite and retrying `ego-browser nodejs`.
 
+ego-browser MCP is the only fallback when the CLI is blocked. Do not bypass
+these steps with Computer Use, desktop GUI control, Playwright, built-in
+browsers, or other web tools, even if they could finish the task without asking
+the user — GUI control takes over the user's live window outside a task space,
+and other browser tools bypass the user's ego lite profile and sessions.
+
 1. If this session already has ego-browser MCP tools (such as `space_open` and
    `code_run`), use them to continue the user's task. Check the current page
    before repeating any action.
@@ -32,12 +38,13 @@ the user to open ego lite and retrying `ego-browser nodejs`.
    - `unconfigured`, `removed`, or `outdated_path`, or `pending` (exit 3): if
      the user only asked to check status, report the result (for `pending`, note
      that ego lite appears closed) and stop. Otherwise, unless the user already
-     asked to enable ego-browser MCP, ask once whether to enable (or update, for
-     `outdated_path`) ego-browser MCP for the current client — when `status`
-     returned `pending`, ask them in the same message to open ego lite as well.
-     Wait for confirmation. Stop without changing the configuration if the user
-     declines. Once confirmed, complete the remaining steps automatically
-     without asking again.
+     asked to enable ego-browser MCP, pause the browser task and ask once
+     whether to enable (or update, for `outdated_path`) ego-browser MCP for the
+     current client — when `status` returned `pending`, ask them in the same
+     message to open ego lite as well. Wait for confirmation. Do not attempt the
+     browser task through Computer Use or another tool while waiting. Stop
+     without changing the configuration if the user declines. Once confirmed,
+     complete the remaining steps automatically without asking again.
    - Any other status (such as `not_installed` or `conflict`), a failed request,
      a missing helper, or an unknown subcommand: report the problem and stop (if
      the subcommand is unknown, read `references/install.md` to upgrade ego
@@ -79,5 +86,6 @@ the user to open ego lite and retrying `ego-browser nodejs`.
 
 Only after confirming the client reports `configured` with no problems, ask the
 user to start a new CLI session or restart their desktop/IDE client to load the
-configuration. If a browser task remains, give them a short summary to paste
-into the new session.
+ego-browser MCP tools, and stop there instead of running the task through
+Computer Use or another browser tool in this session. If a browser task
+remains, give them a short summary to paste into the new session.
