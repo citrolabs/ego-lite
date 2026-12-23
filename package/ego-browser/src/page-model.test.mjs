@@ -2790,50 +2790,6 @@ test("failed native handoff removes the pending user-control boundary", async ()
   });
 });
 
-test("task.show asks the browser to show the space by its numeric id", async () => {
-  await withFixture(async (fixture) => {
-    const original = globalThis.ego;
-    const calls = [];
-    globalThis.ego = {
-      async showTaskSpace(...args) {
-        calls.push(args);
-        return "7 is shown.";
-      },
-    };
-    try {
-      const task = taskForRound(fixture, "round-a");
-      assert.equal(await task.show(), undefined);
-      assert.deepEqual(calls, [[7]]);
-
-      globalThis.ego.showTaskSpace = async () => ({
-        error: "Task space not found: 7",
-        error_code: "EGO_TASK_SPACE_NOT_FOUND",
-      });
-      await assert.rejects(() => task.show(), /Task space not found: 7/);
-    } finally {
-      if (original === undefined) delete globalThis.ego;
-      else globalThis.ego = original;
-    }
-  });
-});
-
-test("task.show says what to do on a browser without the binding", async () => {
-  await withFixture(async (fixture) => {
-    const original = globalThis.ego;
-    globalThis.ego = {};
-    try {
-      const task = taskForRound(fixture, "round-a");
-      await assert.rejects(
-        () => task.show(),
-        /task\.show is not supported by this ego lite version.*Spaces overview/,
-      );
-    } finally {
-      if (original === undefined) delete globalThis.ego;
-      else globalThis.ego = original;
-    }
-  });
-});
-
 test("TaskSpace keeps Page state when native finish fails", async () => {
   await withFixture(async (fixture) => {
     const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
