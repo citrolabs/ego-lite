@@ -154,12 +154,12 @@ with its state and open Pages:
 [7 "trip" ready: p1 "Flights", p3 "Seat map" (new from p1); 9 "notes" finished: p2 "Sign in" (user)]
 ```
 
-| State          | Meaning and next step                           |
-| -------------- | ----------------------------------------------- |
-| `ready`        | Use the listed labels directly                  |
-| `finished`     | Claim the space first; the labels stay the same |
-| `user_control` | Wait for the user to hand the space back        |
-| `closed`       | Nothing is left; create a new space if needed   |
+| State          | Meaning and next step                         |
+| -------------- | --------------------------------------------- |
+| `ready`        | Use the listed labels directly                |
+| `finished`     | Claim only when asked to continue or close it |
+| `user_control` | Wait for the user to hand the space back      |
+| `closed`       | Nothing is left; create a new space if needed |
 
 `(user)` marks a Page the user opened. `(new from p1)` marks a Page that your
 action on `p1` opened and this script has not used yet; if the result is not on
@@ -167,22 +167,26 @@ the original Page, check this one first.
 
 ### When the user sends a new message
 
-After a new user message, the first script chooses the space. A message
-unrelated to any earlier goal is a new goal: call `createTaskSpace()` with a new
-name. A message related to an earlier goal, including one that builds on its
-result, is a follow-up to that goal: find its space by name and continue there
-if it still exists, whatever state it was left in:
+If the user only asks about progress or results, answer from what you already
+know. Do not run browser commands, reclaim the space, or start another one.
+
+For a new goal, use `createTaskSpace()` with a new name. For a follow-up action,
+use `listTaskSpaces()` to verify the space id and check `ownership`. If unsure,
+ask the user.
+
+- `agent`: use `useTaskSpace(id)`.
+- `agentDelegatedToUser`: wait for the user to confirm they are done before
+  calling `takeOverTaskSpace(id)`.
+- `user`: do not reclaim an ended space unless the user has since explicitly
+  asked you to continue or close the task. Kept Page labels stay the same.
+- Missing: if you know the space was closed, nothing remains to close. Create
+  a space if the new action needs one. If it disappeared unexpectedly, stop.
+
+For example, the user says "Continue comparing flights in trip" after the task
+ended, and you verified that "trip" is space 7:
 
 ```js
-const NAME = "trip"; // the earlier goal's space name
-const entry = (await listTaskSpaces()).find((s) => s.name === NAME);
-const task = !entry
-  ? await createTaskSpace(NAME) // the earlier space was closed; create a new one
-  : entry.ownership === "user"
-    ? await claimTaskSpace(NAME) // you finished it and kept Pages
-    : entry.ownership === "agentDelegatedToUser"
-      ? await takeOverTaskSpace(NAME) // the user has control
-      : await useTaskSpace(NAME); // still under your control
+const task = await claimTaskSpace(7);
 console.log(await task.tabs());
 ```
 
@@ -558,9 +562,8 @@ await page.cdp("Browser.setPermission", {
 ### Space names and resuming
 
 - **The name is already in use.** When `createTaskSpace(name)` fails with
-  `EGO_TASK_SPACE_NAME_IN_USE`: if you finished that space earlier for the
-  current goal and kept Pages in it, claim it as in "When the user sends a new
-  message"; otherwise follow the error.
+  `EGO_TASK_SPACE_NAME_IN_USE`, follow "When the user sends a new message"
+  for the same goal. For a different goal, choose a new name.
 - **You need to enter another space that belongs to the user or whose task has
   ended.** Claim it only when the user explicitly asks. Find it with
   `listTaskSpaces()`, then claim it by name. If the user's space has no name or

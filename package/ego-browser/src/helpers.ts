@@ -390,25 +390,18 @@ export async function useTaskSpace(nameOrId: string | number, extra?: unknown) {
     });
   }
   if (existing.ownership === "user") {
-    if (existing.createdBy === "agent") {
-      // A lookup of an already finished task is a local usage error. Native
-      // control changes must still go through buildEgoError and halt the round.
-      const ambiguous =
-        typeof nameOrId === "string" &&
-        spaces.some(
-          (space) =>
-            space.id !== existing.id && matchesSpaceName(space, nameOrId),
-        );
-      const message = ambiguous
-        ? `Multiple spaces match ${describeLocator(nameOrId)}. Check listTaskSpaces() for the intended id. If unsure, stop and ask the user.`
-        : `Task space ${describeLocator(nameOrId)} has finished. If the user has since explicitly asked you to continue or close this task, call claimTaskSpace(${existing.id}). Otherwise stop.`;
-      throw Object.assign(new Error(`useTaskSpace: ${message}`), {
-        error_code: "EGO_TASK_SPACE_INACTIVE",
-      });
-    }
+    // The creator does not tell us who ended the task.
+    const ambiguous =
+      typeof nameOrId === "string" &&
+      spaces.some(
+        (space) =>
+          space.id !== existing.id && matchesSpaceName(space, nameOrId),
+      );
+    const id = Number.isSafeInteger(existing.id) ? existing.id : undefined;
     throw buildEgoError(
       { error_code: "EGO_TASK_SPACE_INACTIVE" },
       "useTaskSpace",
+      ambiguous ? "ambiguous" : id,
     );
   }
   throw new Error(
