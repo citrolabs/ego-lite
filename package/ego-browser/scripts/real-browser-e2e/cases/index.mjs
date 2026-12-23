@@ -176,10 +176,8 @@ export const e2eCases = [
   {
     name: "round status: finish keeps a Page",
     body: roundStatusFinishCase,
-    expectedOutput: [
-      ' round status" finished: p2 "ego-lite secondary" | kept p2 for the user. When the user says they are done viewing it, close your kept Pages before replying, even if they also ask for a summary. In a new round, run `const task = await claimTaskSpace(',
-      "); await task.finish({ keep: [] })`]",
-    ],
+    expectedOutput:
+      ' round status" finished: p2 "ego-lite secondary" | kept p2 for the user; when the user is done with it, claim the space and call finish({ keep: [] })]',
   },
   {
     name: "round status: a caught inactive lookup still stops",
