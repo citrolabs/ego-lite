@@ -60,7 +60,7 @@ test("only ready and finished spaces list Pages", () => {
         state: "finished",
         pages: [page("p1", "商品详情"), page("p2", "登录", "unknown")],
       },
-      'finished: p1 "商品详情", p2 "登录" (user) | kept p1 for the user; when the user is done with it, claim the space and call finish({ keep: [] })',
+      'finished: p1 "商品详情", p2 "登录" (user) | kept p1 for the user. When the user says they are done viewing it, close your kept Pages before replying, even if they also ask for a summary. In a new round, run `const task = await claimTaskSpace(4); await task.finish({ keep: [] })`',
     ],
     [5, { state: "closed", pages: [] }, "closed"],
   ];
@@ -149,7 +149,7 @@ test("a finished space says to close the Pages the agent kept for the user", () 
   assert.equal(
     line(),
     '[7 "trip" finished: p1 "A", p2 "Sign in" (user), p3 "B"' +
-      " | kept p1, p3 for the user; when the user is done with them, claim the space and call finish({ keep: [] })]\n",
+      " | kept p1, p3 for the user. When the user says they are done viewing all of them, close your kept Pages before replying, even if they also ask for a summary. In a new round, run `const task = await claimTaskSpace(7); await task.finish({ keep: [] })`]\n",
   );
 
   recordRoundSpaceStatus(7, {
@@ -175,6 +175,20 @@ test("a finished space says to close the Pages the agent kept for the user", () 
 
   recordRoundSpaceStatus(7, { state: "ready", pages: [page("p1", "A")] });
   assert.doesNotMatch(line(), /kept/, "a ready space keeps nothing yet");
+});
+
+test("cleanup hints use the id of each space, even when names match", () => {
+  resetRoundStatus();
+  for (const id of [12, 34]) {
+    touchRoundSpace(id, "trip");
+    recordRoundSpaceStatus(id, { state: "finished", pages: [page("p1", "A")] });
+  }
+  touchRoundSpace(56, "trip");
+  recordRoundSpaceStatus(56, { state: "finished", pages: null });
+  assert.deepEqual(line().match(/claimTaskSpace\(\d+\)/g), [
+    "claimTaskSpace(12)",
+    "claimTaskSpace(34)",
+  ]);
 });
 
 test("refresh reads only spaces the agent may still operate", async () => {

@@ -2108,7 +2108,7 @@ test("the round status reports finish results without reading the space again", 
     await task.finish({ keep: [p1.label] });
     assert.equal(
       await roundStatusLine(),
-      '[7 "research" finished: p1 "https://example.test/one" | kept p1 for the user; when the user is done with it, claim the space and call finish({ keep: [] })]',
+      '[7 "research" finished: p1 "https://example.test/one" | kept p1 for the user. When the user says they are done viewing it, close your kept Pages before replying, even if they also ask for a summary. In a new round, run `const task = await claimTaskSpace(7); await task.finish({ keep: [] })`]',
     );
 
     const { task: claimed } = finishFixtureTask(fixture, lifecycleCalls);
@@ -2382,7 +2382,7 @@ test("finish keep all reports every kept Page in the status line", async () => {
     assert.equal(receipt.preservedUnmanagedCount, 0);
     assert.match(
       capturedRoundOutput(),
-      / finished: p1 "[^"]*", p2 "[^"]*" \(user\) \| kept p1 for the user; when the user is done with it, .*\]\n$/,
+      / finished: p1 "[^"]*", p2 "[^"]*" \(user\) \| kept p1 for the user\. When the user says they are done viewing it, .*\]\n$/,
     );
   });
 });
