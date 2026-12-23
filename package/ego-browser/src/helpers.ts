@@ -390,9 +390,18 @@ export async function useTaskSpace(nameOrId: string | number, extra?: unknown) {
     });
   }
   if (existing.ownership === "user") {
+    // The creator does not tell us who ended the task.
+    const ambiguous =
+      typeof nameOrId === "string" &&
+      spaces.some(
+        (space) =>
+          space.id !== existing.id && matchesSpaceName(space, nameOrId),
+      );
+    const id = Number.isSafeInteger(existing.id) ? existing.id : undefined;
     throw buildEgoError(
       { error_code: "EGO_TASK_SPACE_INACTIVE" },
       "useTaskSpace",
+      ambiguous ? "ambiguous" : id,
     );
   }
   throw new Error(
@@ -721,14 +730,15 @@ function taskSpaceNotFoundError(spaces, nameOrId, op: string) {
       : "";
   const next =
     op === "useTaskSpace"
-      ? "useTaskSpace() only opens an existing space (new tasks start with createTaskSpace(name))."
+      ? "useTaskSpace() only opens an existing space."
       : "listTaskSpaces() returns every open space, including the user's.";
   return buildEgoError(
     {
       error:
         `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} ` +
         `${next} ` +
-        `If this space existed earlier in the task, do not recreate it on your own — stop and ask the user how to proceed.`,
+        "If the space disappeared during the current task or its identity is uncertain, stop and ask the user. " +
+        "If you know the previous task closed the space, there is nothing left to close. For a new follow-up to that task, use createTaskSpace(name) if needed.",
       error_code: "EGO_TASK_SPACE_NOT_FOUND",
     },
     op,
@@ -759,13 +769,15 @@ function describeLocator(value: unknown) {
   return typeof value;
 }
 
+function matchesSpaceName(space, name: string) {
+  return space.name === name || space.taskId === name;
+}
+
 function findMatchingTaskSpace(spaces, nameOrId) {
   if (typeof nameOrId === "number") {
     return spaces.find((space) => space.id === nameOrId);
   }
-  const byName = spaces.find(
-    (space) => space.name === nameOrId || space.taskId === nameOrId,
-  );
+  const byName = spaces.find((space) => matchesSpaceName(space, nameOrId));
   if (byName) return byName;
   if (/^\d+$/.test(nameOrId)) {
     const id = Number(nameOrId);

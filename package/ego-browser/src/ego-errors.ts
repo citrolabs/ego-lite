@@ -40,6 +40,17 @@ export const EGO_ERROR_CODES = [
 
 export type EgoErrorCode = (typeof EGO_ERROR_CODES)[number];
 
+function inactiveSpaceGuidance(target?: number | "ambiguous"): string {
+  return [
+    "This task space is no longer assigned to the agent. The task ended through task.finish() or by the user.",
+    "This is a hard stop. Do not retry, take ownership back on your own, or create another space to continue. takeOverTaskSpace() cannot resume an ended task.",
+    "A question about progress or results is not permission to resume. Answer from what you already know without using the browser.",
+    target === "ambiguous"
+      ? "Multiple spaces match. Only if the user has since explicitly asked you to continue or close this task, check listTaskSpaces() for the intended id. If unsure, ask the user."
+      : `Only if the user has since explicitly asked you to continue or close this task, use claimTaskSpace(${target ?? "name"}) in a new round.`,
+  ].join("\n");
+}
+
 /**
  * Codes whose wording ego-browser owns. A listed code returns this static, id-less
  * message instead of the native error message — reserved for the two business signals
@@ -51,14 +62,7 @@ const EGO_ERROR_MESSAGES: Partial<Record<EgoErrorCode, string>> = {
   // The native code does not say who ended the task or moved control: the
   // agent's own task.finish() / task.handOff() produce the same codes as user
   // actions in the browser. Keep this wording neutral about the cause.
-  EGO_TASK_SPACE_INACTIVE: [
-    "This task space is no longer assigned to the agent: its task has ended, either through task.finish() or by the user, so browser commands are paused.",
-    "This is a hard stop, not an obstacle to route around — do not retry and do not take ownership back on your own. takeOverTaskSpace() cannot resume an ended task.",
-    "Wait until the user explicitly asks you to continue in this space, then claim it and resume:",
-    "  const task = await claimTaskSpace(name)",
-    "",
-    `Offer the user choices like "Continue" or "Done" if your harness supports it; otherwise tell them: "This task has ended and the space is yours. Reply 'continue' if you want me to resume in it."`,
-  ].join("\n"),
+  EGO_TASK_SPACE_INACTIVE: inactiveSpaceGuidance(),
   EGO_TASK_SPACE_USER_IN_CONTROL: [
     "Control of this task space is with the user, either through task.handOff() or a takeover in the browser, so browser commands are paused.",
     "This is a hard stop, not an obstacle to route around — do not retry and do not take control back on your own.",
@@ -237,8 +241,13 @@ function isEgoHardStopCode(code: string | undefined): boolean {
 export function buildEgoError(
   err: unknown,
   op?: string,
+  inactiveTarget?: number | "ambiguous",
 ): Error & { error_code?: string } {
-  const { code, message } = resolveEgoError(err);
+  const { code, message: resolved } = resolveEgoError(err);
+  const message =
+    code === "EGO_TASK_SPACE_INACTIVE" && inactiveTarget !== undefined
+      ? inactiveSpaceGuidance(inactiveTarget)
+      : resolved;
   if (isEgoHardStopCode(code)) {
     // buildEgoError is the single birthplace of every ego error — invokeEgo and the
     // CDP-send failure path both route through it — so recording the hard stop here

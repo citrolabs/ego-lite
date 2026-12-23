@@ -50,8 +50,13 @@ function assertTaskSpaceSafety(skill, label) {
   );
   assert.match(
     text,
-    /is a follow-up to that goal: find its space by name and continue there if it still exists, whatever state it was left in/,
-    `${label} must resume the existing TaskSpace across rounds`,
+    /When the user requests a follow-up action on an earlier goal, find its space by name and continue there if it still exists\./,
+    `${label} must reuse the existing TaskSpace for a follow-up action`,
+  );
+  assert.match(
+    text,
+    /If the user ended the task, resume only when explicitly asked\. A question about progress or results alone is not a request to resume\./,
+    `${label} must stay stopped when the user ends the task and only asks about progress or results`,
   );
   assert.match(
     text,

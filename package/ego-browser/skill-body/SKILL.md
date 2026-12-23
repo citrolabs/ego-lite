@@ -169,9 +169,10 @@ the original Page, check this one first.
 
 After a new user message, the first script chooses the space. A message
 unrelated to any earlier goal is a new goal: call `createTaskSpace()` with a new
-name. A message related to an earlier goal, including one that builds on its
-result, is a follow-up to that goal: find its space by name and continue there
-if it still exists, whatever state it was left in:
+name. When the user requests a follow-up action on an earlier goal, find its
+space by name and continue there if it still exists. If the user ended the
+task, resume only when explicitly asked. A question about progress or results
+alone is not a request to resume.
 
 ```js
 const NAME = "trip"; // the earlier goal's space name

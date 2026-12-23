@@ -225,6 +225,64 @@ test("a permission hard stop discards business output and keeps its specific gui
   assert.equal(result.stderr.match(/camera access/g).length, 1);
 });
 
+test("a caught lookup of an ended agent-created space still stops the round", async () => {
+  const calls = [];
+  const result = await runScript(
+    `
+      console.log("before");
+      try {
+        await useTaskSpace(22);
+      } catch (error) {
+        console.log(error.error_code);
+      }
+      console.log("after");
+    `,
+    {
+      listTaskSpaces() {
+        calls.push("list");
+        return {
+          taskSpaces: [{ id: 22, createdBy: "agent", ownership: "user" }],
+        };
+      },
+      claimTaskSpace() {
+        calls.push("claim");
+      },
+      useTaskSpace() {
+        calls.push("select");
+      },
+    },
+  );
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(calls, ["list"]);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /hard stop/);
+  assert.match(
+    result.stderr,
+    /A question about progress or results is not permission to resume/,
+  );
+  assert.match(result.stderr, /claimTaskSpace\(22\)/);
+  assert.doesNotMatch(result.stderr, /before|EGO_TASK_SPACE_INACTIVE|after/);
+});
+
+test("user-created spaces and spaces of unknown origin still stop the round", async () => {
+  for (const createdBy of ["user", undefined]) {
+    const result = await runScript(
+      `
+        console.log("before");
+        try { await useTaskSpace(22); } catch {}
+        console.log("after");
+      `,
+      {
+        listTaskSpaces: () => ({
+          taskSpaces: [{ id: 22, createdBy, ownership: "user" }],
+        }),
+      },
+    );
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /no longer assigned to the agent/);
+  }
+});
+
 test("an inactive / unassigned task space is also a hard stop", async () => {
   const ego = hardStopEgo("EGO_TASK_SPACE_INACTIVE");
   const result = await runScript(

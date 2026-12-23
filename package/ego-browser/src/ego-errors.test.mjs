@@ -223,6 +223,12 @@ test("inactive guidance does not attribute an agent-finished task to the user", 
   const { message } = resolveEgoError("EGO_TASK_SPACE_INACTIVE");
   assert.doesNotMatch(message, /user has taken control/i);
   assert.match(message, /task\.finish\(\)/);
+  assert.match(
+    message,
+    /Do not retry, take ownership back on your own, or create another space/,
+  );
+  assert.match(message, /progress or results is not permission to resume/);
+  assert.match(message, /explicitly asked you to continue or close this task/);
   assert.match(message, /takeOverTaskSpace\(\) cannot resume/);
   assert.match(message, /claimTaskSpace\(name\)/);
 });

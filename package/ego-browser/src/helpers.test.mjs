@@ -1053,10 +1053,9 @@ test("claimTaskSpace throws on an unknown task space", async () => {
             /^claimTaskSpace: Task space "checkout-flow" was not found/,
           );
           assert.match(error.message, /listTaskSpaces\(\)/);
-          assert.match(
-            error.message,
-            /do not recreate it on your own — stop and ask the user/,
-          );
+          assert.match(error.message, /nothing left to close/);
+          assert.match(error.message, /follow-up.*createTaskSpace\(name\)/);
+          assert.match(error.message, /stop and ask the user/);
           return true;
         },
       );
@@ -1693,10 +1692,9 @@ test("useTaskSpace fails with EGO_TASK_SPACE_NOT_FOUND instead of creating when 
           assert.match(error.message, /"trpi" was not found/);
           assert.match(error.message, /Open Agent task spaces: "trip"/);
           assert.match(error.message, /createTaskSpace\(name\)/);
-          assert.match(
-            error.message,
-            /do not recreate it on your own — stop and ask the user/,
-          );
+          assert.match(error.message, /nothing left to close/);
+          assert.match(error.message, /follow-up.*createTaskSpace\(name\)/);
+          assert.match(error.message, /stop and ask the user/);
           return true;
         },
       );
@@ -1744,10 +1742,35 @@ test("useTaskSpace rejects user-owned and finished spaces without claiming them"
         () => useTaskSpace("old-task"),
         (error) => {
           assert.equal(error.error_code, "EGO_TASK_SPACE_INACTIVE");
-          assert.match(error.message, /claimTaskSpace/);
+          assert.match(error.message, /user has since explicitly asked/);
+          assert.match(error.message, /claimTaskSpace\(22\)/);
           return true;
         },
       );
+    },
+  );
+});
+
+test("a finished space with a duplicate name or taskId needs a verified id", async () => {
+  const space = { name: "trip", createdBy: "agent", ownership: "user" };
+  await withEgo(
+    {
+      listTaskSpaces: () => ({
+        taskSpaces: [
+          { ...space, id: 21, taskId: "shared" },
+          { ...space, id: 22, taskId: "shared" },
+        ],
+      }),
+    },
+    async () => {
+      for (const key of ["trip", "shared"]) {
+        await assert.rejects(useTaskSpace(key), (error) => {
+          assert.match(error.message, /Multiple spaces.*listTaskSpaces/);
+          assert.doesNotMatch(error.message, /claimTaskSpace/);
+          return true;
+        });
+      }
+      await assert.rejects(useTaskSpace(22), /claimTaskSpace\(22\)/);
     },
   );
 });

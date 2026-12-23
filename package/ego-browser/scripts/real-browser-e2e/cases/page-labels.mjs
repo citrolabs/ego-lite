@@ -310,12 +310,23 @@ export function roundStatusFinishCase() {
   `;
 }
 
+export function roundStatusInactiveCase() {
+  return `
+    await assertRejects(
+      () => useTaskSpace(taskName + " round status"),
+      "hard stop",
+      "looking up a finished space must stop the round"
+    );
+    await writeFile(join(tempDir, "inactive-space.txt"), "caught");
+  `;
+}
+
 export function roundStatusClaimCase() {
   return `
     const space = (await listTaskSpaces()).find(
       (item) => item.name === taskName + " round status"
     );
-    assert(Boolean(space), "the space finished by the previous case still exists");
+    assert(Boolean(space), "the finished space still exists after the failed lookup");
     const task = await claimTaskSpace(space.id);
     assertEqual(
       JSON.stringify((await task.pages()).map((page) => page.label)),

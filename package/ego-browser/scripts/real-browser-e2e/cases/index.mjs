@@ -91,6 +91,7 @@ import {
   pageClaimContinuationCase,
   pageUserTabsProtectedCase,
   roundStatusFinishCase,
+  roundStatusInactiveCase,
   roundStatusClaimCase,
   roundStatusCleanupCase,
   pageActionsAndPopupCase,
@@ -177,6 +178,14 @@ export const e2eCases = [
     body: roundStatusFinishCase,
     expectedOutput:
       ' round status" finished: p2 "ego-lite secondary" | kept p2 for the user; when the user is done with it, claim the space and call finish({ keep: [] })]',
+  },
+  {
+    name: "round status: a caught inactive lookup still stops",
+    body: roundStatusInactiveCase,
+    expectedTermination: true,
+    markerName: "inactive-space.txt",
+    expectedOutput:
+      "A question about progress or results is not permission to resume",
   },
   {
     name: "round status: claim continues",
