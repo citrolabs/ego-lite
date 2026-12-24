@@ -845,6 +845,9 @@ export function helperContext(
   // references. This object is shared by the global and ego.helpers paths.
   for (const [name, fn] of Object.entries(all)) {
     if (typeof fn !== "function" || isMcpGlobal(name)) continue;
+    // Only the standalone CLI imports user exports from agent_helpers.js.
+    // They may be classes or functions with properties and a dynamic receiver.
+    if (!isMcpMode() && extra && Object.hasOwn(extra, name)) continue;
     all[name] = (...args: unknown[]) => {
       assertCliHelper(name);
       return fn(...args);

@@ -193,6 +193,25 @@ test("profiles rejects malformed native results", async () => {
   );
 });
 
+test("standalone CLI preserves constructors, receivers and aliases from agent_helpers.js", () => {
+  class Order {
+    static code = 12;
+    constructor(value) {
+      this.number = value;
+    }
+  }
+  function choose(seed) {
+    return seed + this.cost;
+  }
+  choose.id = 18;
+  const ctx = helperContext({ Order, choose, alias: choose });
+  assert.equal(new ctx.Order(7).number, 7);
+  assert.equal(ctx.Order.code, 12);
+  assert.equal(ctx.choose.id, 18);
+  assert.equal(ctx.choose.call({ cost: 2 }, 3), 5);
+  assert.equal(ctx.choose, ctx.alias);
+});
+
 test("taskspace helper surface exposes public helpers including claimTaskSpace", () => {
   const context = helperContext();
   assert.equal(context.showTaskState, undefined);
