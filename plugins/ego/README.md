@@ -7,7 +7,7 @@ and installation instructions for that host.
 ## Requirements
 
 Use an agent host that can read Skills. This plugin supplies the Skill.
-It uses the `js` tool from ego-browser MCP when available in this session.
+It uses the `js_repl` tool from ego-browser MCP when available in this session.
 The current service lists authorized devices and runs browser tasks locally.
 
 For a new local task without that tool, the Skill uses shell commands.
@@ -338,7 +338,7 @@ They load the OpenCode and DeepSeek Harness adapters after extraction outside
 the repository. These checks do not establish end-to-end compatibility in all
 ten host applications.
 
-After installation, verify that the host sees the Skill. If the `js` tool
+After installation, verify that the host sees the Skill. If the `js_repl` tool
 from ego-browser MCP is available, check its server name and description.
 For a local CLI installation, verify the command with
 

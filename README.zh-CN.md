@@ -62,7 +62,7 @@ ego lite 目前支持 macOS 和 Windows，Linux 已在[路线图](https://lite.e
 npx skills add citrolabs/ego-lite
 ```
 
-当前会话有 ego-browser MCP 的 `js` 工具时，Skill 会优先使用它。没有时，新的本机任务走 CLI，缺少 ego lite 才会引导安装。如果沙箱拦截了 CLI，Agent 可以在同一对话里帮你配置 MCP，接着完成原任务。部分客户端需要重新加载。
+当前会话有 ego-browser MCP 的 `js_repl` 工具时，Skill 会优先使用它。没有时，新的本机任务走 CLI，缺少 ego lite 才会引导安装。如果沙箱拦截了 CLI，Agent 可以在同一对话里帮你配置 MCP，接着完成原任务。部分客户端需要重新加载。
 
 **1.3 让 Agent 自己装好**
 

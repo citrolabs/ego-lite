@@ -37,4 +37,4 @@ After the app opens, wait for the user to confirm they've finished onboarding be
 
 ## After that, return to the original task
 
-Return to the [entry Skill](../SKILL.md). Check the current session for the ego-browser server’s `js` tool. Resume existing tasks through the original interface.
+Return to the [entry Skill](../SKILL.md). Check the current session for the ego-browser server’s `js_repl` tool. Resume existing tasks through the original interface.

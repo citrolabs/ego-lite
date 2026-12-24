@@ -4,7 +4,7 @@ The ego-browser Skill has two layers:
 
 - **Entry Skill** — `skills/ego-browser/` in this repository. It is what skill
   markets, plugins, and `~/.agents/skills/ego-browser` contain. It directs new tasks
-  to the available ego-browser MCP `js` tool. New local tasks can follow
+  to the available ego-browser MCP `js_repl` tool. New local tasks can follow
   `ego-browser skill` when that tool is unavailable. Existing tasks stay on
   their original interface. For another device, check `device_list` through
   MCP. This version lists authorized devices but executes only locally.
@@ -29,7 +29,7 @@ When a sandbox blocks the local CLI, follow the entry Skill's
 `init` gives a `request_id`. Wait on that ticket and check it again after
 the app opens if needed. Never resubmit `init` because of a timeout.
 After configuration, check that the host can
-discover the server's `js` tool. A configured path alone does not confirm
+discover the server's `js_repl` tool. A configured path alone does not confirm
 that the tool is loaded. Continue in the same conversation, reloading
 the client only if necessary. If an action might have run before the
 block, verify its outcome before continuing.

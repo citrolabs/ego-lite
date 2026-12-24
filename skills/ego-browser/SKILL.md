@@ -9,7 +9,7 @@ metadata:
 
 # ego-browser
 
-Prefer the ego-browser MCP server's `js` tool when available in the current session.
+Prefer the ego-browser MCP server's `js_repl` tool when available in the current session.
 For new local browser tasks, follow the CLI guide if ego-browser MCP is unavailable.
 
 - For another device, use ego-browser MCP and check `device_list`. If the tool is
@@ -39,4 +39,4 @@ temporary file and read the rest.
   instructions.
 - Before clearing cookies, cache or storage, read
   [clearing state](references/clearing-state.md) in CLI mode or use
-  `help("clearing-state")` in the ego-browser `js` tool.
+  `help("clearing-state")` in the ego-browser `js_repl` tool.

@@ -62,7 +62,7 @@ ego lite는 현재 macOS와 Windows를 지원하며, Linux는 [로드맵](https:
 npx skills add citrolabs/ego-lite
 ```
 
-Skill은 ego-browser MCP의 `js` 도구를 사용할 수 있으면 먼저 사용합니다. 도구가 없으면 새 로컬 작업에 CLI를 사용하고 필요한 경우 ego lite 설치를 안내합니다. 샌드박스가 CLI를 차단하면 에이전트가 같은 대화에서 MCP를 설정하고 원래 작업을 이어갈 수 있습니다. 일부 클라이언트는 새로고침이 필요합니다.
+Skill은 ego-browser MCP의 `js_repl` 도구를 사용할 수 있으면 먼저 사용합니다. 도구가 없으면 새 로컬 작업에 CLI를 사용하고 필요한 경우 ego lite 설치를 안내합니다. 샌드박스가 CLI를 차단하면 에이전트가 같은 대화에서 MCP를 설정하고 원래 작업을 이어갈 수 있습니다. 일부 클라이언트는 새로고침이 필요합니다.
 
 **1.3 에이전트가 알아서 설정하게 하기**
 

@@ -37,7 +37,7 @@ Sessions on the same profile can share sign-ins, cookies and site permissions.
 
 ## workflow
 
-One goal, one session. Each `js` call runs in a persistent Node.js session with top-level
+One goal, one session. Each `js_repl` call runs in a persistent Node.js session with top-level
 await and built-in ego-browser APIs. Omit `session` for a new goal. Pass the original `session`
 for follow-ups to reuse variables and browser state. If the handle is missing, recover it
 from the original tool result.
@@ -157,7 +157,7 @@ Do not keep Pages for a possible follow-up. Once the task ends, stop using that 
 ## upload
 
 Use `file_upload` with the same session. If upload is the first call, use its
-returned session for the first `js` call. Use the actual file name returned
+returned session for the first `js_repl` call. Use the actual file name returned
 when ready. For an uploaded file named `report.pdf`, set
 
 ```js
@@ -206,8 +206,8 @@ If the user has control or the original task is unavailable, stop browser action
 An `outcome_unknown` result is final. The action may have taken effect. The session is
 frozen. Do not poll again, replay the action, reset the session or finish the task.
 
-After a JS reset or lost bindings, check tabs only if the original task still exists and
-is confirmed under your control. In the same session, run
+After `js_repl_reset` or lost bindings, check tabs only if the original task still exists
+and is confirmed under your control. In the same session, run
 
 ```js
 console.log(await (await egoRepl.task()).tabs());

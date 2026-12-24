@@ -13,7 +13,7 @@ action. The normal flow needs no manual config edits or separate terminal.
 
 ## Check the current session first
 
-1. Discover the **ego-browser** server's `js` tool. Check the server name.
+1. Discover the **ego-browser** server's `js_repl` tool. Check the server name.
    If available, follow its description. For an existing task, check the
    original session and run before acting. Never replay earlier actions
    through a new interface. For remote or cloud work keep the requested
@@ -42,7 +42,7 @@ action. The normal flow needs no manual config edits or separate terminal.
    If the request returns `pending` (exit 3), follow the waiting steps below
    with its `request_id`. Do not send `init` while status is pending.
 
-   For a status-only request, report the result and whether `js` is available.
+   For a status-only request, report the result and whether `js_repl` is available.
    Stop without installing or changing anything.
 
 3. For setup, check this client's entry in `result.agents`.
@@ -87,7 +87,7 @@ When the result arrives, continue from the original `status` or `init` step.
 
 ## Verify the tool
 
-`configured` means only that the path matches. Discover `js` on **ego-browser**
+`configured` means only that the path matches. Discover `js_repl` on **ego-browser**
 again. If it is hidden, check the client's tool permissions. If the client
 has not loaded the configuration, refresh its tools in this conversation
 when possible. Only if required, ask the user to reload the client or open
@@ -99,6 +99,6 @@ error, explain which permission it requires. Preserve the user's approval settin
 Registration and reloading cannot resolve a policy denial.
 
 Once the tool is available, continue the original goal here. If the CLI was
-blocked before execution, start with the ego-browser `js` tool. If an action
+blocked before execution, start with the ego-browser `js_repl` tool. If an action
 may have run, verify its outcome first. For an existing ego-browser MCP task,
 stop if the original session cannot be verified.

@@ -309,7 +309,7 @@ test("the entry Skill prefers the active ego-browser server and keeps the local 
   );
   assert.match(
     body,
-    /Prefer the ego-browser MCP server's `js` tool when available in the current session\. For new local browser tasks, follow the CLI guide if ego-browser MCP is unavailable\./,
+    /Prefer the ego-browser MCP server's `js_repl` tool when available in the current session\. For new local browser tasks, follow the CLI guide if ego-browser MCP is unavailable\./,
   );
   assert.doesNotMatch(body, /node_repl\.js|configured but not loaded/);
   assert.match(body, /another device.*ego-browser MCP.*device_list/);
@@ -336,7 +336,7 @@ test("MCP setup verifies the tool separately from the configuration path", async
   );
   const text = setup.replace(/\s+/g, " ");
   assert.match(text, /configured` means only that the path matches/);
-  assert.match(text, /Discover `js` on .*ego-browser/);
+  assert.match(text, /Discover `js_repl` on .*ego-browser/);
   assert.match(text, /older tools.*upgrade the server and reconnect/i);
   assert.match(text, /hidden.*tool permissions.*reload.*new session/);
   assert.match(text, /never repeat `init` on timeout/i);
@@ -353,6 +353,7 @@ test("MCP setup verifies the tool separately from the configuration path", async
   assert.match(text, /in this conversation.*desktop request/i);
   assert.match(text, /continue the original goal.*verify its outcome first/i);
   const cli = await readFile(join(outDir, "ego-browser/SKILL.md"), "utf8");
+  assert.match(cli, /ego-browser MCP `js_repl` tool/);
   assert.match(
     cli,
     /sandbox.*references\/mcp\.md.*desktop request commands.*resuming the original task/s,

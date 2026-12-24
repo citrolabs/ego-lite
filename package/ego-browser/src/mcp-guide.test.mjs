@@ -59,7 +59,10 @@ test("MCP help prints one compact index and uses the active SDK schema for detai
     /^Act .*await page\.click\(selector\).*await page\.fill\(selector, value\)/m,
   );
   assert.match(index, /^Try +help\("egoRepl"\) · help\("page.click"\)$/m);
-  assert.doesNotMatch(index, /timeout\?|after a JS reset|@param|profile id/i);
+  assert.doesNotMatch(
+    index,
+    /timeout\?|after a JS reset|js_repl_reset|@param|profile id/i,
+  );
   for (const entry of PUBLIC_API_SCHEMA) {
     if (unavailable.includes(entry.name)) continue;
     const item = help(entry.name);
@@ -128,7 +131,7 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
     popups: /waitForEvent[\s\S]*click\([\s\S]*receipt\.popups/,
     dialogs: /receipt\.dialog[\s\S]*page\.acceptDialog/,
     upload:
-      /file_upload[\s\S]*egoRepl\.uploadDir[\s\S]*waitForFileChooser[\s\S]*click\([\s\S]*setFiles\(report\)/,
+      /file_upload[\s\S]*`js_repl`[\s\S]*egoRepl\.uploadDir[\s\S]*waitForFileChooser[\s\S]*click\([\s\S]*setFiles\(report\)/,
     download:
       /waitForEvent[\s\S]*click\([\s\S]*saveAs\(egoRepl\.downloadDir[\s\S]*deleted[\s\S]*file_download/,
     evaluate: /JSON-serializable/,
@@ -172,7 +175,10 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
 test("MCP workflow describes local execution and protects Pages with unknown ownership", (t) => {
   const help = capture(t);
   const workflow = help("workflow");
-  assert.match(workflow, /persistent Node\.js session with top-level await/);
+  assert.match(
+    workflow,
+    /Each `js_repl` call runs in a persistent Node\.js session with top-level await/,
+  );
   assert.match(
     workflow,
     /Sessions run on the local browser.*device_list.*Do not switch devices/,
@@ -194,14 +200,14 @@ test("MCP workflow describes local execution and protects Pages with unknown own
     );
   }
   assert.match(help("egoRepl.task"), /display only/);
-  assert.doesNotMatch(help("egoRepl.task"), /after a JS reset/i);
+  assert.doesNotMatch(help("egoRepl.task"), /after a JS reset|js_repl_reset/i);
   assert.match(
     help("recovery"),
     /outcome_unknown.*final.*frozen.*Do not poll again.*reset the session/,
   );
   assert.match(
     help("recovery"),
-    /only if the original task still exists.*under your control/,
+    /After `js_repl_reset`.*only if the original task still exists.*under your control/,
   );
   assert.match(
     help("handoff"),

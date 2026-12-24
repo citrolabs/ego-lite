@@ -5,7 +5,7 @@ date: "2026-11-29"
 
 # ego-browser usage guide
 
-For a new local task, use this CLI guide when the ego-browser MCP `js` tool
+For a new local task, use this CLI guide when the ego-browser MCP `js_repl` tool
 is unavailable. For setup, see `references/mcp.md`. Continue existing tasks
 through their original interface.
 

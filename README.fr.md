@@ -62,7 +62,7 @@ Installez uniquement la Skill `ego-browser` :
 npx skills add citrolabs/ego-lite
 ```
 
-La Skill utilise l’outil `js` d’ego-browser MCP quand il est disponible. Sinon, pour les nouvelles tâches locales, elle utilise la CLI et vous aide à installer ego lite si nécessaire. Si le bac à sable bloque la CLI, l’agent peut configurer MCP dans la même conversation et reprendre la tâche. Vous devrez peut-être recharger le client.
+La Skill utilise l’outil `js_repl` d’ego-browser MCP quand il est disponible. Sinon, pour les nouvelles tâches locales, elle utilise la CLI et vous aide à installer ego lite si nécessaire. Si le bac à sable bloque la CLI, l’agent peut configurer MCP dans la même conversation et reprendre la tâche. Vous devrez peut-être recharger le client.
 
 **1.3 Laisser votre agent s'en charger**
 

@@ -43,7 +43,7 @@ Use `-h` or `--help` to print the local CLI usage.
 
 ## Skill workspace
 
-The build renders `skill-body/SKILL.md` for the CLI and combines shared sections with `skill-body/mcp.md` for the SDK's built-in MCP help. The entry Skill prefers the current session's ego-browser MCP `js` tool. If unavailable, new local tasks use the guide printed by `ego-browser skill`. See [Skill distribution](../../docs/ego-browser-skill-command.md) for the release layout.
+The build renders `skill-body/SKILL.md` for the CLI and combines shared sections with `skill-body/mcp.md` for the SDK's built-in MCP help. The entry Skill prefers the current session's ego-browser MCP `js_repl` tool. If unavailable, new local tasks use the guide printed by `ego-browser skill`. See [Skill distribution](../../docs/ego-browser-skill-command.md) for the release layout.
 
 The build copies the entry Skill at `../../skills/ego-browser/` to `dist/out/agent-skills/ego-browser`. By default the runtime uses that bundled entry Skill as the agent workspace:
 
