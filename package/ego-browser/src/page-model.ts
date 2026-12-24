@@ -132,6 +132,7 @@ import {
   type UnhandledPageNotice,
 } from "./page-discovery.js";
 import { bufferOutput } from "./output-sink.js";
+import { rememberSnapshot, forgetSnapshot } from "./snapshot-output.js";
 import {
   addRoundStatusPage,
   forgetRoundSpaceStatus,
@@ -358,6 +359,7 @@ type PageGotoOptions = {
 type PageReloadOptions = Pick<PageGotoOptions, "timeout" | "waitUntil">;
 
 type PageSnapshotOptions = Omit<SnapshotOptions, "root" | "frameId"> & {
+  diff?: boolean;
   root?: string;
 };
 
@@ -448,6 +450,10 @@ type PageFetchPayload = {
 type PageFetchResult =
   | (PageFetchResponse & { bodyBase64?: string })
   | { fetchError: string };
+
+function snapshotPage(spaceId: number, targetId: string) {
+  return JSON.stringify([runtimeInstanceId(), spaceId, targetId]);
+}
 
 type PageTarget = {
   spaceId: number;
@@ -1352,6 +1358,8 @@ class TaskSpace {
     this[touchRoundToken]();
     await this.#services.gate.withSpace(this.id, async () => {
       const tabs = await this.#services.listTabs();
+      for (const tab of tabs)
+        forgetSnapshot(snapshotPage(this.id, tab.targetId));
       if (tabs.length === 0) {
         this.#userPage = undefined;
         return;
@@ -2392,7 +2400,7 @@ class Page {
             : {}),
         };
       }
-      const { root: _root, ...snapshotOptions } = options;
+      const { diff } = options;
       const snapshotScope = options.scope ?? "only_within_viewport";
       let lostFrame: { id: string; error: Error } | undefined;
       const resolveLocatorRoot = async (
@@ -2433,18 +2441,15 @@ class Page {
           ? { frameId: resolved.frameId, frameProvenance: "frame" }
           : { frameProvenance: "page" };
       };
+      const snapshotParams = () => ({
+        ...(root === undefined ? {} : { root }),
+        ...(rootFrameId === undefined ? {} : { frameId: rootFrameId }),
+        scope: snapshotScope,
+        includeActionMarks: options.includeActionMarks ?? true,
+        includeStableLocator: options.includeStableLocator ?? true,
+      });
       const capture = () =>
-        this.#services.snapshot(
-          {
-            ...snapshotOptions,
-            ...(root === undefined ? {} : { root }),
-            ...(rootFrameId === undefined ? {} : { frameId: rootFrameId }),
-            scope: snapshotScope,
-            includeActionMarks: options.includeActionMarks ?? true,
-            includeStableLocator: options.includeStableLocator ?? true,
-          },
-          { targetId: page.targetId },
-        );
+        this.#services.snapshot(snapshotParams(), { targetId: page.targetId });
       // An input action that triggers a navigation returns before the new
       // document commits, so the commit often lands inside the very next
       // snapshot. A capture that straddles a commit mixes two documents and is
@@ -2569,7 +2574,18 @@ class Page {
       // The first read of content renders the ids registered above. The
       // browser also appends the viewport footer, from the same layout pass.
       const content = result?.content || "";
-      return `${await this.#snapshotHeader(page)}\n${content}`;
+      const { header, url } = await this.#snapshotHeader(page);
+      return rememberSnapshot(
+        `${header}\n${content}`,
+        snapshotPage(this.spaceId, page.targetId),
+        JSON.stringify([
+          this.label,
+          url,
+          [...documents].sort(),
+          snapshotParams(),
+        ]),
+        diff === false || url === undefined,
+      );
     });
   }
 
@@ -4313,7 +4329,7 @@ class Page {
     if (invalidated || dirty) await this.#saveRefs(stored);
   }
 
-  async #snapshotHeader(page: PageTarget): Promise<string> {
+  async #snapshotHeader(page: PageTarget) {
     try {
       const [tabs, ledger] = await Promise.all([
         this.#services.listTabs(),
@@ -4327,7 +4343,7 @@ class Page {
         tabs,
       });
     } catch {
-      return `[${this.label}]`;
+      return { header: `[${this.label}]`, url: undefined };
     }
   }
 
@@ -4354,7 +4370,7 @@ function snapshotSourceHeader(input: {
   ledger: PageLedger;
   pageBudget: number;
   tabs: RuntimeTab[];
-}): string {
+}) {
   const current = input.tabs.find(
     (tab) => tab.targetId === input.currentTargetId,
   );
@@ -4364,7 +4380,10 @@ function snapshotSourceHeader(input: {
     budgeted >= input.pageBudget - 1
       ? ` | budget ${budgeted}/${input.pageBudget}`
       : "";
-  return `[${input.currentLabel} ${JSON.stringify(title)}${budget}]`;
+  return {
+    header: `[${input.currentLabel} ${JSON.stringify(title)}${budget}]`,
+    url: current?.url,
+  };
 }
 
 async function evaluateInSession<T>(

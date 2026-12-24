@@ -83,7 +83,9 @@ test("schema-driven option validation rejects unknown and invalid fields", () =>
   validatePublicApiOptions("Page.snapshot", {
     scope: "subtree",
     root: "@21",
+    diff: false,
   });
+  validatePublicApiOptions("Page.snapshot", { diff: true });
   validatePublicApiOptions("TaskSpace.finish", { keep: [] });
   validatePublicApiOptions("TaskSpace.finish", { keep: ["p2"] });
   validatePublicApiOptions("TaskSpace.finish", { keep: "all" });
@@ -130,6 +132,10 @@ test("schema-driven option validation rejects unknown and invalid fields", () =>
   assert.throws(
     () => validatePublicApiOptions("Page.snapshot", { root: 21 }),
     /root must be a non-empty string/,
+  );
+  assert.throws(
+    () => validatePublicApiOptions("Page.snapshot", { diff: "false" }),
+    /page\.snapshot diff must be boolean/,
   );
   assert.throws(
     () => validatePublicApiOptions("Page.waitForFunction", { polling: 0 }),

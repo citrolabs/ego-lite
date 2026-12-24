@@ -20,6 +20,7 @@ import {
 } from "../dist/src/browser-runtime.js";
 import { PageLedgerStore } from "../dist/src/page-ledger.js";
 import {
+  createRoundConsole,
   finalizeRoundStatus,
   flushSink,
   resetSink,
@@ -3552,6 +3553,51 @@ test("snapshot activates the addressed page, not whichever tab was current", asy
   });
 });
 
+test("the same snapshot text across a scope switch, SPA navigation or reload prints in full", async (t) => {
+  await withFixture(async (fixture) => {
+    const previous = process.env.EGO_BROWSER_STATE_DIR;
+    process.env.EGO_BROWSER_STATE_DIR = fixture.rootDir;
+    resetSink();
+    t.after(() => {
+      resetSink();
+      if (previous === undefined) delete process.env.EGO_BROWSER_STATE_DIR;
+      else process.env.EGO_BROWSER_STATE_DIR = previous;
+    });
+    let loaderId = "main-document";
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(...args) {
+        const result = await fixture.services.cdp(...args);
+        if (args[0] === "Page.getFrameTree")
+          result.frameTree.frame.loaderId = loaderId;
+        return result;
+      },
+      async snapshot() {
+        return { content: "root", refs: [] };
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/one");
+    async function display(options) {
+      const text = await page.snapshot(options);
+      assert.ok(text.endsWith("\nroot"));
+      createRoundConsole().log(text);
+      return capturedRoundOutput().startsWith(text + "\n");
+    }
+    assert.equal(await display(), true);
+    assert.equal(await display({ diff: true }), false);
+    assert.equal(await display({ scope: "full_page" }), true);
+    assert.equal(await display(), true);
+    assert.equal(await display({ includeStableLocator: false }), true);
+    assert.equal(await display(), true);
+    fixture.tabs.get(page.targetId).url = "https://example.test/two";
+    assert.equal(await display(), true);
+    assert.equal(await display(), false);
+    loaderId = "next-document";
+    assert.equal(await display(), true);
+    assert.equal(await display(), false);
+    assert.equal(await display({ diff: false }), true);
+  });
+});
+
 test("snapshot defaults to the viewport, reports its source, and validates options", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
@@ -3567,7 +3613,7 @@ test("snapshot defaults to the viewport, reports its source, and validates optio
       includeStableLocator: true,
     });
 
-    await page.snapshot({ scope: "full_page" });
+    await page.snapshot({ scope: "full_page", diff: false });
     assert.deepEqual(fixture.snapshotOptions.at(-1), {
       scope: "full_page",
       includeActionMarks: true,
@@ -3603,8 +3649,8 @@ test("snapshot defaults to the viewport, reports its source, and validates optio
     );
 
     await assert.rejects(
-      () => page.snapshot({ diff: true }),
-      /page\.snapshot received unknown option: diff/,
+      () => page.snapshot({ diff: "yes" }),
+      /page\.snapshot diff must be boolean/,
     );
   });
 });

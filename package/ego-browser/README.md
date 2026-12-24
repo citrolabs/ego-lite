@@ -52,6 +52,8 @@ src/
   run.ts                 CLI entry; reads stdin, injects helpers, executes
   helpers.ts             public helper surface (re-exports + glue)
   page-model.ts          TaskSpace/Page lifecycle and operations
+  snapshot-output.ts     printed snapshot history for the round console
+  snapshot-diff.ts       line comparison and contextual display
   public-api-schema.ts   v2 validation, help, and reference source
   browser-runtime.ts     bridge to globalThis.ego (CDP, sessions, events)
   element-resolver.ts    resolves @N / CSS / XPath / ARIA targets
@@ -78,6 +80,7 @@ existing scripts.
 
 - The browser runtime owns tabs, task spaces, CDP transport, snapshots, and event delivery. This package keeps only agent-facing ergonomics.
 - Snapshot helpers use the browser runtime contract: `ego.snapshot({ scope, root, includeActionMarks, includeStableLocator })`; the Page API resolves a subtree `root` from a Page-scoped snapshot ref before invoking it.
+- `page.snapshot()` always returns the complete string for the requested scope. When logging just that string with `console.log` or `console.info`, the SDK can show changes since the last display on this Page. `+` and `-` mean entering and leaving the observed scope. `~` shows the current state and `unchanged` means the body is identical. First use, navigation, scope switches, large changes and `diff: false` display the complete snapshot and refresh the comparison. The SDK caches line fingerprints, indentation and refs locally for comparison across rounds.
 - V2 Page refs are SDK-assigned ids bound to a frame, document, and backend node. Input actions preserve refs to unchanged nodes, allowing consecutive ref actions. Partial snapshots retain omitted refs; full-page snapshots replace the active set. The Page ledger persists mappings and invalidation across Agent rounds. Missing, stale, or unresolvable refs require a fresh snapshot rather than native renumbering or role/name fallback.
 - Page selectors search the top document first. Input actions search frames
   when the top document has no match usable for that action, then require one

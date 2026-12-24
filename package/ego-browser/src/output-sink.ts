@@ -2,6 +2,11 @@ import { writeSync } from "node:fs";
 
 import { formatCliLogValue } from "./format.js";
 import {
+  loggedSnapshot,
+  printSnapshot,
+  resetSnapshots,
+} from "./snapshot-output.js";
+import {
   consumeUnhandledPageNotices,
   resetPageNotices,
   type UnhandledPageNotice,
@@ -33,7 +38,11 @@ type LifecycleLike = {
 
 export type RoundConsole = Pick<Console, "log" | "info" | "warn" | "error">;
 
-type BufferedChunk = { chunk: string; error: boolean };
+type BufferedChunk = {
+  chunk: string;
+  error: boolean;
+  snapshot?: ReturnType<typeof loggedSnapshot>;
+};
 
 let buffer: BufferedChunk[] = [];
 let hardStopMessage: string | null = null;
@@ -80,13 +89,17 @@ export function bufferErrorOutput(chunk: string): void {
 export function createRoundConsole(
   writeLine?: (line: string) => void,
 ): RoundConsole {
-  const out = writeLine ?? bufferOutput;
+  const out = (...args: unknown[]) => {
+    const chunk = line("", args);
+    if (writeLine) writeLine(chunk);
+    else buffer.push({ chunk, error: false, snapshot: loggedSnapshot(args) });
+  };
   const err = writeLine ?? bufferErrorOutput;
   const line = (prefix: string, args: unknown[]) =>
     `${prefix}${args.map(formatCliLogValue).join(" ")}\n`;
   return Object.freeze({
-    log: (...args: unknown[]) => out(line("", args)),
-    info: (...args: unknown[]) => out(line("", args)),
+    log: out,
+    info: out,
     warn: (...args: unknown[]) => err(line("[warn] ", args)),
     error: (...args: unknown[]) => err(line("[error] ", args)),
   });
@@ -186,8 +199,10 @@ export function flushSink(
     }
   } else {
     if (!thrown) for (const chunk of preface) stream.write(chunk);
-    for (const { chunk, error } of buffer) {
-      (error ? errorStream : stream).write(chunk);
+    for (const { chunk, error, snapshot } of buffer) {
+      if (snapshot)
+        printSnapshot(chunk, snapshot, (value) => stream.write(value), thrown);
+      else (error ? errorStream : stream).write(chunk);
     }
     const status = formatRoundStatus(pageNotices);
     if (status.remainingNotices.length > 0) {
@@ -195,6 +210,7 @@ export function flushSink(
     }
     if (status.line) stream.write(status.line);
   }
+  resetSnapshots();
   buffer = [];
   preface = [];
 }
@@ -222,6 +238,7 @@ export async function finalizeRoundStatus({
 
 /** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */
 export function resetSink(): void {
+  resetSnapshots();
   buffer = [];
   hardStopMessage = null;
   flushed = false;
