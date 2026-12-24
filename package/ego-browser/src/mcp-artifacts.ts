@@ -2,7 +2,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { assertCurrentRound, isMcpMode } from "./mcp-context.js";
+import {
+  assertCurrentRound,
+  isMcpMode,
+  mcpUserInControl,
+} from "./mcp-context.js";
 import { throwIfAmbientAborted } from "./plugin-hooks.js";
 
 export type RoundFiles = {
@@ -71,6 +75,7 @@ export function reserveScreenshot(
     path: path ?? managed,
     async record(bytes: Buffer) {
       assertCurrentRound();
+      if (mcpUserInControl()) return;
       throwIfAmbientAborted();
       if (path !== undefined) {
         if (
@@ -82,6 +87,7 @@ export function reserveScreenshot(
         await writeFile(managed, bytes, { flag: "wx", mode: 0o600 });
       }
       assertCurrentRound();
+      if (mcpUserInControl()) return;
       const png =
         bytes.length >= 24 &&
         bytes.toString("ascii", 1, 4) === "PNG" &&
@@ -114,7 +120,7 @@ export async function recordDownload(
   destination: string,
   source: Buffer | string,
 ): Promise<void> {
-  if (!isMcpMode()) return;
+  if (!isMcpMode() || mcpUserInControl()) return;
   const files = roundFiles();
   if (!inDirectory(destination, files.download_dir)) return;
   const hash = createHash("sha256");
@@ -130,6 +136,7 @@ export async function recordDownload(
     size = source.length;
   }
   assertCurrentRound();
+  if (mcpUserInControl()) return;
   artifacts.push({
     kind: "download",
     run_id: files.run_id,

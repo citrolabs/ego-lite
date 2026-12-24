@@ -8,6 +8,7 @@ import {
   assertCurrentRound,
   isStaleRound,
 } from "./mcp-context.js";
+import { observeMissingPageMethods } from "./page-method-hint.js";
 import { recordDownload, reserveScreenshot } from "./mcp-artifacts.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
@@ -2268,6 +2269,10 @@ class Download {
 }
 
 class Page {
+  static {
+    observeMissingPageMethods(this.prototype, (value) => #task in value);
+  }
+
   readonly label: string;
   readonly spaceId: number;
   readonly mouse: PageMouse;

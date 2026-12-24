@@ -282,7 +282,20 @@ export function buildEgoError(
     // catches it even when the agent's own try/catch later swallows the thrown Error.
     // The op-less owned message is the one the agent should see, regardless of which
     // operation surfaced it.
-    markHardStop(message, code);
+    // Only pass known native reason codes into the MCP record. The original
+    // error text may contain site data, and the script may catch the error.
+    const reason =
+      isMcpMode() && code === "EGO_TASK_SPACE_USER_IN_CONTROL"
+        ? nativeErrorText(err)
+        : undefined;
+    markHardStop(
+      message,
+      code,
+      reason === "manual_takeover" ||
+        Object.hasOwn(USER_CONTROL_REASONS, reason)
+        ? reason
+        : undefined,
+    );
   }
   const text = op ? `${op}: ${message}` : message;
   const error: Error & { error_code?: string; operation?: string } = new Error(

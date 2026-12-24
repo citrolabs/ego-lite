@@ -10,12 +10,17 @@ import { parse } from "acorn";
 
 import { formatCliLogValue } from "./format.js";
 import * as helpers from "./helpers.js";
+import {
+  appendPageMethodHint,
+  resetPageMethodHint,
+} from "./page-method-hint.js";
 import { addPageContextHint } from "./page-context-guard.js";
 import { installBackgroundMaintenance } from "./plugins/background.js";
 import {
   bufferOutput,
   createRoundConsole,
   finalizeRoundStatus,
+  hardStop,
   flushSink,
   resetSink,
 } from "./output-sink.js";
@@ -95,6 +100,7 @@ async function execute(
   stdout: WritableLike,
   stderr: WritableLike,
 ) {
+  resetPageMethodHint();
   resetSink();
   const ego = (globalThis as { ego?: unknown }).ego;
   // Official plugins download in a background round, never in this one.
@@ -125,6 +131,7 @@ async function execute(
     // failed for another reason still reports where its task spaces were left.
     await finalizeRoundStatus({ thrown: true });
     flushSink(stdout, true, stderr);
+    if (!hardStop()) appendPageMethodHint(error);
     throw addPageContextHint(error);
   }
   await finalizeRoundStatus();

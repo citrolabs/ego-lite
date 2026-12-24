@@ -1,3 +1,7 @@
+import {
+  appendPageMethodHint,
+  resetPageMethodHint,
+} from "./page-method-hint.js";
 import { randomUUID } from "node:crypto";
 import {
   lstatSync,
@@ -35,6 +39,7 @@ import {
   type TaskSnapshot,
 } from "./mcp-task.js";
 import {
+  discardMcpStreams,
   flushSink,
   hardStop,
   markHardStop,
@@ -83,6 +88,7 @@ let blocked = false;
 let idleTimer: NodeJS.Timeout | undefined;
 const IDLE_MS = 60 * 60 * 1000;
 const FINISHED_MS = 5_000;
+const OUTPUT_MARKER = "[ego-mcp-v1]\n";
 
 function armIdleTimer(finished: boolean): void {
   // In the embedded host exit(0) releases this Runtime only. Do not keep the
@@ -227,6 +233,7 @@ const control = Object.freeze({
 });
 
 function start({ id }: ScriptEvent): void {
+  resetPageMethodHint();
   if (!Number.isSafeInteger(id) || id < 1) return;
   clearTimeout(idleTimer);
   if (session && active) blocked = true;
@@ -237,10 +244,11 @@ function start({ id }: ScriptEvent): void {
   resetRoundFiles();
   resetUserControlProbe();
   // The CLI interprets a bare JSON object containing success:false as failure.
-  if (id >= 3) process.stdout.write("[ego-mcp-v1]\n");
+  if (id >= 3) process.stdout.write(OUTPUT_MARKER);
 }
 
 function diagnostic(error: unknown) {
+  appendPageMethodHint(error);
   try {
     const value = error as Record<string, unknown>;
     const code =
@@ -288,22 +296,36 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
   }
   if (!isCurrentRound()) return;
   const entered = round.phase === "entered";
-  const result = entered ? taskResult() : { task: null, pages: [] };
+  const result = entered
+    ? taskResult(!!thrown)
+    : { task: null, pages: [], control: undefined };
   if (entered && !thrown && !hardStop()) await runRoundFinalizers(deadline);
   if (!isCurrentRound()) return;
   const stop = hardStop();
-  const status = stop ? "stopped" : thrown || !entered ? "failed" : "completed";
+  // A confirmed handoff is successful but still hits the output barrier.
+  // Never forward logs, finalizers, files or page state after losing control.
+  const handedOff = result.control?.kind === "handed_off";
+  const status =
+    stop && !handedOff
+      ? "stopped"
+      : thrown || !entered
+        ? "failed"
+        : "completed";
   const notices = stop || thrown ? [] : roundNotices();
-  flushSink(process.stdout, !!thrown, process.stderr);
+  if (stop) discardMcpStreams(OUTPUT_MARKER);
+  flushSink(process.stdout, !!thrown || handedOff, process.stderr);
   publish(round.id + ".ended", round, {
     phase: "ended",
     run_id: round.run_id ?? null,
     execution: { entered, status },
     task: result.task,
+    control: result.control,
     pages: stop ? [] : result.pages,
     notices,
     artifacts: stop ? [] : roundArtifacts(),
-    error: stop ?? (status === "failed" ? diagnostic(error) : null),
+    error: handedOff
+      ? null
+      : (stop ?? (status === "failed" ? diagnostic(error) : null)),
   });
   return result.task?.state === "finished";
 }
@@ -313,6 +335,7 @@ async function end(event: ScriptEvent): Promise<void> {
   if (!round || round.id !== event.id || round.ending) return;
   round.ending = true;
   if (!session) {
+    if (event.thrown && !hardStop()) appendPageMethodHint(event.error);
     active = undefined;
     return;
   }

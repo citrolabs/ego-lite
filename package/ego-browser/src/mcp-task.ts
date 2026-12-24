@@ -7,7 +7,12 @@ import {
   setMcpTaskGuard,
   markMcpUserBoundary,
 } from "./mcp-context.js";
-import { hardStop, markHardStop } from "./output-sink.js";
+import {
+  hardStop,
+  markHardStop,
+  pauseMcpStreams,
+  resumeMcpStreams,
+} from "./output-sink.js";
 import { peekUnhandledPageNotices } from "./page-discovery.js";
 import { runtimeInstanceId } from "./page-ledger.js";
 import {
@@ -43,6 +48,8 @@ let resolving: Promise<TaskSpace> | undefined;
 let creating = false;
 let finishing = false;
 let verified = false;
+// Keep events local to this round. The snapshot persists only ownership.
+let controlChange: "handed_off" | "returned" | undefined;
 
 function unavailable(message: string): Error {
   return Object.assign(new Error(message), {
@@ -65,6 +72,7 @@ function assertCompatible({ name, profileId }: TaskOptions): void {
 }
 
 export function beginTaskRound(snapshot: TaskSnapshot | null): void {
+  controlChange = undefined;
   if (creating || finishing || resolving)
     throw unavailable("The previous task operation was not confirmed.");
   if (
@@ -92,6 +100,7 @@ export function beginTaskRound(snapshot: TaskSnapshot | null): void {
       );
     }
     binding ??= { ...snapshot };
+    if (binding.state === "user_control") pauseMcpStreams();
     handle ??= boundHandle(binding);
     // A takeover and return can both happen between two scripts, including
     // while recovering a session. Ownership now says nothing about who opened
@@ -101,6 +110,7 @@ export function beginTaskRound(snapshot: TaskSnapshot | null): void {
   }
   verified = false;
   setMcpTaskGuard({
+    userInControl: () => binding?.state === "user_control",
     async select(spaceId) {
       if (
         spaceId !== binding?.id ||
@@ -125,6 +135,8 @@ export function beginTaskRound(snapshot: TaskSnapshot | null): void {
     handOff() {
       setMcpEventCapture(false);
       binding.state = "user_control";
+      pauseMcpStreams();
+      controlChange = "handed_off";
       markMcpUserBoundary(binding.id);
       verified = false;
     },
@@ -177,6 +189,7 @@ async function verifyOwnership(
   if (space.ownership === "agentDelegatedToUser") {
     setMcpEventCapture(false);
     snapshot.state = "user_control";
+    pauseMcpStreams();
     markMcpUserBoundary(snapshot.id);
     if (waiting) return false;
     throw buildEgoError(
@@ -186,6 +199,10 @@ async function verifyOwnership(
   }
   if (space.ownership !== "agent")
     throw unavailable("Task ownership could not be verified.");
+  if (snapshot.state === "user_control") {
+    resumeMcpStreams();
+    controlChange = "returned";
+  }
   if (snapshot.state !== "pending") snapshot.state = "active";
   verified = true;
   setMcpEventCapture(true);
@@ -339,19 +356,47 @@ function observedState(
   }
 }
 
-export function taskResult() {
+function controlEvent(
+  previous: TaskSnapshot["state"] | undefined,
+  thrown: boolean,
+) {
+  if (
+    binding?.state === "active" &&
+    (previous === "user_control" || controlChange === "returned")
+  )
+    return { kind: "returned" };
+  if (binding?.state !== "user_control") return undefined;
+  const stop = hardStop();
+  if (!stop && !thrown && controlChange === "handed_off")
+    return { kind: "handed_off" };
+  // Native manual_takeover is also used after handOff(). A bare ownership
+  // change cannot tell us who initiated the transfer.
+  if (stop?.reason === "manual_takeover") {
+    if (previous === "active" && controlChange !== "handed_off")
+      return { kind: "taken_over" };
+  } else if (stop?.reason) {
+    return { kind: "prompt", reason: stop.reason };
+  }
+  return { kind: "user_control" };
+}
+
+export function taskResult(thrown: boolean) {
   const status = binding && roundSpaceStatus(binding.id);
   const unfinished = creating || finishing || !!resolving;
+  const previous = binding?.state;
   if (binding && binding.state !== "finished" && binding.state !== "pending") {
     binding.state = observedState(status?.state, unfinished);
-    if (binding.state === "user_control" || binding.state === "invalid") {
-      buildEgoError({
-        error_code:
-          binding.state === "user_control"
-            ? "EGO_TASK_SPACE_USER_IN_CONTROL"
-            : "EGO_TASK_SPACE_INACTIVE",
-      });
-    }
+  }
+  const control = controlEvent(previous, thrown);
+  // The round-end ownership read may be the first verified handback.
+  if (control?.kind === "returned") resumeMcpStreams();
+  if (binding?.state === "user_control" || binding?.state === "invalid") {
+    buildEgoError({
+      error_code:
+        binding.state === "user_control"
+          ? "EGO_TASK_SPACE_USER_IN_CONTROL"
+          : "EGO_TASK_SPACE_INACTIVE",
+    });
   }
   const uncertain =
     unfinished || binding?.state === "pending" || binding?.state === "unknown";
@@ -373,5 +418,5 @@ export function taskResult() {
       )?.openerLabel,
     }),
   );
-  return { task: binding ? { ...binding } : null, pages };
+  return { task: binding ? { ...binding } : null, pages, control };
 }

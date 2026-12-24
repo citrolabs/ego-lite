@@ -64,7 +64,7 @@ const browser = spawn(
 );
 const exited = once(browser, "exit");
 
-function execute(code, session, expectedExit = 0) {
+function execute(code, session, expectedExit = 0, checkError) {
   assert.equal(browser.exitCode, null);
   const flags = session ? ["--session", session, "--timeout-ms=15000"] : [];
   const result = spawnSync(cli, [...args, ...flags], {
@@ -76,7 +76,14 @@ function execute(code, session, expectedExit = 0) {
   });
   if (result.error) throw result.error;
   assert.equal(result.status, expectedExit, result.stderr);
+  checkError?.(result.stderr);
   return result.stdout.trim();
+}
+
+function checkLocatorHint(stderr) {
+  assert.match(stderr, /TypeError: page\.locator is not a function\n    at /);
+  assert.equal(stderr.match(/page\.locator\(\) is unavailable/g)?.length, 1);
+  assert.match(stderr, /page\.snapshot\(\).*page\.click\(ref\)/);
 }
 
 function checkCliAndSession() {
@@ -96,6 +103,15 @@ function checkCliAndSession() {
   assert.match(help, /returns:string/);
   assert.doesNotMatch(help, /emit\?|\[ego-mcp-v1\]/);
   execute('throw new Error("cli-error")', undefined, 1);
+  execute(
+    'const task=await createTaskSpace("CLI hint");const page=task.page("p1");await page.locator("button")',
+    undefined,
+    1,
+    checkLocatorHint,
+  );
+  execute(
+    'const task=await useTaskSpace("CLI hint");await task.finish({keep:[]})',
+  );
   console.log("CLI passed");
   const session = "manual-" + randomUUID();
   const run = (code, exit) => execute(code, session, exit);
@@ -199,7 +215,7 @@ async function checkRepl() {
   console.log("Interactive REPL passed");
 }
 
-function checkMcpDialog() {
+async function checkMcpDialog() {
   const session = "dialog-" + randomUUID();
   const generation = { version: 1, generation: randomUUID() };
   const dir = (name) => mkdirSync(join(root, name), { recursive: true });
@@ -211,32 +227,55 @@ function checkMcpDialog() {
   };
   const record = (name) =>
     JSON.parse(readFileSync(join(control_dir, name + ".json"), "utf8"));
-  const call = (method, args, code = "") =>
+  const call = (
+    method,
+    args,
+    code = "",
+    checkError,
+    expectedExit = checkError ? 1 : 0,
+  ) =>
     execute(
       "void __egoMcp." + method + "(" + JSON.stringify(args) + ");\n" + code,
       session,
+      expectedExit,
+      checkError,
     );
   call("init", { ...generation, control_dir });
   call("probe", generation);
   let task = null;
   let round = record("probe").round_id;
-  function run(code) {
+  function run(code, status = "completed", control, checkStderr) {
     const out = call(
       "begin",
       { ...generation, ...paths, task, run_id: randomUUID() },
       code,
+      checkStderr,
+      0,
     );
     const result = record(++round + ".ended");
-    assert.equal(
-      result.execution.status,
-      "completed",
-      JSON.stringify(result.error),
-    );
+    assert.equal(result.execution.status, status, JSON.stringify(result.error));
+    assert.deepEqual(result.control, control);
+    if (result.task?.state === "user_control") {
+      assert.equal(out, "[ego-mcp-v1]");
+      assert.deepEqual(result.pages, []);
+      assert.deepEqual(result.artifacts, []);
+      if (status === "completed") assert.equal(result.error, null);
+    }
     assert.match(out, /^\[ego-mcp-v1\]/);
     task = result.task;
     return out;
   }
   run('const task=await egoRepl.task();const page=task.page("p1");');
+  call(
+    "begin",
+    { ...generation, ...paths, task, run_id: randomUUID() },
+    'await page.locator("button")',
+    checkLocatorHint,
+  );
+  const failed = record(++round + ".ended");
+  assert.equal(failed.execution.status, "failed");
+  assert.equal(failed.error.message, "page.locator is not a function");
+  task = failed.task;
   for (const [event, action, expected] of [
     ["click", "acceptDialog", "yes"],
     ["mousedown", "dismissDialog", "no"],
@@ -253,6 +292,66 @@ function checkMcpDialog() {
       new RegExp(expected),
     );
   }
+  run(
+    'await page.screenshot(); console.log("private"); await task.handOff();',
+    "completed",
+    { kind: "handed_off" },
+  );
+  assert.equal(task.state, "user_control");
+  run('try { await task.tabs() } catch {} console.log("private")', "stopped", {
+    kind: "user_control",
+  });
+  // An independent CLI fixture drives the isolated test window's ownership.
+  // The SDK session can only observe this transition, never request it.
+  execute(`await ego.takeOverTaskSpace(${task.id})`);
+  run("void (await egoRepl.task())", "completed", { kind: "returned" });
+  assert.equal(task.state, "active");
+  execute(`await ego.handOffTaskSpace(${task.id})`);
+  run('console.log("private")', "stopped", { kind: "user_control" });
+  execute(`await ego.takeOverTaskSpace(${task.id})`);
+  run("await task.waitForControl()", "completed", { kind: "returned" });
+  assert.equal(task.state, "active");
+  // A second isolated CLI acts as the user while the original call waits.
+  const fixture = spawn(
+    cli,
+    [
+      ...args,
+      "-e",
+      `
+    const deadline = Date.now() + 8000;
+    while (true) {
+      const { taskSpaces } = await ego.listTaskSpaces();
+      if (taskSpaces.some(s => s.id === ${task.id} && s.ownership === "agentDelegatedToUser")) break;
+      if (Date.now() >= deadline) throw new Error("No handoff to return");
+      await new Promise(r => setTimeout(r,25));
+    }
+    await ego.takeOverTaskSpace(${task.id});
+  `,
+    ],
+    { cwd, env, stdio: "ignore", timeout: 12000 },
+  );
+  const fixtureExit = once(fixture, "exit");
+  const output = run(
+    `
+    process.stdout.write("before ");
+    process.stderr.write("before ");
+    console.log("before-sdk");
+    await task.handOff();
+    process.stdout.write("private");
+    process.stderr.write("private");
+    console.log("private");
+    await task.waitForControl({timeout:10000,interval:25});
+    process.stdout.write("after ");
+    process.stderr.write("after");
+    console.log("after-sdk");
+  `,
+    "completed",
+    { kind: "returned" },
+    (stderr) => assert.equal(stderr.trim(), "before after"),
+  );
+  assert.equal((await fixtureExit)[0], 0);
+  assert.equal(output, "[ego-mcp-v1]\nbefore after before-sdk\nafter-sdk");
+  console.log("MCP handoff and return passed");
   run("await task.finish({keep:[]})");
   assert.equal(task.state, "finished");
   console.log("MCP dialog recovery passed");
@@ -285,7 +384,7 @@ try {
   await delay(1000);
   checkCliAndSession();
   await checkRepl();
-  checkMcpDialog();
+  await checkMcpDialog();
   if (process.argv.includes("--suite")) await checkSuite();
 } finally {
   if (browser.exitCode === null && !browser.signalCode) browser.kill("SIGTERM");

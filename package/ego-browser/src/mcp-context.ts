@@ -41,6 +41,7 @@ export function assertCurrentRound(): void {
 }
 
 type TaskGuard = {
+  userInControl(): boolean;
   select(spaceId: number): Promise<void>;
   probe(spaceId: number): Promise<boolean>;
   handOff(): void;
@@ -50,6 +51,11 @@ let guard: TaskGuard | undefined;
 
 export function setMcpTaskGuard(value: TaskGuard): void {
   guard = value;
+}
+
+/** A handoff and verified return can both occur in one program. */
+export function mcpUserInControl(): boolean {
+  return enabled && !!guard?.userInControl();
 }
 
 /** Only the MCP binding may select a native space in this mode. */

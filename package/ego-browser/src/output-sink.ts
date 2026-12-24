@@ -1,6 +1,11 @@
 import { writeSync } from "node:fs";
 
-import { isCurrentRound, isMcpMode, isStaleRound } from "./mcp-context.js";
+import {
+  isCurrentRound,
+  isMcpMode,
+  isStaleRound,
+  mcpUserInControl,
+} from "./mcp-context.js";
 import { ambientAbortSignal } from "./plugin-hooks.js";
 import { formatCliLogValue } from "./format.js";
 import {
@@ -38,7 +43,9 @@ export type RoundConsole = Pick<Console, "log" | "info" | "warn" | "error">;
 type BufferedChunk = { chunk: string; error: boolean };
 
 let buffer: BufferedChunk[] = [];
+let beforeHandoff: { stdout: string; stderr: string } | undefined;
 let hardStopCode: string | undefined;
+let hardStopReason: string | undefined;
 let hardStopMessage: string | null = null;
 let flushed = false;
 let lifecycleHooked = false;
@@ -65,17 +72,46 @@ export type RoundFinalizer = () => Promise<RoundFinalizerResult | undefined>;
 export type RoundFinalizerResult = { text: string; commit?: () => void };
 const FINALIZER_TIMEOUT_MS = 5_000;
 
+// Direct process.stdout/stderr writes bypass the SDK console buffer. The
+// embedded runtime already captures them per program, including its marker.
+export function pauseMcpStreams(): void {
+  beforeHandoff ??= globalThis.__egoNodeOutputCapture?.take?.();
+}
+
+export function resumeMcpStreams(): void {
+  if (!beforeHandoff) return;
+  const { stdout, stderr } = beforeHandoff;
+  beforeHandoff = undefined;
+  globalThis.__egoNodeOutputCapture.clear();
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+}
+
+export function discardMcpStreams(marker: string): void {
+  beforeHandoff = undefined;
+  const capture = globalThis.__egoNodeOutputCapture;
+  if (capture?.clear) {
+    capture.clear();
+    process.stdout.write(marker);
+  }
+}
+
+function acceptingOutput(): boolean {
+  return (
+    isCurrentRound() &&
+    (!isMcpMode() || (!mcpUserInControl() && !ambientAbortSignal()?.aborted))
+  );
+}
+
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 export function bufferOutput(chunk: string): void {
-  if (!isCurrentRound() || (isMcpMode() && ambientAbortSignal()?.aborted))
-    return;
+  if (!acceptingOutput()) return;
   buffer.push({ chunk, error: false });
 }
 
 /** Buffer one chunk for stderr; it keeps its place among the stdout chunks. */
 export function bufferErrorOutput(chunk: string): void {
-  if (!isCurrentRound() || (isMcpMode() && ambientAbortSignal()?.aborted))
-    return;
+  if (!acceptingOutput()) return;
   buffer.push({ chunk, error: true });
 }
 
@@ -103,21 +139,26 @@ export function createRoundConsole(
 export function hardStop() {
   return hardStopMessage === null
     ? undefined
-    : { code: hardStopCode, message: hardStopMessage };
+    : { code: hardStopCode, message: hardStopMessage, reason: hardStopReason };
 }
 
 /** Preserve the first hard stop so later cleanup errors do not override it. */
-export function markHardStop(message: string, code?: string): void {
+export function markHardStop(
+  message: string,
+  code?: string,
+  reason?: string,
+): void {
   if (hardStopsSuppressed > 0 || isStaleRound()) return;
   if (hardStopMessage === null) {
     hardStopMessage = message;
     hardStopCode = code;
+    hardStopReason = reason;
   }
 }
 
 /** Register a finalizer for the current round; see RoundFinalizer. */
 export function registerRoundFinalizer(finalizer: RoundFinalizer): void {
-  if (isCurrentRound()) finalizers.push(finalizer);
+  if (isCurrentRound() && !mcpUserInControl()) finalizers.push(finalizer);
 }
 
 /** Run registered finalizers once, each bounded by a short timeout. */
@@ -247,8 +288,10 @@ export async function finalizeRoundStatus({
 /** Clear all output and decorations before the next script. */
 export function resetSink(): void {
   buffer = [];
+  beforeHandoff = undefined;
   hardStopMessage = null;
   hardStopCode = undefined;
+  hardStopReason = undefined;
   flushed = false;
   finalizers = [];
   finalizersRun = null;

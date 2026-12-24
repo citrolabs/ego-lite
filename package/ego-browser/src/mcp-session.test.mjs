@@ -155,6 +155,16 @@ async function embedded(scenario, modules) {
     let out = "",
       err = "",
       error;
+    globalThis.__egoNodeOutputCapture = {
+      take() {
+        const result = { stdout: out, stderr: err };
+        this.clear();
+        return result;
+      },
+      clear() {
+        out = err = "";
+      },
+    };
     process.stdout.write = (s) => {
       out += s;
       return true;
@@ -397,6 +407,7 @@ test("a caught takeover discards business output, control probes wait without re
       console.error("hidden");
     });
     assert.equal(stopped.task.state, "user_control");
+    assert.deepEqual(stopped.control, { kind: "user_control" });
     assert.equal(stopped.execution.status, "stopped");
     assert.equal(stopped.out, "[ego-mcp-v1]\n");
     assert.doesNotMatch(stopped.err, /secret|hidden|takeOverTaskSpace/);
@@ -414,11 +425,152 @@ test("a caught takeover discards business output, control probes wait without re
       returned.error?.message,
     );
     assert.equal(returned.task.state, "active");
+    assert.deepEqual(returned.control, { kind: "returned" });
     assert.equal(returned.out, "[ego-mcp-v1]\nready\n");
     const ended = await run(() => task.finish({ keep: "all" }));
     assert.equal(ended.task.state, "finished");
+    assert.equal(ended.control, undefined);
     assert.equal(ended.pages[0].label, "p1");
     assert.ok(!calls.some(([method]) => method === "close"));
+  }));
+
+test("only a successful explicit handoff completes, without releasing any output", () =>
+  check(async ({ assert, run, spaces, tabs, calls }) => {
+    let task;
+    const handoff = await run(async () => {
+      task = await egoRepl.task();
+      await task.page("p1").screenshot();
+      console.log("private");
+      await task.handOff();
+      console.error("suppressed");
+      process.stdout.write("suppressed");
+      process.stderr.write("suppressed");
+    });
+    assert.equal(handoff.execution.status, "completed", handoff.error?.message);
+    assert.deepEqual(handoff.control, { kind: "handed_off" });
+    assert.equal(handoff.task.state, "user_control");
+    assert.equal(handoff.error, null);
+    assert.equal(handoff.out, "[ego-mcp-v1]\n");
+    assert.equal(handoff.err, "");
+    for (const key of ["artifacts", "pages", "notices"])
+      assert.deepEqual(handoff[key], []);
+    const before = calls.length;
+    const blocked = await run(() => egoRepl.task());
+    assert.equal(blocked.execution.status, "stopped");
+    assert.deepEqual(blocked.control, { kind: "user_control" });
+    assert.deepEqual(calls.slice(before), []);
+    tabs.push({ targetId: "personal", title: "User", active: false });
+    spaces.at(-1).ownership = "agent";
+    const restored = await run(() => egoRepl.task());
+    assert.deepEqual(restored.control, { kind: "returned" });
+    assert.equal(restored.pages[1].openedBy, "unknown");
+    assert.equal((await run(() => task.tabs())).control, undefined);
+    const ended = await run(() => task.finish({ keep: [] }));
+    assert.equal(ended.task.state, "finished");
+    assert.deepEqual(
+      tabs.map((tab) => tab.targetId),
+      ["personal"],
+    );
+    assert.equal(ended.pages[0].openedBy, "unknown");
+  }));
+
+test("a same-round wait does not publish output from the handoff interval", () =>
+  check(async ({ assert, run, spaces, modules, join, paths }) => {
+    const { registerRoundFinalizer } = await import(modules + "output-sink.js");
+    const { recordDownload } = await import(modules + "mcp-artifacts.js");
+    const result = await run(async () => {
+      const task = await egoRepl.task();
+      process.stdout.write("before ");
+      process.stderr.write("before ");
+      await task.handOff();
+      console.log("private");
+      console.warn("private");
+      process.stdout.write("private");
+      process.stderr.write("private");
+      registerRoundFinalizer(async () => ({ text: "private" }));
+      await recordDownload(
+        join(paths.download_dir, "private.txt"),
+        Buffer.from("secret"),
+      );
+      spaces.at(-1).ownership = "agent";
+      await task.waitForControl();
+      process.stdout.write("after ");
+      process.stderr.write("after");
+      console.log("verified");
+    });
+    assert.deepEqual(result.control, { kind: "returned" });
+    assert.equal(result.out, "[ego-mcp-v1]\nbefore after verified\n");
+    assert.equal(result.err, "before after");
+    assert.deepEqual(result.notices, []);
+    assert.deepEqual(result.artifacts, []);
+  }));
+
+test("a return first seen by the round-end check drops raw unverified writes", () =>
+  check(async ({ assert, run, spaces }) => {
+    await run(async () => {
+      const task = await egoRepl.task();
+      await task.handOff();
+    });
+    const result = await run(() => {
+      process.stdout.write("private");
+      process.stderr.write("private");
+      spaces.at(-1).ownership = "agent";
+    });
+    assert.deepEqual(result.control, { kind: "returned" });
+    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.equal(result.err, "");
+    const next = await run(() => process.stdout.write("normal"));
+    assert.equal(next.out, "[ego-mcp-v1]\nnormal");
+  }));
+
+test("a later error cannot be hidden by an earlier handoff", () =>
+  check(async ({ assert, run }) => {
+    const result = await run(async () => {
+      const task = await egoRepl.task();
+      await task.handOff();
+      throw new Error("private");
+    });
+    assert.equal(result.execution.status, "stopped");
+    assert.deepEqual(result.control, { kind: "user_control" });
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+  }));
+
+test("only native takeover and known prompt codes are reported, even when caught", () =>
+  check(async ({ assert, run, spaces }) => {
+    let task;
+    await run(async () => {
+      task = await egoRepl.task();
+    });
+    const list = ego.listTabs;
+    for (const [reason, expected] of [
+      ["manual_takeover", { kind: "taken_over" }],
+      ["camera", { kind: "prompt", reason: "camera" }],
+      ["usb", { kind: "prompt", reason: "usb" }],
+      ["unknown private reason", { kind: "user_control" }],
+    ]) {
+      ego.listTabs = () => {
+        spaces.at(-1).ownership = "agentDelegatedToUser";
+        return { error_code: "EGO_TASK_SPACE_USER_IN_CONTROL", error: reason };
+      };
+      const result = await run(async () => {
+        console.log("sensitive");
+        try {
+          await task.tabs();
+        } catch {}
+      });
+      assert.equal(result.execution.status, "stopped");
+      assert.deepEqual(result.control, expected);
+      assert.equal(result.task.state, "user_control");
+      assert.doesNotMatch(
+        JSON.stringify(result),
+        /sensitive|unknown private reason/,
+      );
+      ego.listTabs = list;
+      spaces.at(-1).ownership = "agent";
+      assert.deepEqual((await run(() => egoRepl.task())).control, {
+        kind: "returned",
+      });
+    }
   }));
 
 test("a restored Page cannot drain network events from a user's handoff", () =>
@@ -998,6 +1150,14 @@ test("a returned task protects pages the user opened during external control", (
     const result = await run(() => task.tabs());
     assert.equal(result.execution.status, "completed", result.error?.message);
     assert.equal(result.pages[1].openedBy, "unknown");
+    assert.deepEqual(result.control, { kind: "returned" });
+    const finish = await run(() => task.finish({ keep: [] }));
+    assert.equal(finish.task.state, "finished");
+    assert.deepEqual(
+      tabs.map(({ targetId }) => targetId),
+      ["user-tab"],
+    );
+    assert.equal(finish.pages[0].openedBy, "unknown");
   }));
 
 test("an unobserved takeover and return between scripts cannot close the user's tabs", () =>

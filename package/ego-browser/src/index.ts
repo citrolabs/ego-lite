@@ -3,6 +3,8 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { appendPageMethodHint } from "./page-method-hint.js";
+import { isMcpMode } from "./mcp-context.js";
 import { installMcpProtocol } from "./mcp-session.js";
 import { assertCliHelper } from "./ego-errors.js";
 import * as helpers from "./helpers.js";
@@ -17,6 +19,7 @@ import {
   bufferOutput,
   createRoundConsole,
   installLifecycleFlush,
+  hardStop,
   resetSink,
 } from "./output-sink.js";
 import { runMain } from "./run.js";
@@ -186,6 +189,18 @@ if (isDirectCli()) {
   }
 } else {
   installEgoSdk();
+  // Only the embedded CLI owns fatal error handlers. Its handlers print the
+  // stack and exit immediately, before lifecycle flush can see the error.
+  if (
+    globalThis.__egoNodeOutputCapture &&
+    process.listenerCount("unhandledRejection")
+  ) {
+    const onFatal = (reason: unknown) => {
+      if (!isMcpMode() && !hardStop()) appendPageMethodHint(reason);
+    };
+    process.on("uncaughtExceptionMonitor", onFatal);
+    process.prependListener("unhandledRejection", onFatal);
+  }
   // Ordinary heredocs may exit without disposeEgoSdk(). Final cleanup is
   // synchronous and idempotent, which `exit` requires.
   process.once("exit", disposeDownloadArtifacts);
