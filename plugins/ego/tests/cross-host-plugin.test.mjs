@@ -467,5 +467,7 @@ test("plugin README documents every host as a pure-Skill install", () => {
     ),
   );
   assert.match(readme, /ego-browser nodejs <<'EOF'/);
-  assertPureSkillText(readme, "plugin README");
+  assert.match(readme, /`js` tool from ego-browser MCP/);
+  assert.match(readme, /new local task without that tool/);
+  assertPureSkillText(stripMcpPointer(readme), "plugin README");
 });

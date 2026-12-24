@@ -62,7 +62,7 @@ Installa solo la skill `ego-browser`:
 npx skills add citrolabs/ego-lite
 ```
 
-La prima volta che il tuo agente esegue un task nel browser, ti guida nell'installazione dell'app ego lite.
+La Skill usa lo strumento `js` di ego-browser MCP quando è disponibile. Altrimenti, per le nuove attività locali, usa la CLI e ti aiuta a installare ego lite se necessario. Se la sandbox blocca la CLI, l’agente può configurare MCP nella stessa conversazione e riprendere l’attività. Potrebbe essere necessario ricaricare il client.
 
 **1.3 Fai configurare tutto al tuo agente**
 

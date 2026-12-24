@@ -177,7 +177,7 @@ test("dedicated MCP reference guides client setup through the browser CLI", () =
   assert.deepEqual(mcpGuide.match(/ego-browser mcp .*$/gm), [
     "ego-browser mcp request status codex --json",
     "ego-browser mcp request init codex --json",
-    "ego-browser mcp request wait REQUEST_ID --json",
+    "ego-browser mcp request wait REQUEST_ID --timeout-ms 15000 --json",
   ]);
   const collapsed = mcpGuide.replace(/\s+/g, " ");
   assert.match(
@@ -190,6 +190,9 @@ test("dedicated MCP reference guides client setup through the browser CLI", () =
   assert.match(collapsed, /100 ms/);
   assert.match(collapsed, /two[- ]second/);
   assert.match(collapsed, /never repeat `init` on timeout/);
+  assert.match(collapsed, /wait on the original status ticket/);
+  assert.match(collapsed, /unconfirmed steps.*`session`.*`run_id`.*`request_id`/);
+  assert.match(install, /outdated bundled server or SDK/);
   // Only the installed browser's MCP interface and CLI transport are documented here.
   assertPureSkillText(
     mcpGuide.replaceAll(/ego-browser\s+(?:MCP|mcp request)\b/g, "ego-browser"),

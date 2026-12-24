@@ -1,18 +1,20 @@
 # Install or upgrade ego lite
 
-Read this file only when `ego-browser` is not found, when `ego-browser skill` reports an unknown command, or when the user asks to install ego lite. For day-to-day browser work, run `ego-browser skill` and follow its output.
+Read this file for a missing CLI, unsupported `skill` or desktop request command, an outdated bundled server or SDK, or a user request to install or upgrade ego lite. For day-to-day browser work, follow the [entry Skill](../SKILL.md).
 
-The ego-browser skill depends on the ego lite browser: the `ego-browser` command is provided by the ego lite app. Once ego lite is installed and you've completed onboarding, no additional setup is normally needed.
+The ego lite app provides the local `ego-browser` command. Remote access through a standalone server does not require installing the app locally. Once ego lite is installed and you've completed onboarding, no additional setup is normally needed.
 
 ego lite website: https://lite.ego.app/
 
 ## Upgrade an older ego lite
 
-If `ego-browser` exists but `ego-browser skill` reports `Unknown command: skill`, the installed ego lite is older than this skill. Ask the user for approval, then run:
+Upgrade ego lite if its CLI lacks `skill` or the desktop request command, or its bundled server or SDK requires an update. If the user chose a standalone server, keep their path and update that server separately. For an ego lite upgrade, get approval unless already requested, then run:
 
 ```bash
 ego-browser upgrade
 ```
+
+After upgrading, restart the updated app if required and reconnect the host to load the new tools. Verify the original task before continuing.
 
 If `upgrade` is also an unknown command, reinstall with the steps for the user's operating system. Then continue with "After installing: confirm `ego-browser` is available" in that file.
 
@@ -35,4 +37,4 @@ After the app opens, wait for the user to confirm they've finished onboarding be
 
 ## After that, return to the original task
 
-Once the environment is ready, return to the user's original task: run `ego-browser skill` and follow its output.
+Return to the [entry Skill](../SKILL.md). Check the current session for the ego-browser server’s `js` tool. Resume existing tasks through the original interface.

@@ -3,15 +3,32 @@
 The ego-browser Skill has two layers:
 
 - **Entry Skill** — `skills/ego-browser/` in this repository. It is what skill
-  markets, plugins, and `~/.agents/skills/ego-browser` contain. It only tells the
-  agent to run `ego-browser skill`, plus the install guide and the
-  cookie/cache/storage guide that must be readable before ego lite exists.
+  markets, plugins, and `~/.agents/skills/ego-browser` contain. It directs new tasks
+  to the available ego-browser MCP `js` tool. New local tasks can follow
+  `ego-browser skill` when that tool is unavailable. Existing tasks stay on
+  their original interface, and remote or cloud tasks require MCP.
 - **Usage guide** — `package/ego-browser/skill-body/SKILL.md`. It is versioned
   with the SDK and printed by `ego-browser skill`, so the agent always reads the
   guide that matches the installed browser. The build renders one guide per
   operating system from this single source: passages between
   `<!-- platform: windows -->` and `<!-- /platform -->` markers (or
   `platform: macos`) only reach that platform's guide.
+
+The SDK build combines sections from the usage guide with
+`package/ego-browser/skill-body/mcp.md` and the clearing-state reference.
+The resulting topics ship inside `index.js`. In an initialized MCP session,
+`help()` prints one compact index and returns `undefined`. Named queries use the
+target SDK schema and these topics. Regular CLI scripts, manual sessions and
+the interactive REPL keep the CLI help contract. No separate MCP Skill or
+installed guide lookup is required.
+
+When a sandbox blocks the local CLI, follow the entry Skill's
+[setup guide](../skills/ego-browser/references/mcp.md). Use the desktop
+`request` commands for the current client, then check that the host can
+discover the server's `js` tool. A configured path alone does not confirm
+that the tool is loaded. Continue in the same conversation, reloading
+the client only if necessary. If an action might have run before the
+block, verify its outcome before continuing.
 
 This document lists what the ego lite app and its native `ego-browser` launcher
 must implement. Everything else lives in this repository.

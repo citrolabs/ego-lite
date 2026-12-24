@@ -6,9 +6,15 @@ and installation instructions for that host.
 
 ## Requirements
 
-- macOS or Windows with ego lite installed and open
-- `ego-browser` available on the agent's `PATH`
-- An agent host that can read Skills and execute local shell commands
+Use an agent host that can read Skills. This plugin supplies the Skill.
+It uses the `js` tool from ego-browser MCP when available in this session.
+Remote and cloud tasks require a compatible ego-browser MCP server.
+
+For a new local task without that tool, the Skill uses shell commands.
+Install ego lite on macOS or Windows and make `ego-browser` available on
+the agent's `PATH`. If a sandbox blocks the CLI, the agent can ask the
+desktop app to set up ego-browser MCP in the same conversation and
+continue the task. Some clients need a reload to see the new tool.
 
 ## Packaging
 
@@ -332,7 +338,9 @@ They load the OpenCode and DeepSeek Harness adapters after extraction outside
 the repository. These checks do not establish end-to-end compatibility in all
 ten host applications.
 
-After installation, confirm that the host discovers ego-browser and can run:
+After installation, verify that the host sees the Skill. If the `js` tool
+from ego-browser MCP is available, check its server name and description.
+For a local CLI installation, verify the command with
 
 ```bash
 ego-browser nodejs <<'EOF'
