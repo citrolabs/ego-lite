@@ -1235,9 +1235,10 @@ test("background target discovery adopts a delayed popup and reports its opener"
       },
     });
 
-    // The ledger write can become visible before discovery publishes its notice.
-    await fixture.services.gate.withSpace(7, () => undefined);
     const adopted = await waitForLedgerTarget(ledger, 7, "target-delayed");
+    // Discovery checks the opener before entering the shared gate. Once its
+    // ledger write is visible, an exclusive turn waits for the notice too.
+    await fixture.services.gate.withSpace(7, () => undefined);
     assert.equal(adopted.label, "p2");
     assert.deepEqual(consumeUnhandledPageNotices(), [
       {
