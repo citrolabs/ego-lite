@@ -13,12 +13,9 @@ const task = await egoRepl.task({
 });
 ```
 
-An omitted name is generated. A duplicate display name may get a suffix.
-A session can hold only one task. Resume with the same `session` and reuse existing bindings.
-The name and profile cannot be changed. After a JS reset, reacquire the task
-only when the original task is confirmed and under your control.
-Use `await egoRepl.task()` without arguments, then check `await task.tabs()`.
-See `help("recovery")` if a binding is missing.
+Names are for display only. An omitted name is generated. A duplicate name may get a suffix.
+A session can hold only one task. Reuse its `session` and existing bindings for follow-ups.
+The name and profile cannot be changed. See `help("recovery")` if a binding is missing.
 
 ## egoRepl.uploadDir
 
@@ -40,10 +37,15 @@ Sessions on the same profile can share sign-ins, cookies and site permissions.
 
 ## workflow
 
-One `js` call is one round in Node.js. Pass the original `session` for this goal, including follow-ups.
-If the handle is missing, recover it from the original tool result. Do not guess it from a name.
-Omit `session` only for a new goal. For a remote or cloud browser, use `device_list` and
-set `device_id` when starting. Keep the same device.
+One goal, one session. Each `js` call runs in a persistent Node.js session with top-level
+await and built-in ego-browser APIs. Omit `session` for a new goal. Pass the original `session`
+for follow-ups to reuse variables and browser state. If the handle is missing, recover it
+from the original tool result.
+
+Sessions run on the local browser. If the user requests another device, check its availability
+with `device_list`. An online device may still be unavailable for execution. If execution is
+unavailable, stop and tell the user. Do not switch devices or replay the script.
+
 Before clearing cookies, cache or storage, read `help("clearing-state")`.
 
 For a session that has never opened a task, see `help("profiles")` first if the user
@@ -103,16 +105,38 @@ For canvases, maps or editors with little DOM information, use `await page.scree
 Inspect the returned image before acting. Convert scaled preview coordinates back to
 CSS pixels, then perform the action in a later round.
 
+## keyboard
+
+Focus the intended editor first. Use `press()` for a key or a `+`-joined shortcut.
+`ControlOrMeta` uses Command on macOS and Control elsewhere.
+To replace the focused field's contents, select the text and insert the new value.
+
+```js
+await page.keyboard.press("ControlOrMeta+A");
+await page.keyboard.insertText("Updated title");
+```
+
+`insertText()` inserts plain text without key presses. On macOS and Windows,
+`paste()` uses the native paste shortcut and restores the user's clipboard.
+Pass a string for plain text or `{ text, html }` for rich text with a plain-text
+fallback. On other platforms, use `insertText()` for plain text.
+
+```js
+await page.keyboard.paste({ text: "Total", html: "<b>Total</b>" });
+```
+
+Check the result and verify one small edit before repeating it in bulk.
+
 ## handoff
 
-Ask the user to return control in the browser when ready. A reply alone does not
-restore control. Do not assume automatic resumption. `task.waitForControl()`
-only waits for a return of control and can time out. Only after control of the
-original task is confirmed, check `console.log(await task.tabs())` in the same session,
-identify the active Page and take a fresh snapshot before continuing.
+After a successful handoff, ask the user to return control in the browser when ready.
+If a browser prompt is identified, tell the user which prompt needs attention.
+If the user takes over, stop browser actions. Do not retry, reclaim control or finish.
 
-If the user takes over or the browser hands a prompt to the user, stop browser
-actions. Do not retry, reclaim control or finish.
+A chat reply alone does not restore control. `task.waitForControl()` can time out.
+Do not assume automatic resumption. Only after the browser confirms control returned,
+check `console.log(await task.tabs())` in the original session. Identify the active Page
+and take a fresh snapshot before continuing.
 
 ## TaskSpace.finish
 
@@ -178,11 +202,12 @@ A profile-wide cookie clear can sign the user out of every site. This cannot be 
 
 ## recovery
 
-If the user has control, the original task is unavailable or the outcome is unknown,
-stop. Follow the original run's status. Do not replay the action or finish the task.
+If the user has control or the original task is unavailable, stop browser actions.
+An `outcome_unknown` result is final. The action may have taken effect. The session is
+frozen. Do not poll again, replay the action, reset the session or finish the task.
 
-After a JS reset or lost bindings, only when the original task is confirmed and under
-your control, check its real tabs in the same session.
+After a JS reset or lost bindings, check tabs only if the original task still exists and
+is confirmed under your control. In the same session, run
 
 ```js
 console.log(await (await egoRepl.task()).tabs());

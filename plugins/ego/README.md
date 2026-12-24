@@ -8,7 +8,7 @@ and installation instructions for that host.
 
 Use an agent host that can read Skills. This plugin supplies the Skill.
 It uses the `js` tool from ego-browser MCP when available in this session.
-Remote and cloud tasks require a compatible ego-browser MCP server.
+The current service lists authorized devices and runs browser tasks locally.
 
 For a new local task without that tool, the Skill uses shell commands.
 Install ego lite on macOS or Windows and make `ego-browser` available on

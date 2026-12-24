@@ -153,7 +153,7 @@ function stripMcpPointer(value) {
 test("standalone Skill defers usage to the versioned guide", () => {
   const skill = readRequiredFile(standaloneSkillPath);
 
-  assert.match(skill, /^ego-browser skill$/m);
+  assert.match(skill, /Run `ego-browser skill` and follow the guide/);
   assert.match(skill, /references\/mcp\.md/);
   assertPureSkillText(stripMcpPointer(skill), "standalone Skill");
 });
@@ -180,18 +180,25 @@ test("dedicated MCP reference guides client setup through the browser CLI", () =
     "ego-browser mcp request wait REQUEST_ID --timeout-ms 15000 --json",
   ]);
   const collapsed = mcpGuide.replace(/\s+/g, " ");
+  assert.match(collapsed, /status-only request.*without installing/);
   assert.match(
     collapsed,
-    /Wait for confirmation\. .*confirm ego lite is running before sending `init`.*request init/,
+    /ask once for permission.*Wait for confirmation.*request init/,
   );
-  assert.match(collapsed, /do not open or launch ego lite yourself/);
-  assert.match(collapsed, /do not send `init` yet/);
+  assert.match(collapsed, /Do not open or launch ego lite yourself/);
+  assert.match(collapsed, /Do not send `init` while status is pending/);
   assert.match(collapsed, /Computer Use/);
-  assert.match(collapsed, /100 ms/);
-  assert.match(collapsed, /two[- ]second/);
-  assert.match(collapsed, /never repeat `init` on timeout/);
-  assert.match(collapsed, /wait on the original status ticket/);
-  assert.match(collapsed, /unconfirmed steps.*`session`.*`run_id`.*`request_id`/);
+  assert.doesNotMatch(collapsed, /100 ms|two[- ]second|appears closed/);
+  assert.match(collapsed, /Never repeat `init` on timeout/);
+  assert.match(collapsed, /either `status` or `init`.*returned `request_id`/);
+  assert.match(
+    collapsed,
+    /remains pending.*open ego lite if needed.*same request again/,
+  );
+  assert.match(
+    collapsed,
+    /unconfirmed steps.*`session`.*`run_id`.*`request_id`/,
+  );
   assert.match(install, /outdated bundled server or SDK/);
   // Only the installed browser's MCP interface and CLI transport are documented here.
   assertPureSkillText(
@@ -206,7 +213,7 @@ test("portable Skill and support files use the same heredoc contract", () => {
   const support = claudeCliSupportPaths.map(readRequiredFile).join("\n");
 
   assert.equal(portable, standalone);
-  assert.match(portable, /^ego-browser skill$/m);
+  assert.match(portable, /Run `ego-browser skill` and follow the guide/);
   assert.match(support, /ego-browser nodejs <<'EOF'/);
   assertPureSkillText(
     `${stripMcpPointer(portable)}\n${support}`,

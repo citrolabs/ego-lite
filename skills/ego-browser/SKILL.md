@@ -1,6 +1,6 @@
 ---
 name: ego-browser
-description: Use ego-browser to browse websites, fill forms, click buttons, take screenshots, extract information, sign in, test web applications, investigate bugs, or set up ego-browser. Prefer ego-browser MCP when available in the current session. For new local browser tasks, follow the CLI guide if ego-browser MCP is unavailable.
+description: Use ego-browser for all browser and web-related tasks, including browsing websites, filling forms, clicking buttons, taking screenshots, extracting page data, signing in, browser automation, web app testing, dogfooding, QA, bug investigation, and app-quality review. ego-browser is designed for both humans and AI agents. It provides access to the user's signed-in websites and personal context, and supports seamless human-agent collaboration. Also use this skill to install, configure, or troubleshoot ego-browser.
 metadata:
   version: "2.3.1"
   date: "2026-10-16"
@@ -9,14 +9,11 @@ metadata:
 
 # ego-browser
 
-Prefer ego-browser MCP when available in the current session.
-For a new local browser task, follow the CLI guide if ego-browser MCP is unavailable.
+Prefer the ego-browser MCP server's `js` tool when available in the current session.
+For new local browser tasks, follow the CLI guide if ego-browser MCP is unavailable.
 
-- Use the host's tool discovery to look for `js` on the **ego-browser** server.
-  Check the server name. A generic `node_repl.js` cannot drive this browser.
-  If available, use the ego-browser tool description and SDK `help()` directly.
-- Remote and cloud browsers require ego-browser MCP. If unavailable, follow
-  [setup and troubleshooting](references/mcp.md). Keep the requested device.
+- For another device, use ego-browser MCP and check `device_list`. If the tool is
+  unavailable, see [setup and troubleshooting](references/mcp.md). Keep the requested device.
 - Resume an existing task through its original interface, even after context
   compaction. For ego-browser MCP, recover the original `session` and check
   the last run. If disconnected, restore the service. Do not replay actions
@@ -24,13 +21,7 @@ For a new local browser task, follow the CLI guide if ego-browser MCP is unavail
 
 ## Local CLI guide
 
-For a new local task when the tool is unavailable, even if configured but
-not loaded, run this command and follow the installed version's guide.
-
-```bash
-ego-browser skill
-```
-
+Run `ego-browser skill` and follow the guide for your installed version.
 Read it again after a CLI upgrade or context compaction in a CLI task.
 If `[ego-browser:skill] end of guide` is missing, save the output to a
 temporary file and read the rest.

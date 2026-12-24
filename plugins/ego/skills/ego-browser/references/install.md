@@ -2,7 +2,7 @@
 
 Read this file for a missing CLI, unsupported `skill` or desktop request command, an outdated bundled server or SDK, or a user request to install or upgrade ego lite. For day-to-day browser work, follow the [entry Skill](../SKILL.md).
 
-The ego lite app provides the local `ego-browser` command. Remote access through a standalone server does not require installing the app locally. Once ego lite is installed and you've completed onboarding, no additional setup is normally needed.
+The ego lite app provides the local `ego-browser` command. A standalone server can list authorized devices without installing the app locally. Once ego lite is installed and you've completed onboarding, no additional setup is normally needed.
 
 ego lite website: https://lite.ego.app/
 

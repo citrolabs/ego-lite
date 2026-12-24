@@ -368,7 +368,7 @@ test("portable Skill is the standalone entry Skill without runtime tools", () =>
   const portable = read(`${pluginRoot}/skills/ego-browser/SKILL.md`);
 
   assert.equal(portable, standalone);
-  assert.match(portable, /^ego-browser skill$/m);
+  assert.match(portable, /Run `ego-browser skill` and follow the guide/);
   assertPureSkillText(stripMcpPointer(portable), "portable Skill");
 });
 

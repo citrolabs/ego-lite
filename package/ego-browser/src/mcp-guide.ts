@@ -111,8 +111,10 @@ function detail(name: string): string | undefined {
     case "TaskSpace.pages":
     case "TaskSpace.tabs":
     case "TaskSpace.newPage":
-    case "Page.close":
       return 'See help("pages").';
+    case "Page.openedBy":
+    case "Page.close":
+      return 'Treat Pages marked (user) or with unknown ownership as user Pages. Close them only when the user explicitly asks. See help("pages").';
     case "Page.acceptDialog":
     case "Page.dismissDialog":
       return 'See help("dialogs").';

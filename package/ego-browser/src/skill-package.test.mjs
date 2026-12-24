@@ -78,6 +78,28 @@ test("the guide hands login, verification and manual steps back to the user", as
   assert.match(rule, /without credentials from the user/);
 });
 
+test("CLI finishing examples each resume the task and call finish only once", async () => {
+  const guide = await readFile(join(outDir, "ego-browser/SKILL.md"), "utf8");
+  const section = /^### Finishing when done$[\s\S]*?(?=^## )/m.exec(guide)[0];
+  assert.match(section, /Choose one example/);
+  assert.deepEqual(
+    codeFences(section),
+    ["[]", '["p2"]'].map((keep) =>
+      [
+        "```js",
+        'const task = await useTaskSpace("trip");',
+        `await task.finish({ keep: ${keep} });`,
+        "```",
+      ].join("\n"),
+    ),
+  );
+  assert.match(guide, /\(user\)` marks a Page of unknown origin/);
+  assert.match(
+    guide,
+    /unknown ownership as user Pages\. Close them only when the user explicitly asks/,
+  );
+});
+
 test("the clearing-state reference does not clear a sign-in wall away", async () => {
   const reference = await readFile(
     join(repoRoot, "skills/ego-browser/references/clearing-state.md"),
@@ -266,18 +288,39 @@ test("the entry Skill prefers the active ego-browser server and keeps the local 
   );
   assert.match(entry, /^\s+bootstrap: "true"$/m);
   const body = entry.replace(/\s+/g, " ");
+  // OpenCode and DeepSeek Harness both read a single plain description line.
+  const description = /^description: (.+)$/m.exec(entry)[1];
+  assert.ok(description.length <= 1024);
   assert.match(
-    entry,
-    /^description: .*Prefer ego-browser MCP.*local browser tasks.*CLI guide/m,
+    description,
+    /^Use ego-browser for all browser and web-related tasks,/,
   );
-  assert.match(body, /tool discovery.*`js`.*ego-browser.*node_repl\.js/);
-  assert.match(body, /new local task.*configured but not loaded/);
-  assert.match(body, /Remote and cloud browsers require ego-browser MCP/);
+  assert.match(
+    description,
+    /dogfooding, QA, bug investigation, and app-quality review\./,
+  );
+  assert.match(
+    description,
+    /both humans and AI agents.*signed-in websites and personal context.*human-agent collaboration/,
+  );
+  assert.match(
+    description,
+    /Also use this skill to install, configure, or troubleshoot ego-browser\.$/,
+  );
+  assert.match(
+    body,
+    /Prefer the ego-browser MCP server's `js` tool when available in the current session\. For new local browser tasks, follow the CLI guide if ego-browser MCP is unavailable\./,
+  );
+  assert.doesNotMatch(body, /node_repl\.js|configured but not loaded/);
+  assert.match(body, /another device.*ego-browser MCP.*device_list/);
   assert.match(
     body,
     /original interface.*original `session`.*Do not replay actions/,
   );
-  assert.match(entry, /^ego-browser skill$/m);
+  assert.match(
+    entry,
+    /Run `ego-browser skill` and follow the guide for your installed version/,
+  );
   assert.match(entry, /\[ego-browser:skill\] end of guide/);
   assert.match(entry, /references\/install\.md/);
   assert.match(entry, /references\/install-macos\.md/);
@@ -296,7 +339,17 @@ test("MCP setup verifies the tool separately from the configuration path", async
   assert.match(text, /Discover `js` on .*ego-browser/);
   assert.match(text, /older tools.*upgrade the server and reconnect/i);
   assert.match(text, /hidden.*tool permissions.*reload.*new session/);
-  assert.match(text, /never repeat `init` on timeout/);
+  assert.match(text, /never repeat `init` on timeout/i);
+  assert.match(
+    text,
+    /status-only request.*without installing or changing anything/,
+  );
+  assert.match(text, /either `status` or `init`.*returned `request_id`/);
+  assert.match(
+    text,
+    /remains pending.*open ego lite if needed.*same request again/,
+  );
+  assert.doesNotMatch(text, /appears closed|100 ms|two-second/);
   assert.match(text, /in this conversation.*desktop request/i);
   assert.match(text, /continue the original goal.*verify its outcome first/i);
   const cli = await readFile(join(outDir, "ego-browser/SKILL.md"), "utf8");

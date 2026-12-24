@@ -417,7 +417,7 @@ function assertArtifacts(root, output, name, version, skillName) {
         apply({ skills: { registerProvider: create => { provider = create(); } } });
         const [candidate] = await provider.list();
         const skill = await provider.get(candidate);
-        assert.match(skill.content, /^ego-browser skill$/m);
+        assert.match(skill.content, /Run \`ego-browser skill\` and follow the guide/);
         assert.ok(existsSync(skill.path));
       `,
           ],

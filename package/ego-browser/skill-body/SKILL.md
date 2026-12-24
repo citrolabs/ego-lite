@@ -35,9 +35,8 @@ through their original interface.
 - **Stop when the user takes over.** When the user takes control or ends the
   task, stop; do not retry or work around it. When a step needs the user, hand
   off control (see "When the user must act"); do not guess credentials.
-- **Do not close the user's Pages.** A Page marked `(user)` in the last line of
-  output (`openedBy: "unknown"`) belongs to the user; you may operate it, but
-  close it only when the user asks.
+- **Protect the user's Pages.** Treat Pages marked `(user)` or with unknown
+  ownership as user Pages. Close them only when the user explicitly asks.
 - **Every time a goal is done, call `task.finish({ keep: [] })` in a new
   round.** Do not ask whether to keep Pages, and do not call it when you stopped
   because the user took over or an error occurred. See "Finishing when done".
@@ -165,8 +164,9 @@ with its state and open Pages:
 | `user_control` | Wait for the user to hand the space back        |
 | `closed`       | Nothing is left; create a new space if needed   |
 
-`(user)` marks a Page the user opened. `(new from p1)` marks a Page that your
-action on `p1` opened and this script has not used yet; if the result is not on
+`(user)` marks a Page of unknown origin (`openedBy: "unknown"`). Close it only
+at the user's explicit request. `(new from p1)` marks a Page that your action
+on `p1` opened and this script has not used yet; if the result is not on
 the original Page, check this one first.
 
 ### When the user sends a new message
@@ -300,7 +300,7 @@ The last line of output lists the open Pages. **When moving to another URL,
 reuse one of your own Pages that you have already read or used with `goto()`
 instead of opening a new one**; extra open tabs consume memory. Open extra Pages
 with `await task.newPage()` only for parallel work across multiple URLs (such as
-with `Promise.all`). Keep at most five Pages open at once, and close extra Pages
+with `Promise.all`). Keep at most five Pages open at once, and close your extra Pages
 with `await page.close()` as soon as you are done.
 
 `await task.pages()` returns the Pages in the space; `await task.tabs()` lists
@@ -329,21 +329,25 @@ come back. To claim other spaces, see "Space names and resuming".
 
 ### Finishing when done
 
-Wait for `finish()` to complete before reporting to the user:
+Choose one example. Wait for `finish()` to complete before reporting to the user.
+
+By default, close your Pages, including ones kept earlier.
 
 ```js
 const task = await useTaskSpace("trip");
-// Default: close your Pages, including ones kept earlier.
 await task.finish({ keep: [] });
+```
 
-// Exception (replaces the default above): keep only the result Page for the user.
+Keep a result Page only when the user explicitly asks or needs to view or
+continue with it in the browser. List those labels in `keep`.
+
+```js
+const task = await useTaskSpace("trip");
 await task.finish({ keep: ["p2"] });
 ```
 
-Keep Pages only when the user explicitly asks, or when the result must stay in
-the browser for the user to view or continue with: list those labels in `keep`
-instead of closing the other Pages one by one. Do not keep Pages for a possible
-follow-up; if the user continues after the space is closed, create a new space.
+Do not keep Pages for a possible follow-up. If the user continues after the
+space is closed, create a new space.
 
 After `finish()`, do not work in this space again before reporting to the user,
 even if you find you finished too early.

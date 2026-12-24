@@ -124,7 +124,7 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
     keyboard: /ControlOrMeta[\s\S]+clipboard[\s\S]+verify one small edit/,
     pages: /five Pages[\s\S]+task\.tabs\(\)[\s\S]+always truthy/,
     handoff:
-      /task\.handOff\(\)[\s\S]*return control[\s\S]*task\.tabs\(\)[\s\S]*stop browser actions/,
+      /task\.handOff\(\)[\s\S]*return control[\s\S]*stop browser actions[\s\S]*confirms control returned[\s\S]*task\.tabs\(\)/,
     popups: /waitForEvent[\s\S]*click\([\s\S]*receipt\.popups/,
     dialogs: /receipt\.dialog[\s\S]*page\.acceptDialog/,
     upload:
@@ -167,6 +167,58 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
   assert.match(help("page.waitForFunction"), /undefined, \{ timeout: 5000 \}/);
   assert.match(help("page.selectOption"), /zero-based index/);
   assert.match(help("task.userPage"), /undefined.*task\.tabs/);
+});
+
+test("MCP workflow describes local execution and protects Pages with unknown ownership", (t) => {
+  const help = capture(t);
+  const workflow = help("workflow");
+  assert.match(workflow, /persistent Node\.js session with top-level await/);
+  assert.match(
+    workflow,
+    /Sessions run on the local browser.*device_list.*Do not switch devices/,
+  );
+  assert.doesNotMatch(workflow, /device_id/);
+  assert.match(
+    workflow,
+    /This is not Playwright\.[\s\S]*do not assume `locator\(\)`/,
+  );
+  assert.match(
+    workflow,
+    /unknown ownership as user Pages.*only when the user explicitly asks/,
+  );
+  assert.match(help("pages"), /\(user\)` marks a Page of unknown origin/);
+  for (const method of ["page.close", "page.openedBy"]) {
+    assert.match(
+      help(method),
+      /unknown ownership.*only when the user explicitly asks/,
+    );
+  }
+  assert.match(help("egoRepl.task"), /display only/);
+  assert.doesNotMatch(help("egoRepl.task"), /after a JS reset/i);
+  assert.match(
+    help("recovery"),
+    /outcome_unknown.*final.*frozen.*Do not poll again.*reset the session/,
+  );
+  assert.match(
+    help("recovery"),
+    /only if the original task still exists.*under your control/,
+  );
+  assert.match(
+    help("handoff"),
+    /successful handoff.*browser prompt.*stop browser actions/,
+  );
+  assert.doesNotMatch(help("handoff"), /takeOverTaskSpace/);
+});
+
+test("MCP keyboard help shows only key input and clipboard guidance", (t) => {
+  const help = capture(t);
+  const keyboard = help("keyboard");
+  assert.match(keyboard, /keyboard\.press\("ControlOrMeta\+A"\)/);
+  assert.match(keyboard, /keyboard\.insertText\(/);
+  assert.match(keyboard, /macOS and Windows.*restores the user's clipboard/);
+  assert.match(keyboard, /keyboard\.paste\(\{ text: .*html:/);
+  assert.doesNotMatch(keyboard, /mouse|pixels|coordinates|wheel|label/i);
+  assert.match(help("mouse"), /mouse\.wheel[\s\S]*label/);
 });
 
 test("screenshot options and the helper return value switch only when MCP is active", (t) => {

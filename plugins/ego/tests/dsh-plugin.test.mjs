@@ -71,7 +71,7 @@ test("DSH plugin exposes only the Skill service contract", async () => {
 test("packaged plugin Skill defers to ego-browser skill and contains no repl tools", () => {
   const skill = readFileSync(packagedSkillUrl, "utf8");
 
-  assert.match(skill, /^ego-browser skill$/m);
+  assert.match(skill, /Run `ego-browser skill` and follow the guide/);
   assert.doesNotMatch(
     skill,
     /\brepl_(?:start|eval|read|status|interrupt|stop)\b/,
@@ -125,7 +125,7 @@ test("DSH registers only the packaged Skill as a bundled provider", async () => 
     skill.content,
     canonical.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trimStart(),
   );
-  assert.match(skill.content, /^ego-browser skill$/m);
+  assert.match(skill.content, /Run `ego-browser skill` and follow the guide/);
   assert.doesNotMatch(
     skill.content,
     /\brepl_(?:start|eval|read|status|interrupt|stop)\b/,

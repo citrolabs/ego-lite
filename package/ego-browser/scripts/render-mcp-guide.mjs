@@ -59,7 +59,6 @@ export function renderMcpGuide(guide, supplements, clearing) {
   );
   const concepts = edit(cli("Core concepts"), /- \*\*Round\*\*:[\s\S]*/, "");
   const rules = edit(cli("Rules"), /- \*\*Every time a goal[\s\S]*/, "")
-    .replace("in the last line of output", "in the result")
     .replace('"When the user must act"', '`help("handoff")`')
     .replace(" Use more than one only when the user explicitly asks.", "");
   const later = edit(
@@ -108,9 +107,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
     "Page.dragAndDrop": scroll,
     "Page.selectOption": caution("Select a dropdown"),
     mouse,
-    keyboard:
-      edit(mouse, /^[\s\S]*?(?=Coordinates are in CSS pixels)/, "") +
-      '\n\n`await page.keyboard.paste("hello\\tworld")`',
+    keyboard: mcp("keyboard"),
     "Page.click": mcp("Page.click"),
     "Page.screenshot": mcp("Page.screenshot"),
     pages: join(
@@ -166,6 +163,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
     permissions: join(mcp("permissions"), permission),
     recovery: join(
       mcp("recovery"),
+      "If the task is still active and a completed action did not have the expected result, check the page.",
       cli("An action did not produce the expected result"),
     ),
     "clearing-state": join(
