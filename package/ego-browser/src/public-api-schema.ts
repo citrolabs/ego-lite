@@ -1,3 +1,5 @@
+import { isMcpMode } from "./mcp-context.js";
+
 export type PublicApiOptionKind =
   | "boolean"
   | "clip"
@@ -60,6 +62,29 @@ const label = option(
   "nonEmptyString",
   "Concise user-visible action description shown with the native mouse highlight.",
 );
+
+// Ordinary CLI, interactive use and manual sessions have no image transport.
+const screenshotOptions = {
+  path: option(
+    "string",
+    "Absolute output path; missing parent directories are created.",
+  ),
+  fullPage: option("boolean", "Capture the full scrollable page."),
+  clip: option("clip", "CSS-pixel clipping rectangle."),
+  scale: option(
+    "string",
+    "Output scale mode; css uses CSS-pixel sizing and is the default.",
+    ["css"],
+  ),
+  raw: option("boolean", "Bypass device-pixel-ratio correction."),
+};
+const mcpScreenshotOptions = {
+  ...screenshotOptions,
+  emit: option(
+    "boolean",
+    "Include this image in the result (default true). Set false to save only.",
+  ),
+};
 
 /**
  * Single source of truth for the v2 surface shown to Agents. Runtime option
@@ -307,22 +332,13 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.screenshot",
-    signature:
-      "await page.screenshot({ path?, fullPage?, clip?, scale?, raw? })",
     summary: "Capture this Page to a PNG file.",
-    options: {
-      path: option(
-        "string",
-        "Absolute output path; missing parent directories are created.",
-      ),
-      fullPage: option("boolean", "Capture the full scrollable page."),
-      clip: option("clip", "CSS-pixel clipping rectangle."),
-      scale: option(
-        "string",
-        "Output scale mode; css uses CSS-pixel sizing and is the default.",
-        ["css"],
-      ),
-      raw: option("boolean", "Bypass device-pixel-ratio correction."),
+    get options() {
+      return isMcpMode() ? mcpScreenshotOptions : screenshotOptions;
+    },
+    get signature() {
+      const keys = Object.keys(this.options).map((key) => key + "?");
+      return `await page.screenshot({ ${keys.join(", ")} })`;
     },
   },
   {

@@ -1,5 +1,7 @@
 import { writeSync } from "node:fs";
 
+import { isCurrentRound, isMcpMode, isStaleRound } from "./mcp-context.js";
+import { ambientAbortSignal } from "./plugin-hooks.js";
 import { formatCliLogValue } from "./format.js";
 import {
   consumeUnhandledPageNotices,
@@ -16,8 +18,8 @@ import {
 /**
  * Round output stays buffered until completion because bytes written before a hard
  * stop cannot be recalled. A hard stop discards business output and Page notices,
- * then emits its owned guidance once. The short-lived process makes this state
- * round-local; reset functions exist only for in-process tests.
+ * then emits its owned guidance once. The embedded MCP runtime also resets
+ * these buffers at each native script-start event.
  *
  * The round has two streams. `console.log`, `console.info`, `cliLog`, plugin
  * hints and the status line are the round's result and go to stdout.
@@ -36,6 +38,7 @@ export type RoundConsole = Pick<Console, "log" | "info" | "warn" | "error">;
 type BufferedChunk = { chunk: string; error: boolean };
 
 let buffer: BufferedChunk[] = [];
+let hardStopCode: string | undefined;
 let hardStopMessage: string | null = null;
 let flushed = false;
 let lifecycleHooked = false;
@@ -64,11 +67,15 @@ const FINALIZER_TIMEOUT_MS = 5_000;
 
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 export function bufferOutput(chunk: string): void {
+  if (!isCurrentRound() || (isMcpMode() && ambientAbortSignal()?.aborted))
+    return;
   buffer.push({ chunk, error: false });
 }
 
 /** Buffer one chunk for stderr; it keeps its place among the stdout chunks. */
 export function bufferErrorOutput(chunk: string): void {
+  if (!isCurrentRound() || (isMcpMode() && ambientAbortSignal()?.aborted))
+    return;
   buffer.push({ chunk, error: true });
 }
 
@@ -92,25 +99,29 @@ export function createRoundConsole(
   });
 }
 
-/**
- * Record the owned message of the first hard-stop error seen this run. Later hard stops
- * — the same error re-reported on each loop iteration — are ignored so the agent sees
- * the guidance exactly once.
- */
-export function markHardStop(message: string): void {
-  if (hardStopsSuppressed > 0) return;
+/** The original stop remains binding even if the script caught the exception. */
+export function hardStop() {
+  return hardStopMessage === null
+    ? undefined
+    : { code: hardStopCode, message: hardStopMessage };
+}
+
+/** Preserve the first hard stop so later cleanup errors do not override it. */
+export function markHardStop(message: string, code?: string): void {
+  if (hardStopsSuppressed > 0 || isStaleRound()) return;
   if (hardStopMessage === null) {
     hardStopMessage = message;
+    hardStopCode = code;
   }
 }
 
 /** Register a finalizer for the current round; see RoundFinalizer. */
 export function registerRoundFinalizer(finalizer: RoundFinalizer): void {
-  finalizers.push(finalizer);
+  if (isCurrentRound()) finalizers.push(finalizer);
 }
 
 /** Run registered finalizers once, each bounded by a short timeout. */
-export function runRoundFinalizers(): Promise<void> {
+export function runRoundFinalizers(deadline = Infinity): Promise<void> {
   if (finalizersRun) return finalizersRun;
   const pending = finalizers;
   finalizers = [];
@@ -122,7 +133,9 @@ export function runRoundFinalizers(): Promise<void> {
     hardStopsSuppressed += 1;
     try {
       for (const finalizer of pending) {
-        await runFinalizer(finalizer);
+        const budget = Math.min(FINALIZER_TIMEOUT_MS, deadline - Date.now());
+        if (budget <= 0 || !isCurrentRound()) break;
+        await runFinalizer(finalizer, budget);
       }
     } finally {
       hardStopsSuppressed -= 1;
@@ -131,16 +144,19 @@ export function runRoundFinalizers(): Promise<void> {
   return finalizersRun;
 }
 
-async function runFinalizer(finalizer: RoundFinalizer): Promise<void> {
+async function runFinalizer(
+  finalizer: RoundFinalizer,
+  budget: number,
+): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
       finalizer(),
       new Promise<undefined>((resolve) => {
-        timer = setTimeout(resolve, FINALIZER_TIMEOUT_MS, undefined);
+        timer = setTimeout(resolve, budget, undefined);
       }),
     ]);
-    if (result?.text) {
+    if (result?.text && isCurrentRound()) {
       preface.push(
         result.text.endsWith("\n") ? result.text : `${result.text}\n`,
       );
@@ -151,6 +167,11 @@ async function runFinalizer(finalizer: RoundFinalizer): Promise<void> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** MCP returns SDK notices outside of the script's own stdout. */
+export function roundNotices(): string[] {
+  return preface.map((notice) => notice.trimEnd());
 }
 
 /**
@@ -185,15 +206,18 @@ export function flushSink(
       );
     }
   } else {
-    if (!thrown) for (const chunk of preface) stream.write(chunk);
+    if (!thrown && !isMcpMode())
+      for (const chunk of preface) stream.write(chunk);
     for (const { chunk, error } of buffer) {
       (error ? errorStream : stream).write(chunk);
     }
-    const status = formatRoundStatus(pageNotices);
-    if (status.remainingNotices.length > 0) {
-      stream.write(formatPageNotices(status.remainingNotices));
+    if (!isMcpMode()) {
+      const status = formatRoundStatus(pageNotices);
+      if (status.remainingNotices.length > 0) {
+        stream.write(formatPageNotices(status.remainingNotices));
+      }
+      if (status.line) stream.write(status.line);
     }
-    if (status.line) stream.write(status.line);
   }
   buffer = [];
   preface = [];
@@ -220,10 +244,11 @@ export async function finalizeRoundStatus({
   }
 }
 
-/** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */
+/** Clear all output and decorations before the next script. */
 export function resetSink(): void {
   buffer = [];
   hardStopMessage = null;
+  hardStopCode = undefined;
   flushed = false;
   finalizers = [];
   finalizersRun = null;
@@ -265,7 +290,7 @@ export function installLifecycleFlush(
   const writer = syncWriter(stream);
   const errorWriter = errorStream === stream ? writer : syncWriter(errorStream);
   lifecycle.on("beforeExit", () => {
-    if (flushed || finalizing) return;
+    if (isMcpMode() || flushed || finalizing) return;
     if (
       hardStopMessage !== null ||
       (!roundStatusNeedsRefresh() && finalizers.length === 0)
@@ -281,7 +306,9 @@ export function installLifecycleFlush(
       flushSink(writer, false, errorWriter),
     );
   });
-  lifecycle.on("exit", () => flushSink(writer, true, errorWriter));
+  lifecycle.on("exit", () => {
+    if (!isMcpMode()) flushSink(writer, true, errorWriter);
+  });
 }
 
 function syncWriter(stream: WritableLike): WritableLike {

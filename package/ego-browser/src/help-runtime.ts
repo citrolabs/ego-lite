@@ -2,6 +2,9 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parse } from "acorn";
 
+import { isMcpMode } from "./mcp-context.js";
+import { mcpHelp } from "./mcp-guide.js";
+
 import {
   PUBLIC_API_SCHEMA,
   publicApiEntry,
@@ -33,6 +36,8 @@ export function help(
   helpers: Record<string, unknown>,
   ...names: string[]
 ): HelperDoc | HelperDoc[] | string {
+  // The persistent executor never needs the CLI bundle's legacy JSDoc.
+  if (isMcpMode()) return mcpHelp(helpers, names);
   const docs = getDocsMap();
   if (names.length === 0) {
     return PUBLIC_API_SCHEMA.filter((entry) => !entry.deprecated).map(

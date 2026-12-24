@@ -1,3 +1,14 @@
+import {
+  isMcpMode,
+  mcpFinishing,
+  mcpHandOff,
+  probeMcpControl,
+  atMcpUserBoundary,
+  clearMcpUserBoundary,
+  assertCurrentRound,
+  isStaleRound,
+} from "./mcp-context.js";
+import { recordDownload, reserveScreenshot } from "./mcp-artifacts.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 
@@ -11,10 +22,12 @@ import {
   browserCdp,
   browserEgo,
   drainPageEvents,
+  finishDialogCleanup,
   ensureNetworkTracking,
   ensureSession,
   ensureFrameSessions,
   responseTimeoutMs,
+  runDialogRecovery,
   invalidateSession,
   isCdpRequestTimeoutError,
   isPageUnresponsiveError,
@@ -122,6 +135,9 @@ import {
 } from "./page-ref-registry.js";
 import {
   clearSpacePageNotices,
+  currentArrival,
+  noteTargetArrival,
+  targetArrival,
   firstNoticeThisRound,
   forgetPageNotice,
   markPageObserved,
@@ -136,6 +152,7 @@ import {
   addRoundStatusPage,
   forgetRoundSpaceStatus,
   recordRoundSpaceStatus,
+  roundSpaceStatus,
   removeRoundStatusPage,
   sortPages,
   touchRoundSpace,
@@ -363,6 +380,7 @@ type PageSnapshotOptions = Omit<SnapshotOptions, "root" | "frameId"> & {
 
 type PageScreenshotOptions = Omit<CaptureScreenshotOptions, "full"> & {
   path?: string;
+  emit?: boolean;
   fullPage?: boolean;
 };
 
@@ -561,6 +579,7 @@ type PageModelServices = {
     path: string | undefined,
     options: CaptureScreenshotOptions,
     sessionId: string,
+    record?: (bytes: Buffer) => Promise<void>,
   ): Promise<string>;
   pendingDialog(sessionId: string): Record<string, unknown> | null;
   prepareFileChooser(
@@ -1074,6 +1093,13 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
       {
         cdp: baseDefaultServices.cdp,
         subscribePageEvents,
+        async browserContextId() {
+          const { targetInfo } = await baseDefaultServices.cdp(
+            "Target.getTargetInfo",
+            { targetId },
+          );
+          return targetInfo?.browserContextId || "default";
+        },
       },
       targetId,
       options,
@@ -1155,6 +1181,8 @@ export async function rollbackCreatedTaskSpace(task: TaskSpace): Promise<void> {
   await task[rollbackCreatedTaskSpaceToken]();
 }
 
+export type { TaskSpace };
+
 class TaskSpace {
   readonly taskId?: string | number;
   readonly id: number;
@@ -1231,6 +1259,11 @@ class TaskSpace {
       ? await this.#services.taskSpaceOwnership(this.id).catch(() => undefined)
       : undefined;
     if (ownership === null) return { state: "closed", pages: [] };
+    if (
+      isMcpMode() &&
+      !["agent", "user", "agentDelegatedToUser"].includes(ownership)
+    )
+      return { state: "unknown", pages: null };
     if (ownership === "agentDelegatedToUser") {
       return { state: "user_control", pages: null };
     }
@@ -1365,6 +1398,7 @@ class TaskSpace {
           blankTargetIds: blankTabIds(tabs),
         },
       );
+      clearMcpUserBoundary(this.id);
       const active = tabs.find((tab) => tab.active);
       // The user left the SDK's blank anchor in front: make it an agent Page
       // so userPage() can be navigated like any other Page.
@@ -1422,13 +1456,21 @@ class TaskSpace {
     const deadline = this.#services.now() + timeoutMs;
 
     while (true) {
-      const available = await this.#sharedSpace(() =>
-        this.#services.probeAgentControl(),
-      );
+      const available = isMcpMode()
+        ? await probeMcpControl(this.id)
+        : await this.#sharedSpace(() => this.#services.probeAgentControl());
       if (available) {
         // Control is back: an earlier user_control status no longer holds.
         forgetRoundSpaceStatus(this.id);
         this[touchRoundToken]();
+        if (isMcpMode()) {
+          await runDialogRecovery(() =>
+            this.captureUserBoundary(captureUserBoundaryToken),
+          );
+          await this.initializeBackgroundPageDiscovery(
+            initializeTaskSpaceToken,
+          );
+        }
         return;
       }
 
@@ -1448,6 +1490,7 @@ class TaskSpace {
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
         await this.#services.handOffTaskSpace();
+        mcpHandOff();
         recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
         this.#stopBackgroundPageDiscovery();
       } catch (error) {
@@ -1519,8 +1562,10 @@ class TaskSpace {
 
       const nothingLeft =
         keepsNothing || Object.keys(ledger.pages).length === 0;
+      mcpFinishing(this.id, false);
       if (nothingLeft && protectedTabCount === 0) {
         await this.#services.closeTaskSpace();
+        mcpFinishing(this.id, true);
         recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
         await this.#discardTerminalState();
         return {
@@ -1538,6 +1583,7 @@ class TaskSpace {
       }
       await this.#closeAgentUnmanagedTabs(agentUnmanagedTargets);
       await this.#services.completeTaskSpace();
+      mcpFinishing(this.id, true);
       // The round-end status line reports what stayed open, user Pages
       // marked, so finish() itself prints nothing here.
       const kept = readyRoundStatus(ledger, tabs).pages!.filter(
@@ -1674,11 +1720,15 @@ class TaskSpace {
       );
     }
     return this.#sharedSpace(() =>
-      this.#services
-        .cdp(method, params, undefined, options.timeout)
-        .catch((error) => {
-          throw describeCdpReplyError(error);
-        }),
+      publicCdp(
+        this.#services,
+        method,
+        params,
+        undefined,
+        options.timeout,
+      ).catch((error) => {
+        throw describeCdpReplyError(error);
+      }),
     );
   }
 
@@ -1849,30 +1899,39 @@ class TaskSpace {
     signal?.throwIfAborted();
     const tabs = await this.#services.listTabs();
     signal?.throwIfAborted();
-    const ledger = await this.#services.ledger.reconcile(
-      this.id,
-      tabs.map((tab) => tab.targetId),
-      {
-        assignLabels: this.ownership === "agent",
-        blankTargetIds: blankTabIds(tabs),
-        signal,
-      },
-    );
+    const targets = tabs.map((tab) => tab.targetId);
+    if (isMcpMode()) {
+      targets.sort(
+        (a, b) =>
+          (targetArrival(a)?.serial ?? Infinity) -
+          (targetArrival(b)?.serial ?? Infinity),
+      );
+    }
+    const ledger = await this.#services.ledger.reconcile(this.id, targets, {
+      assignLabels: this.ownership === "agent",
+      ...(atMcpUserBoundary(this.id) ? { afterUserControl: true } : {}),
+      blankTargetIds: blankTabIds(tabs),
+      signal,
+    });
+    clearMcpUserBoundary(this.id);
     if (before) {
       const knownTargets = new Set(
         Object.values(before.pages).map((page) => page.targetId),
       );
       for (const [label, page] of Object.entries(ledger.pages)) {
-        // Tabs that became Pages at a control boundary were not opened by
-        // the agent's actions, so they are not reported as new popups.
-        if (knownTargets.has(page.targetId) || !page.createdInTask) continue;
+        // An observed popup can still be reported when its origin is unknown.
+        // Its opener and event serial are evidence for notification only,
+        // never permission for finish() to close it.
+        if (knownTargets.has(page.targetId)) continue;
+        const arrival = targetArrival(page.targetId);
+        if (!page.createdInTask && !arrival?.openerId) continue;
         const tab = tabs.find(
           (candidate) => candidate.targetId === page.targetId,
         );
         recordDiscoveredPage(
           this.id,
           { label, ...page },
-          labelForTarget(ledger, tab?.openerId),
+          labelForTarget(ledger, tab?.openerId ?? arrival?.openerId),
           tab?.url,
         );
       }
@@ -1889,6 +1948,7 @@ class TaskSpace {
   ): Promise<ManagedPage | undefined> {
     const openerLabel = labelForTarget(ledger, tab.openerId);
     if (
+      atMcpUserBoundary(this.id) ||
       !openerLabel ||
       labelForTarget(ledger, tab.targetId) ||
       Object.hasOwn(ledger.unmanagedTargets, tab.targetId)
@@ -1918,6 +1978,7 @@ class TaskSpace {
     if (event?.method === "Target.targetDestroyed") {
       const targetId = event.params?.targetId;
       if (typeof targetId === "string") {
+        noteTargetArrival(targetId, undefined, true);
         forgetPageNotice(this.id, targetId);
       }
       return;
@@ -1935,6 +1996,16 @@ class TaskSpace {
     }
     const info = event?.params?.targetInfo;
     if (
+      event?.method === "Target.targetCreated" &&
+      info?.type === "page" &&
+      typeof info.targetId === "string"
+    ) {
+      noteTargetArrival(info.targetId, info.openerId);
+      // Between programs there is no current lease. Let the next verified
+      // inventory adopt this popup rather than touching a stale round.
+      if (isStaleRound()) return;
+    }
+    if (
       event?.method !== "Target.targetCreated" ||
       info?.type !== "page" ||
       typeof info.targetId !== "string" ||
@@ -1951,6 +2022,7 @@ class TaskSpace {
     // still being adopted finds its opener in the ledger.
     this.#popupDiscovery = this.#popupDiscovery
       .then(async () => {
+        if (isStaleRound() || targetArrival(info.targetId)?.closed) return;
         const known = await this.#services.ledger.read(this.id);
         if (!labelForTarget(known, info.openerId)) return;
         await this.#services.gate.withSpace(
@@ -1961,7 +2033,8 @@ class TaskSpace {
             const tab = tabs.find(
               (candidate) => candidate.targetId === info.targetId,
             );
-            if (!tab) return;
+            if (!tab || isStaleRound() || targetArrival(info.targetId)?.closed)
+              return;
             await this.#adoptDiscoveredChildPage(before, {
               ...tab,
               openerId: info.openerId,
@@ -1987,6 +2060,7 @@ class TaskSpace {
   #stopBackgroundPageDiscovery(): void {
     this.#stopBrowserEvents?.();
     this.#stopBrowserEvents = undefined;
+    this.#backgroundDiscoveryInitialized = false;
   }
 }
 
@@ -2010,6 +2084,7 @@ function readyRoundStatus(
         .map(([label, page]) => ({
           label,
           title: titles.get(page.targetId)!,
+          active: tabs.find((tab) => tab.targetId === page.targetId)?.active,
           targetId: page.targetId,
           url: urls.get(page.targetId) || undefined,
           openedBy: page.openedBy,
@@ -2114,6 +2189,10 @@ class FileChooser {
     this.#page = armed.page;
     this.#interception = armed.interception;
     this.#event = event;
+    if (isMcpMode())
+      onAmbientCleanup(() => {
+        this.#handled = true;
+      });
   }
 
   isMultiple(): boolean {
@@ -2228,6 +2307,17 @@ class Page {
         ),
       () => this.keyboard.modifierMask(),
     );
+    if (isMcpMode()) {
+      // The plugin proxy wraps both controls to stop calls after cancellation.
+      // A frozen data property's exact value must be returned by Proxy.get.
+      // Read-only accessors preserve enumeration and allow those wrappers.
+      const { keyboard, mouse } = this;
+      Object.defineProperties(this, {
+        keyboard: { enumerable: true, get: () => keyboard },
+        mouse: { enumerable: true, get: () => mouse },
+      });
+      Object.freeze(this);
+    }
   }
 
   get targetId(): string | undefined {
@@ -2603,11 +2693,16 @@ class Page {
     }
     validatePublicApiOptions("Page.waitForEvent", options);
     const timeoutMs = options.timeout ?? 10_000;
-    if (event === "download") return this.#waitForDownload(timeoutMs);
+    if (event === "download") {
+      const waiter = this.#waitForDownload(timeoutMs);
+      if (isMcpMode()) void waiter.catch(() => {});
+      return waiter;
+    }
 
     // Subscribe synchronously so the common `const pending = waitForEvent();
     // await click()` pattern cannot miss a popup created by the click.
-    return new Promise<Page>((resolve, reject) => {
+    const after = currentArrival();
+    const waiter = new Promise<Page>((resolve, reject) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (operation: () => void) => {
@@ -2619,6 +2714,8 @@ class Page {
         operation();
       };
       const onNotice = (notice: UnhandledPageNotice) => {
+        const arrival = targetArrival(notice.targetId);
+        if (arrival && (arrival.closed || arrival.serial <= after)) return;
         if (
           notice.spaceId !== this.spaceId ||
           notice.openerLabel !== this.label
@@ -2655,6 +2752,8 @@ class Page {
         void this.#resolve().catch((error) => finish(() => reject(error)));
       }
     });
+    if (isMcpMode()) void waiter.catch(() => {});
+    return waiter;
   }
 
   #waitForDownload(timeoutMs: number): Promise<Download> {
@@ -2741,12 +2840,14 @@ class Page {
     if (promptText !== undefined && typeof promptText !== "string") {
       throw new TypeError("page.acceptDialog promptText must be a string");
     }
-    return this.#handleJavaScriptDialog(true, promptText);
+    return runDialogRecovery(() =>
+      this.#handleJavaScriptDialog(true, promptText),
+    );
   }
 
   /** Dismiss the JavaScript dialog currently blocking this Page, if any. */
   async dismissDialog(): Promise<boolean> {
-    return this.#handleJavaScriptDialog(false);
+    return runDialogRecovery(() => this.#handleJavaScriptDialog(false));
   }
 
   async evaluate<T = unknown>(
@@ -2907,7 +3008,10 @@ class Page {
         throw new Error("page.fetch received no binary response body");
       }
       await mkdir(dirname(saveAs), { recursive: true });
-      await writeFile(saveAs, Buffer.from(response.bodyBase64, "base64"));
+      const bytes = Buffer.from(response.bodyBase64, "base64");
+      assertCurrentRound();
+      await writeFile(saveAs, bytes);
+      await recordDownload(saveAs, bytes);
       const { bodyBase64: _bodyBase64, ...metadata } = response;
       return { ...metadata, savedPath: saveAs };
     });
@@ -2931,11 +3035,13 @@ class Page {
           await this.#activate(page.targetId);
         }
         try {
-          return await this.#services.cdp(
+          return await publicCdp(
+            this.#services,
             method,
             params,
             sessionId,
             options.timeout,
+            page.targetId,
           );
         } catch (error) {
           throw describeCdpReplyError(error);
@@ -3016,19 +3122,21 @@ class Page {
 
   async screenshot(options: PageScreenshotOptions = {}): Promise<string> {
     validatePublicApiOptions("Page.screenshot", options);
-    const { path, fullPage, ...captureOptions } = options;
+    const { path, fullPage, emit, ...captureOptions } = options;
     if (path !== undefined) {
       assertAbsoluteFilePath(path, "page.screenshot path");
     }
+    const shot = reserveScreenshot(this.label, path, emit);
     const page = await this.#resolve();
     return this.#withPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       return this.#services.screenshot(
-        path,
+        shot?.path ?? path,
         fullPage === undefined
           ? captureOptions
           : { ...captureOptions, full: fullPage },
         sessionId,
+        ...(shot ? [shot.record] : []),
       );
     });
   }
@@ -3267,7 +3375,7 @@ class Page {
       })(),
     };
     this.#waiters.fileChooser = pending;
-    return (async () => {
+    const waiter = (async () => {
       let armed: ArmedFileChooser | undefined;
       try {
         armed = await pending.arm;
@@ -3282,6 +3390,8 @@ class Page {
         }
       }
     })();
+    if (isMcpMode()) void waiter.catch(() => {});
+    return waiter;
   }
 
   /**
@@ -3293,6 +3403,7 @@ class Page {
     args?: Record<string, unknown>,
     options?: { timeout?: number },
   ): Promise<any> {
+    if (isMcpMode()) await this.#resolve();
     return pluginRunner()(this, this.#task, ref, args, options);
   }
 
@@ -3353,17 +3464,22 @@ class Page {
   }
 
   async #resolve(mode?: "snapshot"): Promise<PageTarget> {
+    assertCurrentRound();
     if (this.#task[finishedTaskToken]) {
       throw new Error(
-        `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
+        isMcpMode()
+          ? "This task has finished. Its Pages are no longer available."
+          : `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
       );
     }
     this.#task[touchRoundToken]();
+    if (isMcpMode() && !roundSpaceStatus(this.spaceId)) await this.#task.tabs();
     const entry = await this.#services.ledger
       .getPage(this.spaceId, this.label, mode)
       .catch(async (error) => {
         throw await this.#task[describeMissingPageToken](this.label, error);
       });
+    assertCurrentRound();
     this.#targetId = entry.targetId;
     this.#openedBy = entry.openedBy;
     markPageObserved(this.spaceId, entry.targetId);
@@ -3717,10 +3833,14 @@ class Page {
         );
         // A handled dialog resumes its callback and may mutate the DOM. A
         // no-dialog response leaves the page untouched, so its refs stay valid.
+        await finishDialogCleanup(sessionId);
         await this.#invalidateRefs(page);
         return true;
       } catch (error) {
-        if (isNoJavaScriptDialogError(error)) return false;
+        if (isNoJavaScriptDialogError(error)) {
+          await finishDialogCleanup(sessionId);
+          return false;
+        }
         throw error;
       }
     });
@@ -5002,6 +5122,97 @@ function matchingPopupWaitError(
   ) as Error & { code: string };
   error.code = "EGO_URL_OPENED_IN_POPUP";
   return error;
+}
+
+/**
+ * The native bridge checks the selected space, but a raw CDP command can
+ * request a different target. Limit public routing to this task's inventory.
+ * Internal attachment and frame discovery keep using the native transport.
+ */
+async function publicCdp(
+  services: PageModelServices,
+  method: string,
+  params: Record<string, unknown>,
+  sessionId?: string,
+  timeout?: number,
+  pageId?: string,
+) {
+  if (!isMcpMode()) return services.cdp(method, params, sessionId, timeout);
+  const unavailable = () =>
+    Object.assign(
+      new Error("This CDP command cannot be scoped to the current task."),
+      { error_code: "EGO_MCP_CDP_SCOPE", operation: method },
+    );
+  // Snapshot the same serializable arguments that will go to the bridge.
+  const args = JSON.parse(JSON.stringify(params));
+  if (
+    !args ||
+    typeof args !== "object" ||
+    args.sessionId !== undefined ||
+    args.windowId !== undefined
+  )
+    throw unavailable();
+  if (
+    method.startsWith("Target.") &&
+    ![
+      "Target.getTargets",
+      "Target.getTargetInfo",
+      "Target.activateTarget",
+      "Target.closeTarget",
+      "Target.attachToTarget",
+    ].includes(method)
+  )
+    throw unavailable();
+  if (
+    method.startsWith("Browser.") &&
+    ![
+      "Browser.getVersion",
+      "Browser.getWindowForTarget",
+      "Browser.setPermission",
+      "Browser.grantPermissions",
+      "Browser.resetPermissions",
+    ].includes(method)
+  )
+    throw unavailable();
+  const needTargets =
+    method === "Target.getTargets" ||
+    args.targetId !== undefined ||
+    args.browserContextId !== undefined;
+  const targets = needTargets
+    ? new Set((await services.listTabs()).map((tab) => tab.targetId))
+    : undefined;
+  if (
+    args.targetId !== undefined &&
+    (!targets.has(args.targetId) || (pageId && pageId !== args.targetId))
+  )
+    throw unavailable();
+  if (
+    args.browserContextId !== undefined ||
+    method.endsWith("Permissions") ||
+    method === "Browser.setPermission"
+  ) {
+    if (!pageId || !targets?.has(pageId)) throw unavailable();
+    const info = await services.cdp(
+      "Target.getTargetInfo",
+      {},
+      sessionId,
+      timeout,
+    );
+    if (
+      typeof args.browserContextId !== "string" ||
+      info?.targetInfo?.browserContextId !== args.browserContextId
+    )
+      throw unavailable();
+  }
+  const result = await services.cdp(method, args, sessionId, timeout);
+  if (method === "Target.getTargets") {
+    return {
+      targetInfos: (result.targetInfos ?? []).filter((target) =>
+        targets.has(target.targetId),
+      ),
+    };
+  }
+  return result;
 }
 
 function assertCdpCall(

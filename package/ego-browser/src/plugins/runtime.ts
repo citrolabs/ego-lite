@@ -6,10 +6,12 @@ import {
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { markMcpCleanupFailure } from "../mcp-context.js";
 import { createRoundConsole } from "../output-sink.js";
 import { validatePublicApiOptions } from "../public-api-schema.js";
 import {
   browserCdp,
+  deferDialogRelease,
   heldInputEntries,
   markInputCleanedUp,
   markInputReleased,
@@ -17,6 +19,8 @@ import {
 import { withPage } from "../native-gate.js";
 import {
   pluginRunContext,
+  ambientAbortSignal,
+  onAmbientCleanup,
   resetAmbientInput,
   runAmbientCleanups,
   runWithAbortSignal,
@@ -353,7 +357,8 @@ async function executeCommand(
   // A plugin may call another through page.runPlugin(); when the outer one
   // is cancelled, the inner one must stop too.
   const parent = pluginRuns.getStore();
-  if (parent?.signal.aborted) throw cancelled();
+  const parentSignal = parent?.signal ?? ambientAbortSignal();
+  if (parentSignal?.aborted) throw cancelled();
   let rejectOnParentAbort: (error: Error) => void = () => {};
   const parentAborted = new Promise<never>((_, reject) => {
     rejectOnParentAbort = reject;
@@ -361,17 +366,18 @@ async function executeCommand(
   parentAborted.catch(() => {});
   // Registered synchronously when the parent aborts, so the parent awaits
   // this run's input cleanup before it reports TIMEOUT.
-  let finishChildCleanup: () => void = () => {};
+  let finishChildCleanup: () => void;
+  const cleanup = new Promise<void>((resolve) => {
+    finishChildCleanup = resolve;
+  });
+  const unregister =
+    !parent && parentSignal ? onAmbientCleanup(() => cleanup) : undefined;
   const onParentAbort = () => {
-    parent!.childCleanups.add(
-      new Promise<void>((resolve) => {
-        finishChildCleanup = resolve;
-      }),
-    );
+    parent?.childCleanups.add(cleanup);
     controller.abort(cancelled());
     rejectOnParentAbort(cancelled());
   };
-  parent?.signal.addEventListener("abort", onParentAbort, { once: true });
+  parentSignal?.addEventListener("abort", onParentAbort, { once: true });
   try {
     result = await Promise.race([
       parentAborted,
@@ -453,8 +459,9 @@ async function executeCommand(
     throw attributePluginError(error, ref);
   } finally {
     finishChildCleanup();
+    unregister?.();
     clearTimeout(timer);
-    parent?.signal.removeEventListener("abort", onParentAbort);
+    parentSignal?.removeEventListener("abort", onParentAbort);
     // Whatever the outcome, timers the plugin left behind must not hold the
     // round's process open.
     releasePluginRun(liveness);
@@ -476,12 +483,18 @@ const INPUT_RELEASE_TIMEOUT_MS = 3_000;
  * SDK's keyboard and mouse controllers also forget their pressed state, so
  * the next action carries no released modifier. Never rejects.
  */
-function releaseHeldInput(signal: AbortSignal): Promise<void> {
+export function releaseHeldInput(
+  signal: AbortSignal,
+  timeoutMs = INPUT_RELEASE_TIMEOUT_MS,
+): Promise<void> {
   // A nested plugin's cleanup runs while its caller may be cancelled too.
-  return runWithoutAbortSignal(() => releaseHeldInputNow(signal));
+  return runWithoutAbortSignal(() => releaseHeldInputNow(signal, timeoutMs));
 }
 
-async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
+async function releaseHeldInputNow(
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
   markInputCleanedUp(signal);
   resetAmbientInput(signal);
   const entries = heldInputEntries(signal);
@@ -490,6 +503,7 @@ async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
   // later, after the caller has moved on.
   const deadline = new AbortController();
   const release = async ([key, entry]: (typeof entries)[number]) => {
+    if (deferDialogRelease(signal, key)) return;
     const { method, params, sessionId, spaceId, targetId } = entry;
     // Directly on the recorded session first: the plugin's own operation may
     // still hold that Page's gate lease (e.g. a stuck evaluate), and a
@@ -497,6 +511,7 @@ async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
     try {
       await browserCdp(method, params, sessionId, 1_000);
     } catch (error) {
+      if (deferDialogRelease(signal, key)) return;
       // Another space may be selected now; reselect it through the gate.
       if (spaceId === undefined || !targetId) throw error;
       await withPage(
@@ -514,11 +529,12 @@ async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
   await Promise.race([
     Promise.allSettled(entries.map(release)),
     new Promise((resolve) => {
-      timer = setTimeout(resolve, INPUT_RELEASE_TIMEOUT_MS);
+      timer = setTimeout(resolve, timeoutMs);
     }),
   ]);
   clearTimeout(timer);
   deadline.abort(new Error("input cleanup deadline passed"));
+  if (heldInputEntries(signal).length) markMcpCleanupFailure();
 }
 
 // ---------------------------------------------------------------------------

@@ -14,7 +14,7 @@ npm run build     # bundle to dist/out/index.js
 npm test          # build + tsc --noEmit + node --test
 ```
 
-The build emits a single ESM file `dist/out/index.js`. The ego-browser browser dispatches `ego-browser nodejs <<'EOF' ... EOF` heredocs to that bundle. The v2 `TaskSpace` and `Page` APIs are preloaded; the v1 global helpers remain available only for existing scripts.
+The build emits a single ESM file `dist/out/index.js`. The browser runs the bundle in both the local CLI and ego-browser MCP sessions. In a CLI script, the v2 `TaskSpace` and `Page` APIs are preloaded. Existing CLI scripts can still use the v1 global helpers.
 
 ```bash
 ego-browser nodejs <<'EOF'
@@ -24,6 +24,12 @@ await page.goto('https://example.com')
 console.log(await page.snapshot())
 EOF
 ```
+
+Inside an initialized ego-browser MCP session, use `await egoRepl.task()`
+to open or retrieve the single task for that session. Reuse the `session`
+handle and live JS bindings for follow-ups. Run `help()` for the available
+methods and topics, or `help("egoRepl")` for the task and file APIs.
+The legacy helpers and CLI task selection functions are unavailable.
 
 Local invocation without the browser (for debugging the helper bundle itself) reads stdin:
 
@@ -37,7 +43,9 @@ Use `-h` or `--help` to print the local CLI usage.
 
 ## Skill workspace
 
-The usage guide lives in `skill-body/SKILL.md`; the build renders it to `dist/out/ego-browser/SKILL.md`, where `ego-browser skill` prints it. The build copies the entry Skill at `../../skills/ego-browser/` to `dist/out/agent-skills/ego-browser`. By default the runtime uses that bundled entry Skill as the agent workspace:
+The build renders `skill-body/SKILL.md` for the CLI and combines shared sections with `skill-body/mcp.md` for the SDK's built-in MCP help. The entry Skill prefers the current session's ego-browser MCP `js` tool. If unavailable, new local tasks use the guide printed by `ego-browser skill`. See [Skill distribution](../../docs/ego-browser-skill-command.md) for the release layout.
+
+The build copies the entry Skill at `../../skills/ego-browser/` to `dist/out/agent-skills/ego-browser`. By default the runtime uses that bundled entry Skill as the agent workspace:
 
 ```text
 dist/out/agent-skills/ego-browser
@@ -51,6 +59,9 @@ Override with `EGO_BROWSER_AGENT_WORKSPACE`.
 src/
   run.ts                 CLI entry; reads stdin, injects helpers, executes
   helpers.ts             public helper surface (re-exports + glue)
+  mcp-session.ts         persistent session lifecycle
+  mcp-task.ts            session-bound TaskSpace
+  mcp-guide.ts           MCP help index and method lookup
   page-model.ts          TaskSpace/Page lifecycle and operations
   public-api-schema.ts   v2 validation, help, and reference source
   browser-runtime.ts     bridge to globalThis.ego (CDP, sessions, events)
@@ -66,13 +77,12 @@ src/
   http.ts                serverFetch, browserFetch
   cdp-eval.ts            cdp() and js() raw eval
 scripts/
-  build.mjs              esbuild bundling
+  build.mjs              esbuild compilation and Rollup bundling
+  render-mcp-guide.mjs   shared guide sections and MCP topics
 ```
 
-See `skill-body/SKILL.md` for the agent-facing workflow and `help()` for the v2
-API reference.
-The old global helpers remain available as a v1 compatibility surface for
-existing scripts.
+See `skill-body/SKILL.md` for the CLI workflow and `help()` for the API
+reference in the current mode.
 
 ## Design constraints
 

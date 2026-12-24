@@ -1,5 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 
+import { isMcpMode } from "./mcp-context.js";
+
 const PROBE_TIMEOUT_MS = 500;
 
 type BrowserVersionRuntime = {
@@ -18,7 +20,8 @@ export async function emitUpdateNotice(
       runtime.getBrowserVersion(),
       delay(PROBE_TIMEOUT_MS, null, { ref: false }),
     ]);
-    if (!result || typeof result !== "object") return;
+    // A probe started during preload can finish after MCP initialization.
+    if (isMcpMode() || !result || typeof result !== "object") return;
     const info = result as Record<string, unknown>;
     if (
       info.updateAvailable !== true ||

@@ -1,8 +1,10 @@
+import { checkMcpSpace, isMcpMode } from "./mcp-context.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import {
   browserEgo,
   ensureSession,
+  requireDialogRecovery,
   sessionAttachInProgress,
   setGateSpaceProvider,
 } from "./browser-runtime.js";
@@ -228,6 +230,7 @@ export class NativeOperationGate {
       // Selecting the space can take a while; a plugin cancelled meanwhile
       // must not start its operation now.
       throwIfAmbientAborted();
+      requireDialogRecovery();
       const acquired: GateOwnership = { spaceId, active: true, lease };
       return await this.#ownership.run(acquired, async () => {
         try {
@@ -365,6 +368,7 @@ function assertSpaceId(spaceId: number): void {
 
 const defaultGate = new NativeOperationGate({
   async selectSpace(spaceId) {
+    if (isMcpMode()) await checkMcpSpace(spaceId);
     const ego = browserEgo();
     if (typeof ego.useTaskSpace !== "function") {
       throw new Error("withSpace requires ego.useTaskSpace");

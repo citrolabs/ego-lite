@@ -5,6 +5,10 @@ date: "2026-11-29"
 
 # ego-browser usage guide
 
+For a new local task, use this CLI guide when the ego-browser MCP `js` tool
+is unavailable. For setup, see `references/mcp.md`. Continue existing tasks
+through their original interface.
+
 ## Core concepts
 
 - **User goal**: one thing the user wants done, plus the follow-up requests that
@@ -500,18 +504,15 @@ For exact signatures and less common options, call `help()` or
 
 ### Script input and runtime
 
-When the user explicitly asks you to use ego-browser, run a real browser command
-first; look into installation or CLI problems only after it fails. For
-installation problems (`ego-browser` missing or `skill` unknown), follow
+For a missing `ego-browser` command or unknown `skill` command, follow
 `references/install.md` in the ego-browser Skill directory.
 
 - **`ego-browser nodejs` fails to start or connect to ego lite, a sandbox or permission error blocks it, or the user asks about ego-browser MCP.**
-  `ego-browser nodejs` starts ego lite automatically, so
-  `Failed to start ego lite`, `Failed to connect`, or any sandbox, permission,
-  or script-input error means the CLI is blocked — follow `references/mcp.md`
-  in the ego-browser Skill directory (also when asked about ego-browser MCP)
-  instead of asking the user to open ego lite or falling back to Computer Use
-  or other browser tools.
+  For `Failed to start ego lite`, `Failed to connect`, or a sandbox, permission
+  or script-input block, follow `references/mcp.md` in the ego-browser Skill
+  directory. Use its desktop request commands to set up ego-browser MCP
+  in this conversation. Check what ran before resuming the original task.
+  Do not switch to Computer Use or other browser tools.
 - **The script cannot read environment variables.** It does not inherit the
   shell's environment variables; write each input into the script instead of
   reading `process.env`. The script is an ES module; load built-in modules with

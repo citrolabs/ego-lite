@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { isMcpMode, markMcpCleanupFailure } from "./mcp-context.js";
 import {
   ambientAbortSignal,
   onAmbientCleanup,
@@ -71,6 +73,19 @@ const browserEvents = [];
 const browserEventSubscribers = new Set<(event: any) => void>();
 const pageEventSubscribers = new Map<string, Set<(event: any) => void>>();
 const targetStates = new Map();
+let captureMcpEvents = false;
+
+// Public event logs may include request headers or form data. Keep only events
+// received while the current program has verified control. Discovery and
+// internal CDP state continue independently, including between programs.
+export function setMcpEventCapture(verified: boolean): void {
+  if (!isMcpMode()) return;
+  captureMcpEvents = verified;
+  if (!verified) {
+    browserEvents.length = 0;
+    for (const target of targetStates.values()) target.events.length = 0;
+  }
+}
 const sessionTargets = new Map();
 const childTargets = new Map<string, Set<string>>();
 const parentTargets = new Map<string, string>();
@@ -640,6 +655,56 @@ const heldInput = new WeakMap<AbortSignal, Map<string, HeldInput>>();
  */
 const pressOwners = new Map<string, Map<string, HeldInput>>();
 
+// A dialog may interrupt a press before the matching release is even sent.
+// Keep only the missing releases and interception resets, never a user action
+// to replay. The next program must be able to resolve that dialog.
+const dialogCleanup = new Map<string, HeldInput>();
+const recoveringDialog = new AsyncLocalStorage<boolean>();
+
+export function runDialogRecovery<T>(operation: () => T): T {
+  return isMcpMode() ? recoveringDialog.run(true, operation) : operation();
+}
+
+export function requireDialogRecovery(): void {
+  if (dialogCleanup.size && !recoveringDialog.getStore()) {
+    throw new Error(
+      "Input cleanup is waiting for a JavaScript dialog. Call page.acceptDialog() or page.dismissDialog() first.",
+    );
+  }
+}
+
+export function deferDialogRelease(signal: AbortSignal, key: string): boolean {
+  if (!isMcpMode()) return false;
+  const held = heldInput.get(signal);
+  const entry = held?.get(key);
+  if (!entry?.sessionId || !pendingDialog(entry.sessionId)) return false;
+  dialogCleanup.set(key, entry);
+  if (pressOwners.get(key) === held) pressOwners.delete(key);
+  held.delete(key);
+  return true;
+}
+
+export async function finishDialogCleanup(sessionId: string): Promise<void> {
+  if (!dialogCleanup.size) return;
+  const targetId = sessionTargets.get(sessionId);
+  for (const [key, entry] of dialogCleanup) {
+    if (
+      pageRootTargetId(entry.targetId) !== targetId ||
+      pendingDialog(sessionId)
+    )
+      continue;
+    try {
+      const destination = targetStates.get(entry.targetId)?.sessionId;
+      if (!destination) throw new Error("The dialog input session was lost.");
+      await browserCdp(entry.method, entry.params, destination, 1_000);
+      dialogCleanup.delete(key);
+    } catch (error) {
+      if (!isPageDialogOpenedError(error)) markMcpCleanupFailure();
+      throw error;
+    }
+  }
+}
+
 function pressKey(
   method: string,
   params: any,
@@ -912,7 +977,6 @@ async function sendBrowserCdp(
   // releases it in that tab even if the default target changes meanwhile.
   // A press is recorded before it is sent; a release clears the record only
   // once it was sent, so a failed release is still retried by the cleanup.
-  const released = trackHeldInput(method, params, effective);
   const dialog =
     effective && !DIALOG_SAFE_METHOD(method) ? pendingDialog(effective) : null;
   if (dialog) {
@@ -920,12 +984,25 @@ async function sendBrowserCdp(
       alreadyOpen: true,
     });
   }
+  // A rejected attempt while a modal is already open never reached Chromium.
+  const released = trackHeldInput(method, params, effective);
+  const handling =
+    method === "Page.handleJavaScriptDialog"
+      ? targetStates.get(sessionTargets.get(effective))
+      : undefined;
+  const previousDialog = handling?.pendingDialog;
   try {
     const response = await rawCdp(method, params, effective, timeoutMs);
+    if (isMcpMode() && handling && handling.pendingDialog === previousDialog)
+      handling.pendingDialog = null;
     recordCommandState(method, params, effective, response);
     released?.();
     return response;
   } catch (error) {
+    // An already dispatched mouseReleased/keyUp can itself open a modal.
+    // Chromium holds its ACK until dismissal. Sending another release can
+    // duplicate input and must not make the session permanently unusable.
+    if (isMcpMode() && isPageDialogOpenedError(error)) released?.();
     const lost = SESSION_LOST.test(error?.message || "");
     if (lost && !explicit && !BROWSER_LEVEL(method)) {
       const lostTargetId = effective
@@ -1473,7 +1550,7 @@ export function prepareFileChooser(
           { files: [], backendNodeId: value.backendNodeId },
           sessionId,
           CHOOSER_DISABLE_TIMEOUT_MS,
-        ).catch(() => {});
+        ).catch(markMcpCleanupFailure);
       }
     },
     peek() {
@@ -1493,12 +1570,21 @@ export function prepareFileChooser(
       interception.disposal = (async () => {
         await interception.ready.catch(() => {});
         await interception.cancelPromise;
+        if (isMcpMode() && target.pendingDialog) {
+          dialogCleanup.set("chooser:" + sessionId, {
+            method: "Page.setInterceptFileChooserDialog",
+            params: { enabled: false },
+            targetId,
+            sessionId,
+          });
+          return;
+        }
         const disable = rawCdp(
           "Page.setInterceptFileChooserDialog",
           { enabled: false },
           sessionId,
           CHOOSER_DISABLE_TIMEOUT_MS,
-        ).catch(() => {});
+        ).catch(markMcpCleanupFailure);
         if (target.pendingDialog) {
           // Chromium can hold this housekeeping response until the modal
           // dialog closes. Send it now, but do not keep the triggering
@@ -1540,7 +1626,7 @@ export function prepareFileChooser(
             { enabled: false },
             sessionId,
             CHOOSER_DISABLE_TIMEOUT_MS,
-          ).catch(() => {});
+          ).catch(markMcpCleanupFailure);
         }
       }, timeoutMs);
     })
@@ -1555,7 +1641,7 @@ export function prepareFileChooser(
           { enabled: false },
           sessionId,
           CHOOSER_DISABLE_TIMEOUT_MS,
-        ).catch(() => {});
+        ).catch(markMcpCleanupFailure);
       }
       rejectEvent(error);
       throw error;
@@ -1915,7 +2001,13 @@ function recordNetworkEvent(targetId: string, target, data): void {
       ...(typeof data.params?.type === "string"
         ? { type: data.params.type }
         : {}),
-      ...(typeof url === "string" ? { url } : {}),
+      // Network-idle accounting still needs to know when this request ends.
+      // Its timeout diagnostic must not reveal URLs from a user's login.
+      ...(isMcpMode() && !captureMcpEvents
+        ? { url: "[private]" }
+        : typeof url === "string"
+          ? { url }
+          : {}),
     });
     target.lastNetworkActivityAt = state.now();
     return;
@@ -2016,7 +2108,7 @@ function nativeSendError(
   return error;
 }
 
-function resetUserControlProbe(): void {
+export function resetUserControlProbe(): void {
   userControlProbeGeneration += 1;
   userControlProbeState = "idle";
   userControlStopError = null;
@@ -2058,6 +2150,17 @@ function handleMessage(message) {
         ? sessionTargets.get(data.params.sessionId)
         : undefined);
     if (targetId) {
+      if (data.method === "Target.targetDestroyed" && dialogCleanup.size) {
+        // A destroyed renderer no longer owns an input sequence. A detach
+        // alone is insufficient evidence that its state is gone.
+        for (const [key, entry] of dialogCleanup) {
+          if (
+            entry.targetId === targetId ||
+            pageRootTargetId(entry.targetId) === targetId
+          )
+            dialogCleanup.delete(key);
+        }
+      }
       clearTargetSessionTree(targetId, {
         remove: data.method === "Target.targetDestroyed",
       });
@@ -2139,6 +2242,7 @@ function handleMessage(message) {
       guardNativeCallback("page event subscriber", () => listener(data));
     }
   }
+  if (isMcpMode() && !captureMcpEvents) return;
   const events = target ? target.events : browserEvents;
   events.push(data);
   capEvents(events);

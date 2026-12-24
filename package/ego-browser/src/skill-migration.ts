@@ -1,3 +1,4 @@
+import { assertCliHelper } from "./ego-errors.js";
 import { markHardStop } from "./output-sink.js";
 
 export const STALE_SKILL_PREFIX = "[ego-browser:skill-stale]";
@@ -45,6 +46,7 @@ export function createStaleEgoBrowserGuard(): Record<string, unknown> {
       ) {
         return undefined;
       }
+      assertCliHelper(`egoBrowser.${property}`);
       const error = new EgoBrowserSkillStaleError(property);
       // A stale Skill is a round-level mismatch. Mark it even if the script
       // catches the Error so unrelated business output cannot hide the remedy.

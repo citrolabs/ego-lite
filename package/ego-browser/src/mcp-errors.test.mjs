@@ -1,0 +1,144 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  buildEgoError,
+  invokeEgo,
+  probeAgentControl,
+  resolveEgoError,
+} from "../dist/src/ego-errors.js";
+import {
+  enterMcpRound,
+  leaveMcpRound,
+  setMcpMode,
+} from "../dist/src/mcp-context.js";
+import {
+  bufferOutput,
+  flushSink,
+  hardStop,
+  resetSink,
+} from "../dist/src/output-sink.js";
+import { installPageContextGuard } from "../dist/src/page-context-guard.js";
+import { PluginError } from "../dist/src/plugins/errors.js";
+import { emitUpdateNotice } from "../dist/src/update-notice.js";
+
+function enable(t) {
+  setMcpMode(true);
+  enterMcpRound(1);
+  resetSink();
+  t.after(() => {
+    resetSink();
+    leaveMcpRound();
+    setMcpMode(false);
+  });
+}
+
+test("MCP diagnostics use stable native codes and never list other spaces", (t) => {
+  enable(t);
+  for (const error_code of [
+    "EGO_TASK_SPACE_NAME_IN_USE",
+    "EGO_TASK_SPACE_NOT_FOUND",
+    "EGO_TASK_SPACE_INACTIVE",
+    "EGO_TASK_SPACE_USER_IN_CONTROL",
+  ]) {
+    const native = { error_code, error: "useTaskSpace('another named task')" };
+    const error = buildEgoError(native, "task.tabs", 23);
+    assert.equal(error.error_code, error_code);
+    assert.equal(error.operation, "task.tabs");
+    assert.doesNotMatch(
+      error.message,
+      /another named|23|\w+TaskSpace|listTask|takeOver/,
+    );
+  }
+  assert.deepEqual(
+    resolveEgoError({ error_code: "EGO_FUTURE", error: "offline" }),
+    { code: "EGO_FUTURE", message: "offline" },
+  );
+});
+
+test("MCP preserves thrown and rejected error types, throw sites and causes", async (t) => {
+  enable(t);
+  for (const reject of [true, false]) {
+    const cause = new Error("failed");
+    function nativeStep() {
+      const error = Object.assign(
+        new TypeError("invalid selector", { cause }),
+        { error_code: "EGO_INVALID_ARGUMENT" },
+      );
+      if (reject) return Promise.reject(error);
+      throw error;
+    }
+    await assert.rejects(
+      () => invokeEgo("page.click", nativeStep),
+      (error) => {
+        assert.ok(error instanceof TypeError);
+        assert.equal(error.error_code, "EGO_INVALID_ARGUMENT");
+        assert.equal(error.operation, "page.click");
+        assert.equal(error.cause, cause);
+        assert.match(
+          error.stack,
+          /page.click: invalid selector[\s\S]+nativeStep/,
+        );
+        return true;
+      },
+    );
+    assert.equal(hardStop(), undefined);
+  }
+});
+
+test("an expected control probe waits but a caught takeover discards output", async (t) => {
+  enable(t);
+  const prompt = {
+    error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+    error: "camera",
+  };
+  assert.equal(await probeAgentControl(() => prompt), false);
+  assert.equal(hardStop(), undefined);
+  bufferOutput("private");
+  await assert.rejects(
+    () => invokeEgo("page.click", () => prompt),
+    /camera access/,
+  );
+  assert.equal(hardStop().code, prompt.error_code);
+  bufferOutput("more");
+  let output = "";
+  const writer = {
+    write: (line) => {
+      output += line;
+    },
+  };
+  flushSink(writer, false);
+  assert.match(output, /camera access.*Stop browser actions/);
+  assert.doesNotMatch(output, /private|more|takeOverTaskSpace|continue/);
+});
+
+test("MCP hides CLI update and heredoc hints and gives safe plugin next steps", async (t) => {
+  const target = {};
+  installPageContextGuard(target);
+  const lines = [];
+  const probe = emitUpdateNotice(
+    {
+      getBrowserVersion: async () => ({
+        currentVersion: "1",
+        updateAvailable: true,
+      }),
+    },
+    (line) => lines.push(line),
+  );
+  enable(t);
+  await probe;
+  assert.deepEqual(lines, []);
+  assert.throws(
+    () => target.document,
+    (error) => {
+      assert.doesNotMatch(error.message, /heredoc/);
+      assert.match(error.message, /help\("evaluate"\)/);
+      return true;
+    },
+  );
+  assert.match(new PluginError("TIMEOUT", "timeout").nextStep, /Inspect/);
+  assert.match(
+    new PluginError("NOT_LOGGED_IN", "sign in").nextStep,
+    /help\("handoff"\)/,
+  );
+});

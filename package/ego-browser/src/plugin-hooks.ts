@@ -50,6 +50,11 @@ export function notifyPageTouched(page: unknown, task: unknown): void {
 
 const ambientAbort = new AsyncLocalStorage<AbortSignal>();
 
+/** Bind the rest of a synchronous script prefix and its async continuations. */
+export function enterRoundAbortSignal(signal: AbortSignal): void {
+  ambientAbort.enterWith(signal);
+}
+
 /**
  * Run `fn` so that native operations it queues are cancelled when `signal`
  * aborts (a timed-out site plugin must not reach the browser later).
@@ -161,24 +166,28 @@ export function onAmbientCleanup(cleanup: AbortCleanup): () => void {
 export async function runAmbientCleanups(
   signal: AbortSignal,
   timeoutMs = 3_000,
-): Promise<void> {
+): Promise<boolean> {
   cleanedUp.add(signal);
   const cleanups = abortCleanups.get(signal);
-  if (!cleanups) return;
+  if (!cleanups) return true;
   abortCleanups.delete(signal);
-  await runWithoutAbortSignal(() =>
+  const results = await runWithoutAbortSignal(() =>
     Promise.allSettled(
       [...cleanups].map((cleanup) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         return Promise.race([
           Promise.resolve().then(cleanup),
-          new Promise((resolve) => {
-            timer = setTimeout(resolve, timeoutMs);
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error("SDK cleanup timed out")),
+              timeoutMs,
+            );
           }),
         ]).finally(() => clearTimeout(timer));
       }),
     ),
   );
+  return results.every((result) => result.status === "fulfilled");
 }
 
 const inputResets = new WeakMap<AbortSignal, Set<() => void>>();

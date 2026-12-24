@@ -8,10 +8,19 @@ import {
 } from "node:fs";
 import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { runtimeInstanceId } from "../page-ledger.js";
+import { recordDownload } from "../mcp-artifacts.js";
+import {
+  assertCurrentRound,
+  isMcpMode,
+  markMcpCleanupFailure,
+} from "../mcp-context.js";
 import { runtimeStateDir } from "../env.js";
 import { onAmbientCleanup, runWithoutAbortSignal } from "../plugin-hooks.js";
 
 type DownloadServices = {
+  browserContextId?(): Promise<string>;
   cdp(
     method: string,
     params?: Record<string, unknown>,
@@ -43,15 +52,14 @@ export type DownloadInterception = {
   dispose(reason?: Error): Promise<void>;
 };
 
-// Chromium keeps one download behavior per BrowserContext, and every ego lite
-// TaskSpace shares one context, so Page.setDownloadBehavior from any Page, in
-// any ego-browser process, overrides the others: the most recent call wins
+// Chromium keeps one download behavior per BrowserContext. Within a context,
+// Page.setDownloadBehavior from any Page overrides the others: the last wins
 // and "default" from one Page strips the directory from everyone. Downloads
 // therefore all use the same directory with Chromium's `allowAndName`
 // behavior, which names each file after its download guid. Re-applying the
 // identical setting is harmless, and a waiter finds its own file by guid no
 // matter which Page armed last. The behavior goes back to default only when
-// no process on this machine still waits for a download.
+// no Runtime in that browser and context still waits for a download.
 const WAITERS_DIRECTORY = "waiters";
 const STALE_WAITER_MS = 60 * 60 * 1_000;
 const WAITER_REFRESH_MS = 10 * 60 * 1_000;
@@ -61,7 +69,7 @@ const FILE_POLL_INTERVAL_MS = 50;
 let sharedDirectory: string | undefined;
 let waiterRefreshTimer: ReturnType<typeof setInterval> | undefined;
 const ownedFiles = new Set<string>();
-const armedInterceptions = new Set<symbol>();
+const armedInterceptions = new Map<string, Set<symbol>>();
 const activeInterceptions = new Set<() => void>();
 const activeDownloadTargets = new Set<string>();
 
@@ -91,6 +99,7 @@ export function preparePageDownload(
   }
   activeDownloadTargets.add(targetId);
   const token = Symbol(targetId);
+  let scope: string | undefined;
   const configuredSessions = new Set<string>();
   let guid: string | undefined;
   let filePath: string | undefined;
@@ -119,7 +128,7 @@ export function preparePageDownload(
   const restoreBehaviorNow = async () => {
     const sessions = [...configuredSessions];
     configuredSessions.clear();
-    if (!releaseSharedBehavior(token)) return;
+    if (scope === undefined || !releaseSharedBehavior(scope, token)) return;
     const restored = await Promise.all(
       sessions.map((sessionId) =>
         services
@@ -141,7 +150,12 @@ export function preparePageDownload(
     // now belongs to a waiter whose later sends land after it, and one seen
     // from before only needs the setting put back for it.
     const session = restored.find((sessionId) => sessionId !== undefined);
-    if (!session || armedInterceptions.size > 0 || !hasOtherLiveWaiter()) {
+    if (!session && sessions.length > 0) markMcpCleanupFailure();
+    if (
+      !session ||
+      armedInterceptions.has(scope) ||
+      !hasOtherLiveWaiter(scope)
+    ) {
       return;
     }
     await services
@@ -151,7 +165,7 @@ export function preparePageDownload(
         session,
         1_000,
       )
-      .catch(() => {});
+      .catch(markMcpCleanupFailure);
   };
   // The teardown in progress (finish, dispose or the start timeout). A later
   // dispose() awaits it, so a caller that disposes knows the Page is free and
@@ -278,10 +292,20 @@ export function preparePageDownload(
         throw new Error("download waiter is no longer active");
       }
       const downloadPath = downloadDirectory();
+      if (scope === undefined) {
+        const context = await services.browserContextId?.();
+        if (disposed || settled)
+          throw new Error("download waiter is no longer active");
+        scope = context
+          ? createHash("sha256")
+              .update(JSON.stringify([runtimeInstanceId(), context]))
+              .digest("hex")
+          : "";
+      }
       // Register the session before sending: a rejected call (a timeout, say)
       // may still have been applied, and the restore must reach that session.
       configuredSessions.add(sessionId);
-      claimSharedBehavior(token);
+      claimSharedBehavior(scope, token);
       await services.cdp(
         "Page.setDownloadBehavior",
         { behavior: "allowAndName", downloadPath },
@@ -344,7 +368,9 @@ class PageDownloadArtifact implements DownloadArtifact {
     assertAbsolutePath(path, "download.saveAs");
     const sourcePath = await this.path();
     await mkdir(dirname(path), { recursive: true });
+    assertCurrentRound();
     await copyFile(sourcePath, path);
+    await recordDownload(path, sourcePath);
   }
 
   async path(): Promise<string> {
@@ -383,31 +409,32 @@ class PageDownloadArtifact implements DownloadArtifact {
   }
 }
 
-// Every process that waits for a download leaves `waiters/<pid>` in the shared
-// directory while it waits. The last live waiter restores the default
-// behavior; the others leave it alone so their downloads keep landing here.
-// A marker is rewritten while its process waits, so one that stopped aging
-// belongs to a process that died and whose pid another process now holds.
-function claimSharedBehavior(token: symbol): void {
-  armedInterceptions.add(token);
-  writeWaiterMarker();
+// One marker per Runtime and BrowserContext. Multiple embedded Node Runtimes
+// may have the same pid, and one Runtime may use more than one Profile.
+function claimSharedBehavior(scope: string, token: symbol): void {
+  let active = armedInterceptions.get(scope);
+  if (!active) armedInterceptions.set(scope, (active = new Set()));
+  active.add(token);
+  writeWaiterMarker(scope);
   if (!waiterRefreshTimer) {
-    waiterRefreshTimer = setInterval(writeWaiterMarker, WAITER_REFRESH_MS);
+    waiterRefreshTimer = setInterval(() => {
+      for (const scope of armedInterceptions.keys()) writeWaiterMarker(scope);
+    }, WAITER_REFRESH_MS);
     waiterRefreshTimer.unref?.();
   }
 }
 
-function releaseSharedBehavior(token: symbol): boolean {
-  armedInterceptions.delete(token);
-  if (armedInterceptions.size > 0) return false;
-  stopWaiterMarker();
-  return !hasOtherLiveWaiter();
+function releaseSharedBehavior(scope: string, token: symbol): boolean {
+  const active = armedInterceptions.get(scope);
+  if (!active?.delete(token) || active.size > 0) return false;
+  stopWaiterMarker(scope);
+  return !hasOtherLiveWaiter(scope);
 }
 
-function writeWaiterMarker(): void {
+function writeWaiterMarker(scope: string): void {
   try {
     writeFileSync(
-      waiterMarkerPath(),
+      waiterMarkerPath(scope),
       JSON.stringify({ pid: process.pid, since: Date.now() }),
     );
   } catch {
@@ -415,17 +442,28 @@ function writeWaiterMarker(): void {
   }
 }
 
-function stopWaiterMarker(): void {
-  if (waiterRefreshTimer) clearInterval(waiterRefreshTimer);
-  waiterRefreshTimer = undefined;
-  rmSync(waiterMarkerPath(), { force: true });
+function stopWaiterMarker(scope: string): void {
+  armedInterceptions.delete(scope);
+  if (armedInterceptions.size === 0) {
+    if (waiterRefreshTimer) clearInterval(waiterRefreshTimer);
+    waiterRefreshTimer = undefined;
+  }
+  rmSync(waiterMarkerPath(scope), { force: true });
 }
 
-function waiterMarkerPath(): string {
-  return join(downloadDirectory(), WAITERS_DIRECTORY, String(process.pid));
+// Embedded sessions use separate runtimes in one Node service process.
+const runtimeMarker = process.pid + "-" + randomBytes(12).toString("hex");
+function markerName(scope: string): string {
+  if (scope) return runtimeMarker + "." + scope;
+  // Minimal embedders without a browserContextId use the legacy directory.
+  return isMcpMode() ? runtimeMarker : String(process.pid);
 }
 
-function hasOtherLiveWaiter(): boolean {
+function waiterMarkerPath(scope: string): string {
+  return join(downloadDirectory(), WAITERS_DIRECTORY, markerName(scope));
+}
+
+function hasOtherLiveWaiter(scope: string): boolean {
   const waitersDirectory = join(downloadDirectory(), WAITERS_DIRECTORY);
   let names: string[];
   try {
@@ -436,8 +474,8 @@ function hasOtherLiveWaiter(): boolean {
   const now = Date.now();
   for (const name of names) {
     const path = join(waitersDirectory, name);
-    const pid = Number(name);
-    if (pid === process.pid) continue;
+    if (name === markerName(scope)) continue;
+    const pid = Number(name.split("-", 1)[0]);
     let stale = !Number.isInteger(pid) || !isProcessAlive(pid);
     if (!stale) {
       try {
@@ -450,7 +488,7 @@ function hasOtherLiveWaiter(): boolean {
       rmSync(path, { force: true });
       continue;
     }
-    return true;
+    if ((name.split(".")[1] ?? "") === scope) return true;
   }
   return false;
 }
@@ -500,10 +538,7 @@ export function disposeDownloadArtifacts(): void {
   for (const dispose of [...activeInterceptions]) dispose();
   activeInterceptions.clear();
   activeDownloadTargets.clear();
-  if (armedInterceptions.size > 0) {
-    armedInterceptions.clear();
-    if (sharedDirectory) stopWaiterMarker();
-  }
+  for (const scope of armedInterceptions.keys()) stopWaiterMarker(scope);
   for (const path of ownedFiles) {
     rmSync(path, { force: true });
     rmSync(`${path}.crdownload`, { force: true });

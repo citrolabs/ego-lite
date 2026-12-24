@@ -15,6 +15,8 @@
  * helpers.ts and driver/nav.ts.
  */
 
+import { MCP_TASK_HELP } from "./mcp-api.js";
+import { isMcpMode } from "./mcp-context.js";
 import { markHardStop } from "./output-sink.js";
 import { throwIfAmbientAborted } from "./plugin-hooks.js";
 
@@ -39,6 +41,16 @@ export const EGO_ERROR_CODES = [
 ] as const;
 
 export type EgoErrorCode = (typeof EGO_ERROR_CODES)[number];
+
+/** Check at invocation time. The SDK installs globals before MCP initialization. */
+export function assertCliHelper(operation: string): void {
+  if (isMcpMode()) {
+    throw Object.assign(new Error(MCP_TASK_HELP), {
+      error_code: "EGO_MCP_HELPER_UNAVAILABLE",
+      operation,
+    });
+  }
+}
 
 function inactiveSpaceGuidance(target?: number | "ambiguous"): string {
   return [
@@ -76,7 +88,22 @@ const EGO_ERROR_MESSAGES: Partial<Record<EgoErrorCode, string>> = {
 const USER_CONTROL_GUIDANCE =
   EGO_ERROR_MESSAGES.EGO_TASK_SPACE_USER_IN_CONTROL as string;
 
-const USER_CONTROL_REASON_MESSAGES = Object.freeze({
+const MCP_ERROR_MESSAGES: Partial<Record<EgoErrorCode, string>> = {
+  EGO_TASK_SPACE_INACTIVE:
+    "The original task is no longer available to this session. Stop browser actions. Do not reopen it by name.",
+  EGO_TASK_SPACE_NAME_IN_USE:
+    'The display name is already in use. No new task was created. See help("egoRepl.task").',
+  EGO_TASK_SPACE_NOT_FOUND:
+    "The original task could not be found. Stop and verify the original task. Do not reopen it by name.",
+  EGO_TASK_SPACE_NOT_SELECTED:
+    "The browser has no selected task. Stop and verify this session's task.",
+  EGO_TASK_SPACE_UNAVAILABLE:
+    "The original task is unavailable. Stop and verify the original task.",
+  EGO_TASK_SPACE_USER_IN_CONTROL:
+    "The user has control. Stop browser actions. Do not retry, reclaim control or finish the task.",
+};
+
+const USER_CONTROL_REASONS = Object.freeze({
   notifications: permissionPrompt("notifications"),
   location: permissionPrompt("location access"),
   camera: permissionPrompt("camera access"),
@@ -85,33 +112,24 @@ const USER_CONTROL_REASON_MESSAGES = Object.freeze({
     "camera control and microphone access",
   ),
   midi: permissionPrompt("MIDI device access"),
-  bluetooth: userPromptGuidance(
-    "A browser device chooser for Bluetooth has appeared.",
-  ),
-  usb: userPromptGuidance("A browser device chooser for USB has appeared."),
-  serial: userPromptGuidance(
-    "A browser port chooser for serial access has appeared.",
-  ),
-  hid: userPromptGuidance("A browser device chooser for HID has appeared."),
+  bluetooth: "A browser device chooser for Bluetooth has appeared.",
+  usb: "A browser device chooser for USB has appeared.",
+  serial: "A browser port chooser for serial access has appeared.",
+  hid: "A browser device chooser for HID has appeared.",
   protocol_handler: permissionPrompt("protocol handler registration"),
   clipboard: permissionPrompt("clipboard access"),
   local_network_access: permissionPrompt("local network access"),
   storage_access: permissionPrompt("storage access"),
   window_management: permissionPrompt("window management"),
   local_fonts: permissionPrompt("local font access"),
-  permission_prompt: userPromptGuidance(
+  permission_prompt:
     "A browser permission prompt or device chooser has appeared.",
-  ),
-  proxy_auth: userPromptGuidance(
+  proxy_auth:
     "A proxy sign-in prompt has appeared (the proxy needs a username and password).",
-  ),
-  manual_takeover: USER_CONTROL_GUIDANCE,
 });
 
 function permissionPrompt(access: string): string {
-  return userPromptGuidance(
-    `A browser permission prompt for ${access} has appeared.`,
-  );
+  return `A browser permission prompt for ${access} has appeared.`;
 }
 
 function userPromptGuidance(firstLine: string): string {
@@ -160,11 +178,12 @@ export function resolveEgoError(err: unknown): {
   message: string;
 } {
   const code = egoErrorCode(err);
+  const messages = isMcpMode() ? MCP_ERROR_MESSAGES : EGO_ERROR_MESSAGES;
   const message =
     (code === "EGO_TASK_SPACE_USER_IN_CONTROL"
       ? resolveUserControlMessage(err)
       : isEgoErrorCode(code)
-        ? EGO_ERROR_MESSAGES[code]
+        ? messages[code]
         : undefined) ??
     nativeErrorText(err) ??
     code ??
@@ -174,12 +193,15 @@ export function resolveEgoError(err: unknown): {
 
 function resolveUserControlMessage(err: unknown): string {
   const nativeText = nativeErrorText(err);
-  if (nativeText && Object.hasOwn(USER_CONTROL_REASON_MESSAGES, nativeText)) {
-    return USER_CONTROL_REASON_MESSAGES[
-      nativeText as keyof typeof USER_CONTROL_REASON_MESSAGES
-    ];
+  const reason =
+    nativeText && Object.hasOwn(USER_CONTROL_REASONS, nativeText)
+      ? USER_CONTROL_REASONS[nativeText as keyof typeof USER_CONTROL_REASONS]
+      : undefined;
+  if (isMcpMode()) {
+    const stop = MCP_ERROR_MESSAGES.EGO_TASK_SPACE_USER_IN_CONTROL;
+    return reason ? `${reason} Let the user handle the prompt. ${stop}` : stop;
   }
-  return USER_CONTROL_GUIDANCE;
+  return reason ? userPromptGuidance(reason) : USER_CONTROL_GUIDANCE;
 }
 
 /** Whether an ego error means the task is currently under user control. */
@@ -200,11 +222,15 @@ export async function probeAgentControl(
     result = await invokeSnapshot();
   } catch (error) {
     if (isEgoUserControlError(error)) return false;
+    if (isMcpMode()) throw buildEgoError(error, "task.waitForControl");
     throw error;
   }
   if (isResolvedEgoError(result)) {
     if (isEgoUserControlError(result)) return false;
-    throw buildEgoError(result);
+    throw buildEgoError(
+      result,
+      isMcpMode() ? "task.waitForControl" : undefined,
+    );
   }
   return true;
 }
@@ -242,10 +268,12 @@ export function buildEgoError(
   err: unknown,
   op?: string,
   inactiveTarget?: number | "ambiguous",
-): Error & { error_code?: string } {
+): Error & { error_code?: string; operation?: string } {
   const { code, message: resolved } = resolveEgoError(err);
   const message =
-    code === "EGO_TASK_SPACE_INACTIVE" && inactiveTarget !== undefined
+    !isMcpMode() &&
+    code === "EGO_TASK_SPACE_INACTIVE" &&
+    inactiveTarget !== undefined
       ? inactiveSpaceGuidance(inactiveTarget)
       : resolved;
   if (isEgoHardStopCode(code)) {
@@ -254,11 +282,24 @@ export function buildEgoError(
     // catches it even when the agent's own try/catch later swallows the thrown Error.
     // The op-less owned message is the one the agent should see, regardless of which
     // operation surfaced it.
-    markHardStop(message);
+    markHardStop(message, code);
   }
-  const error: Error & { error_code?: string } = new Error(
-    op ? `${op}: ${message}` : message,
+  const text = op ? `${op}: ${message}` : message;
+  const error: Error & { error_code?: string; operation?: string } = new Error(
+    text,
   );
+  if (isMcpMode()) {
+    if (op) error.operation = op;
+    if (err instanceof Error) {
+      // Keep the native throw site, type and cause. Replace the message part
+      // of the stack as well, since it may include guidance from another mode.
+      Object.setPrototypeOf(error, Object.getPrototypeOf(err));
+      error.name = err.name;
+      if (err.cause !== undefined) error.cause = err.cause;
+      const frames = err.stack?.match(/\n    at [\s\S]*/)?.[0];
+      if (frames) error.stack = `${error.name}: ${text}${frames}`;
+    }
+  }
   if (code) error.error_code = code;
   return error;
 }
@@ -279,12 +320,7 @@ export async function invokeEgo<T>(
   } catch (error) {
     throw buildEgoError(error, op);
   }
-  if (
-    result &&
-    typeof result === "object" &&
-    "error" in result &&
-    result.error != null
-  ) {
+  if (isResolvedEgoError(result)) {
     throw buildEgoError(result, op);
   }
   return result;

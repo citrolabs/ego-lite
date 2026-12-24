@@ -259,12 +259,24 @@ test("the bundled entry Skill matches the published entry Skill", async () => {
   );
 });
 
-test("the entry Skill defers usage to ego-browser skill", async () => {
+test("the entry Skill prefers the active ego-browser server and keeps the local CLI fallback", async () => {
   const entry = await readFile(
     join(repoRoot, "skills/ego-browser/SKILL.md"),
     "utf8",
   );
   assert.match(entry, /^\s+bootstrap: "true"$/m);
+  const body = entry.replace(/\s+/g, " ");
+  assert.match(
+    entry,
+    /^description: .*Prefer ego-browser MCP.*local browser tasks.*CLI guide/m,
+  );
+  assert.match(body, /tool discovery.*`js`.*ego-browser.*node_repl\.js/);
+  assert.match(body, /new local task.*configured but not loaded/);
+  assert.match(body, /Remote and cloud browsers require ego-browser MCP/);
+  assert.match(
+    body,
+    /original interface.*original `session`.*Do not replay actions/,
+  );
   assert.match(entry, /^ego-browser skill$/m);
   assert.match(entry, /\[ego-browser:skill\] end of guide/);
   assert.match(entry, /references\/install\.md/);
@@ -272,6 +284,26 @@ test("the entry Skill defers usage to ego-browser skill", async () => {
   assert.match(entry, /references\/install-windows\.md/);
   assert.match(entry, /references\/mcp\.md/);
   assert.match(entry, /references\/clearing-state\.md/);
+});
+
+test("MCP setup verifies the tool separately from the configuration path", async () => {
+  const setup = await readFile(
+    join(outDir, "agent-skills/ego-browser/references/mcp.md"),
+    "utf8",
+  );
+  const text = setup.replace(/\s+/g, " ");
+  assert.match(text, /configured` means only that the path matches/);
+  assert.match(text, /Discover `js` on .*ego-browser/);
+  assert.match(text, /older tools.*upgrade the server and reconnect/i);
+  assert.match(text, /hidden.*tool permissions.*reload.*new session/);
+  assert.match(text, /never repeat `init` on timeout/);
+  assert.match(text, /in this conversation.*desktop request/i);
+  assert.match(text, /continue the original goal.*verify its outcome first/i);
+  const cli = await readFile(join(outDir, "ego-browser/SKILL.md"), "utf8");
+  assert.match(
+    cli,
+    /sandbox.*references\/mcp\.md.*desktop request commands.*resuming the original task/s,
+  );
 });
 
 test("the shared install guide routes to a file per operating system", async () => {

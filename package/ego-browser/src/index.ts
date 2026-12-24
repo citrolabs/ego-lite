@@ -3,6 +3,8 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { installMcpProtocol } from "./mcp-session.js";
+import { assertCliHelper } from "./ego-errors.js";
 import * as helpers from "./helpers.js";
 import {
   clearPreferredTarget,
@@ -136,9 +138,10 @@ export function installEgoSdk(
     enumerable: false,
   });
   if (usingDefaultCliLog) {
-    // SDK path: the host runs each heredoc in a fresh short-lived process and never
-    // calls execute(), so reset the per-run sink and flush it on process teardown.
+    // Embedded SDKs receive no execute() call. MCP uses native script events,
+    // ordinary CLI invocations keep the original process-exit path.
     resetSink();
+    if (target === globalThis) installMcpProtocol();
     installLifecycleFlush(process.stdout, process, process.stderr);
     // Official plugins download in a background round, never in this one.
     installBackgroundMaintenance(
@@ -183,9 +186,8 @@ if (isDirectCli()) {
   }
 } else {
   installEgoSdk();
-  // The host runs each heredoc in a short-lived process and does not have to
-  // call disposeEgoSdk(), so process exit is the only reliable end of the SDK
-  // round. Cleanup is synchronous and idempotent, which `exit` requires.
+  // Ordinary heredocs may exit without disposeEgoSdk(). Final cleanup is
+  // synchronous and idempotent, which `exit` requires.
   process.once("exit", disposeDownloadArtifacts);
 }
 
@@ -287,7 +289,10 @@ function exposeEgoMethods(target: InstallTarget, ego: EgoRuntime) {
     if (typeof value !== "function") continue;
     const bound = value.bind(ego);
     Object.defineProperty(target, key, {
-      value: bound,
+      value: (...args: unknown[]) => {
+        assertCliHelper(key);
+        return bound(...args);
+      },
       writable: true,
       configurable: true,
       enumerable: false,

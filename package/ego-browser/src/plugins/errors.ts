@@ -1,3 +1,5 @@
+import { isMcpMode } from "../mcp-context.js";
+
 /**
  * Structured plugin failures. Every code carries the next step an Agent should
  * take, so a failed plugin call never leaves the Agent guessing whether to
@@ -37,6 +39,13 @@ const NEXT_STEPS: Record<PluginErrorCode, string> = {
   TIMEOUT: `Retry once with a smaller limit or a larger { timeout }. If it times out again, ${lowerFirst(FALLBACK)}`,
 };
 
+const MCP_NEXT_STEPS: Partial<Record<PluginErrorCode, string>> = {
+  NOT_LOGGED_IN:
+    'Use await task.handOff() for sign-in, end the round and tell the user what is needed. See help("handoff").',
+  TIMEOUT:
+    'Earlier actions may have taken effect. Inspect the current state before deciding what remains. See help("recovery").',
+};
+
 export class PluginError extends Error {
   readonly code: PluginErrorCode;
   readonly plugin?: string;
@@ -53,7 +62,11 @@ export class PluginError extends Error {
       cause?: unknown;
     } = {},
   ) {
-    const nextStep = options.nextStep || NEXT_STEPS[code] || FALLBACK;
+    const nextStep =
+      (isMcpMode() && MCP_NEXT_STEPS[code]) ||
+      options.nextStep ||
+      NEXT_STEPS[code] ||
+      FALLBACK;
     const prefix = options.plugin ? `[${options.plugin}] ` : "";
     super(`${prefix}${code}: ${message}\nNext: ${nextStep}`, {
       cause: options.cause,

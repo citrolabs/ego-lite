@@ -3,7 +3,14 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { setOverrides, state } from "./state.js";
-import { buildEgoError, invokeEgo, probeAgentControl } from "./ego-errors.js";
+import {
+  assertCliHelper,
+  buildEgoError,
+  invokeEgo,
+  probeAgentControl,
+} from "./ego-errors.js";
+import { isMcpGlobal } from "./mcp-api.js";
+import { isMcpMode } from "./mcp-context.js";
 import { help as helpRuntime, formatHelp } from "./help-runtime.js";
 import { validatePublicApiOptions } from "./public-api-schema.js";
 import { createStaleEgoBrowserGuard } from "./skill-migration.js";
@@ -87,6 +94,7 @@ export const {
  * @returns {Promise<Array<{taskId:string,id:number,name:string,createdBy?:string,ownership?:string,profileId?:string,profileName?:string,recentTabTitles?:string[]}>>}
  */
 export async function listTaskSpaces() {
+  assertCliHelper("listTaskSpaces");
   const ego = globalThis.ego;
   if (!ego || typeof ego.listTaskSpaces !== "function") {
     throw new Error("listTaskSpaces requires ego.listTaskSpaces");
@@ -165,6 +173,7 @@ function isAgentOwned(ownership) {
  * @returns {Promise<{taskId:string,id:number,name:string,createdBy?:string,ownership?:string,recentTabTitles?:string[]}>}
  */
 export async function switchTaskSpace(nameOrId) {
+  assertCliHelper("switchTaskSpace");
   const ego = globalThis.ego;
   if (!ego || typeof ego.useTaskSpace !== "function") {
     throw new Error("switchTaskSpace requires ego.useTaskSpace");
@@ -185,6 +194,7 @@ export async function switchTaskSpace(nameOrId) {
  * @returns {Promise<{taskId:string,id:number,name:string,createdBy?:string,ownership?:string,recentTabTitles?:string[]}>}
  */
 export async function newTaskSpace(name, profileId?: string) {
+  assertCliHelper("newTaskSpace");
   assertTaskSpaceName("newTaskSpace", name);
   return (await createTaskSpaceResolution(name, profileId)).descriptor;
 }
@@ -238,6 +248,7 @@ async function createTaskSpaceResolution(
  * @returns {Promise<{taskId:string,id:number,name:string,createdBy?:string,ownership?:string,recentTabTitles?:string[]}>}
  */
 export async function useOrCreateTaskSpace(nameOrId) {
+  assertCliHelper("useOrCreateTaskSpace");
   assertTaskSpaceLocator("useOrCreateTaskSpace", nameOrId);
   return (await resolveTaskSpace(nameOrId)).descriptor;
 }
@@ -319,6 +330,7 @@ export async function createTaskSpace(
   name: string,
   options: { profileId?: string } = {},
 ) {
+  assertCliHelper("createTaskSpace");
   assertTaskSpaceName("createTaskSpace", name);
   validatePublicApiOptions("createTaskSpace", options);
   const spaces = await listTaskSpaces();
@@ -372,6 +384,7 @@ export async function createTaskSpace(
  * @returns {Promise<import('./page-model.js').TaskSpace>}
  */
 export async function useTaskSpace(nameOrId: string | number, extra?: unknown) {
+  assertCliHelper("useTaskSpace");
   assertTaskSpaceLocator("useTaskSpace", nameOrId);
   if (extra !== undefined) {
     throw new TypeError(
@@ -420,6 +433,7 @@ export async function taskSpace(
   nameOrId,
   options: { profileId?: string } = {},
 ) {
+  assertCliHelper("taskSpace");
   assertTaskSpaceLocator("taskSpace", nameOrId);
   validatePublicApiOptions("taskSpace", options);
   const { profileId } = options;
@@ -470,6 +484,7 @@ async function initializeResolvedTaskSpace(resolution) {
  * @returns {Promise<import('./page-model.js').TaskSpace>}
  */
 export async function claimTaskSpace(nameOrId) {
+  assertCliHelper("claimTaskSpace");
   const space = await findTaskSpace(nameOrId, "claimTaskSpace");
   const claimed = await claimResolvedTaskSpace(space, "claimTaskSpace");
   const task = createTaskSpaceHandle({
@@ -536,6 +551,7 @@ export async function completeTaskSpace(
   nameOrId: string | number,
   options: { keep: boolean },
 ) {
+  assertCliHelper("completeTaskSpace");
   if (
     (typeof nameOrId !== "string" && typeof nameOrId !== "number") ||
     nameOrId === ""
@@ -585,6 +601,7 @@ export async function completeTaskSpace(
  * @returns {Promise<{done: boolean, skipped?: "user-owned"}>} `{ done: true }` when control was handed off; `{ done: false, skipped: "user-owned" }` when nothing was done.
  */
 export async function handOffTaskSpace(nameOrId?: string | number) {
+  assertCliHelper("handOffTaskSpace");
   const ego = globalThis.ego;
   if (!ego || typeof ego.handOffTaskSpace !== "function") {
     throw new Error("handOffTaskSpace requires ego.handOffTaskSpace");
@@ -606,6 +623,7 @@ export async function handOffTaskSpace(nameOrId?: string | number) {
  * @returns {Promise<import('./page-model.js').TaskSpace|void>} A TaskSpace when a name or id is provided; otherwise preserves the selected-space form's void result.
  */
 export async function takeOverTaskSpace(nameOrId?: string | number) {
+  assertCliHelper("takeOverTaskSpace");
   const ego = globalThis.ego;
   if (!ego || typeof ego.takeOverTaskSpace !== "function") {
     throw new Error("takeOverTaskSpace requires ego.takeOverTaskSpace");
@@ -656,6 +674,7 @@ export async function waitForAgentControl(
   nameOrId: string | number,
   options: { interval?: number; timeout?: number } = {},
 ) {
+  assertCliHelper("waitForAgentControl");
   if (
     (typeof nameOrId !== "string" && typeof nameOrId !== "number") ||
     nameOrId === ""
@@ -822,6 +841,15 @@ export function helperContext(
     ...pluginHelpers,
     ...extra,
   };
+  // Also protect legacy aliases, plugin helpers and pre-initialization
+  // references. This object is shared by the global and ego.helpers paths.
+  for (const [name, fn] of Object.entries(all)) {
+    if (typeof fn !== "function" || isMcpGlobal(name)) continue;
+    all[name] = (...args: unknown[]) => {
+      assertCliHelper(name);
+      return fn(...args);
+    };
+  }
   return {
     ...all,
     // The formal 1.3 Skill starts through egoBrowser.*. Keep a narrow guard so
@@ -838,7 +866,8 @@ export function helperContext(
             ? result.map(formatHelp).join("\n\n")
             : formatHelp(result);
       printHelp(text);
-      return text;
+      // The persistent executor echoes expression values itself.
+      return isMcpMode() ? undefined : text;
     },
   };
 }

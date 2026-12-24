@@ -1,3 +1,5 @@
+import { isMcpMode, isStaleRound } from "./mcp-context.js";
+
 /**
  * Round-local Page discovery shared by action receipts, popup waiters, URL
  * diagnostics, and the final unhandled-Page summary.
@@ -17,15 +19,46 @@ const observedPages = new Set<string>();
 const pageNoticeListeners = new Set<PageNoticeListener>();
 const onceNoticeKeys = new Set<string>();
 
+// Discovery may finish after a waiter was armed, or in the next program.
+// Timestamp the native event, not the later ledger write. No target is added
+// to the ledger or shown to the agent until listTabs verifies membership.
+let serial = 0;
+const arrivals = new Map<
+  string,
+  { serial: number; openerId?: string; closed: boolean }
+>();
+const MAX_ARRIVALS = 10_000;
+
+export function noteTargetArrival(
+  targetId: string,
+  openerId?: string,
+  closed = false,
+): void {
+  if (!isMcpMode()) return;
+  if (!closed && arrivals.has(targetId)) return;
+  arrivals.set(targetId, { serial: ++serial, openerId, closed });
+  if (arrivals.size > MAX_ARRIVALS)
+    arrivals.delete(arrivals.keys().next().value);
+}
+
+export function targetArrival(targetId: string) {
+  return arrivals.get(targetId);
+}
+
+export function currentArrival(): number {
+  return serial;
+}
+
 /** True the first time a key is seen in this round; used for one-off notices. */
 export function firstNoticeThisRound(key: string): boolean {
-  if (onceNoticeKeys.has(key)) return false;
+  if (isStaleRound() || onceNoticeKeys.has(key)) return false;
   onceNoticeKeys.add(key);
   return true;
 }
 
 /** Record or refresh one discovered Page that Agent code has not used yet. */
 export function recordUnhandledPage(notice: UnhandledPageNotice): void {
+  if (isStaleRound() || arrivals.get(notice.targetId)?.closed) return;
   const key = pageKey(notice.spaceId, notice.targetId);
   if (observedPages.has(key)) return;
   const merged = {
@@ -46,6 +79,7 @@ export function refreshUnhandledPageNotice(
   targetId: string,
   url: string,
 ): void {
+  if (isStaleRound()) return;
   const key = pageKey(spaceId, targetId);
   const existing = pendingPageNotices.get(key);
   if (!existing) return;
@@ -54,6 +88,7 @@ export function refreshUnhandledPageNotice(
 
 /** Mark a Page as used during this round so it needs no further guidance. */
 export function markPageObserved(spaceId: number, targetId: string): void {
+  if (isStaleRound()) return;
   const key = pageKey(spaceId, targetId);
   observedPages.add(key);
   pendingPageNotices.delete(key);
@@ -61,6 +96,7 @@ export function markPageObserved(spaceId: number, targetId: string): void {
 
 /** Remove round state for a Page that no longer exists. */
 export function forgetPageNotice(spaceId: number, targetId: string): void {
+  if (isStaleRound()) return;
   const key = pageKey(spaceId, targetId);
   pendingPageNotices.delete(key);
   observedPages.delete(key);

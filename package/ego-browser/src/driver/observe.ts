@@ -1,3 +1,4 @@
+import { assertCurrentRound } from "../mcp-context.js";
 import { randomInt } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -164,6 +165,7 @@ export async function captureScreenshotForSession(
   path?: string,
   options: CaptureScreenshotOptions = {},
   sessionId?: string,
+  record?: (bytes: Buffer) => Promise<void>,
 ) {
   assertScreenshotScale(options.scale);
   const outputPath = path ?? defaultScreenshotPath();
@@ -228,7 +230,10 @@ export async function captureScreenshotForSession(
   }
   const result = await cdp("Page.captureScreenshot", params, sessionId);
   await mkdir(dirname(outputPath), { recursive: true });
-  await state.writeFile(outputPath, Buffer.from(result.data, "base64"));
+  const bytes = Buffer.from(result.data, "base64");
+  assertCurrentRound();
+  await state.writeFile(outputPath, bytes);
+  if (record) await record(bytes);
   return outputPath;
 }
 

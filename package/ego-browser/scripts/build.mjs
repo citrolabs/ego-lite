@@ -19,6 +19,7 @@ import resolve from "@rollup/plugin-node-resolve";
 import typescript from "@rollup/plugin-typescript";
 
 import { guidePlatforms, renderGuide } from "./render-guide.mjs";
+import { renderMcpGuide } from "./render-mcp-guide.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoRoot = dirname(dirname(root));
@@ -87,10 +88,33 @@ try {
     absWorkingDir: root,
   });
 
+  const guideMarkdown = await readFile(guideSource, "utf8");
+  const allPlatforms = renderGuide(guideMarkdown, { name: guideSource });
+  const topics = renderMcpGuide(
+    allPlatforms,
+    await readFile(join(root, "skill-body", "mcp.md"), "utf8"),
+    await readFile(
+      join(entrySkillSourceDir, "references", "clearing-state.md"),
+      "utf8",
+    ),
+  );
+  // Both the per-file test build and the single-file SDK import this module.
+  const topicModule = join(distDir, "src", "mcp-topics.js");
+  await writeFile(
+    topicModule,
+    `export const mcpTopics = ${JSON.stringify(topics)};\n`,
+  );
+
   const rollupConfig = {
     input: join(root, "src/index.ts"),
     external: [...builtinModules, ...builtinModules.map((m) => `node:${m}`)],
     plugins: [
+      {
+        name: "mcp-topics",
+        resolveId(id) {
+          return id === "./mcp-topics.js" ? topicModule : null;
+        },
+      },
       resolve(),
       typescript({
         tsconfig: join(root, "tsconfig.json"),
@@ -109,11 +133,7 @@ try {
   // `SKILL.md` keeps every platform's passages, for launchers that do not
   // pick a platform guide; `SKILL.<platform>.md` drops the others'.
   await mkdir(bundledGuideDir, { recursive: true });
-  const guideMarkdown = await readFile(guideSource, "utf8");
-  await writeFile(
-    join(bundledGuideDir, "SKILL.md"),
-    renderGuide(guideMarkdown, { name: guideSource }),
-  );
+  await writeFile(join(bundledGuideDir, "SKILL.md"), allPlatforms);
   for (const platform of guidePlatforms) {
     await writeFile(
       join(bundledGuideDir, `SKILL.${platform}.md`),
@@ -149,7 +169,11 @@ async function collectTsFiles(absDir, relativeDir) {
     const absPath = join(absDir, entry.name);
     if (entry.isDirectory()) {
       files.push(...(await collectTsFiles(absPath, relativePath)));
-    } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+    } else if (
+      entry.isFile() &&
+      entry.name.endsWith(".ts") &&
+      !entry.name.endsWith(".d.ts")
+    ) {
       files.push(relativePath);
     }
   }

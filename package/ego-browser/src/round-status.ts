@@ -1,3 +1,4 @@
+import { isStaleRound } from "./mcp-context.js";
 import type { UnhandledPageNotice } from "./page-discovery.js";
 
 /**
@@ -13,7 +14,7 @@ import type { UnhandledPageNotice } from "./page-discovery.js";
  * where the agent has many Pages open for the task ends with a suggestion to
  * reuse or close them, and a `finished` space of the agent's that keeps its
  * Pages says to close them once the user is done. Like the rest of the round
- * output, this state is per process.
+ * output, this state is reset per program in an MCP session.
  */
 
 export type RoundSpaceState =
@@ -28,6 +29,7 @@ export type RoundStatusPage = {
   title: string;
   targetId: string;
   openedBy: string;
+  active?: boolean;
   /** Tab URL from the same inventory read (used by site plugin hints). */
   url?: string;
   /** Opened by the agent for the current task, as counted by the Page budget. */
@@ -85,6 +87,7 @@ export function touchRoundSpace(
   name: string,
   refresh?: RoundStatusRefresher,
 ): void {
+  if (isStaleRound()) return;
   touched.set(spaceId, { name, refresh });
 }
 
@@ -93,6 +96,7 @@ export function recordRoundSpaceStatus(
   spaceId: number,
   status: RoundSpaceStatus,
 ): void {
+  if (isStaleRound()) return;
   if (refreshFailures.has(spaceId)) return;
   statuses.set(spaceId, status);
 }
@@ -103,12 +107,14 @@ export function recordRoundSpaceStatus(
  * `handOff()`, no longer holds and the round-end refresh must read the space.
  */
 export function forgetRoundSpaceStatus(spaceId: number): void {
+  if (isStaleRound()) return;
   statuses.delete(spaceId);
   refreshFailures.delete(spaceId);
 }
 
 /** Update a cached ready Page list after a Page was opened in this round. */
 export function addRoundStatusPage(spaceId: number, page: RoundStatusPage) {
+  if (isStaleRound()) return;
   const status = statuses.get(spaceId);
   if (status?.state !== "ready" || !status.pages) return;
   status.pages = sortPages([
@@ -119,6 +125,7 @@ export function addRoundStatusPage(spaceId: number, page: RoundStatusPage) {
 
 /** Update a cached ready Page list after a Page was closed in this round. */
 export function removeRoundStatusPage(spaceId: number, label: string) {
+  if (isStaleRound()) return;
   const status = statuses.get(spaceId);
   if (status?.state !== "ready" || !status.pages) return;
   status.pages = status.pages.filter((item) => item.label !== label);
@@ -155,6 +162,10 @@ export async function refreshRoundStatus(
         checkFailed = true;
       }
     }
+    if (isStaleRound()) {
+      controller.abort();
+      return;
+    }
     if (!status) {
       controller.abort();
       refreshFailures.set(
@@ -164,6 +175,12 @@ export async function refreshRoundStatus(
     }
     statuses.set(spaceId, status ?? { state: "unknown", pages: null });
   }
+}
+
+export function roundSpaceStatus(
+  spaceId: number,
+): RoundSpaceStatus | undefined {
+  return statuses.get(spaceId);
 }
 
 /** URL of a Page as read by this round's status refresh, if it was read. */
@@ -223,7 +240,7 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
   };
 }
 
-/** Clear round state. Real runs get a new process; tests can reuse one. */
+/** Clear the previous program’s per-round status. */
 export function resetRoundStatus(): void {
   touched.clear();
   statuses.clear();

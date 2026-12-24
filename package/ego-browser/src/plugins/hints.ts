@@ -1,3 +1,4 @@
+import { isStaleRound } from "../mcp-context.js";
 import {
   registerRoundFinalizer,
   type RoundFinalizerResult,
@@ -59,7 +60,7 @@ export function hintsEnabled(): boolean {
 }
 
 export function notePageTouched(page: unknown, task: unknown): void {
-  if (!hintsEnabled()) return;
+  if (!hintsEnabled() || isStaleRound()) return;
   const candidate = page as PageLike;
   if (!candidate || typeof candidate.label !== "string") return;
   const key = `${candidate.spaceId}:${candidate.label}`;
@@ -79,6 +80,7 @@ export function notePluginUsed(
   taskName: string | undefined,
   pluginId: string,
 ): void {
+  if (isStaleRound()) return;
   usedThisRound.add(seenKey(spaceId, taskName, pluginId));
 }
 

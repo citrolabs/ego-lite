@@ -1,3 +1,5 @@
+import { isMcpMode } from "./mcp-context.js";
+
 const PAGE_ONLY_GLOBALS = [
   "document",
   "innerHeight",
@@ -12,6 +14,9 @@ const PAGE_ONLY_GLOBALS = [
 const PAGE_ONLY_GLOBAL_NAMES = new Set<string>(PAGE_ONLY_GLOBALS);
 
 function pageContextHint(globalName: string): string {
+  if (isMcpMode()) {
+    return `The script runs in Node.js. ${globalName} is a Page global. Run page code with page.evaluate(), e.g. await page.evaluate(() => document.title). See help("evaluate").`;
+  }
   return (
     `The heredoc runs in Node.js, not in the Page. ${globalName} is a Page global. ` +
     "Put browser-side code inside page.evaluate(), for example page.evaluate(() => ...); " +
