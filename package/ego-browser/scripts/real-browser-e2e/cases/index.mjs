@@ -18,6 +18,12 @@ import {
   pageDefaultScreenshotPathFirstRunCase,
   pageDefaultScreenshotPathSecondRunCase,
 } from "./page-default-screenshot-path.mjs";
+import {
+  pageSnapshotDiffChangeCase,
+  pageSnapshotDiffFullCase,
+  pageSnapshotDiffPrepareCase,
+  pageSnapshotDiffUnchangedCase,
+} from "./page-snapshot-diff.mjs";
 import { pageSnapshotLocatorCase } from "./page-snapshot-locators.mjs";
 import { pageSnapshotViewportOverflowCase } from "./page-snapshot-viewport-overflow.mjs";
 import { pageWheelTrapCase } from "./page-wheel-trap.mjs";
@@ -222,6 +228,36 @@ export const e2eCases = [
     body: pageDefaultScreenshotPathSecondRunCase,
   },
   { name: "Page snapshot locator quality", body: pageSnapshotLocatorCase },
+  {
+    name: "Page snapshot diff: prepare",
+    body: pageSnapshotDiffPrepareCase,
+    expectedOutput: [
+      '[p1 "Download entry"]',
+      "Order pending",
+      "Archive record 24",
+    ],
+  },
+  {
+    name: "Page snapshot diff: change",
+    body: pageSnapshotDiffChangeCase,
+    expectedOutput: ['[p1 "Download entry" diff]', "~ ", "Order shipped"],
+    forbiddenOutput: "Archive record 24",
+  },
+  {
+    name: "Page snapshot diff: unchanged",
+    body: pageSnapshotDiffUnchangedCase,
+    expectedOutput: '[p1 "Download entry" unchanged]',
+    forbiddenOutput: "Archive record 24",
+  },
+  {
+    name: "Page snapshot diff: full",
+    body: pageSnapshotDiffFullCase,
+    expectedOutput: [
+      '[p1 "Download entry"]',
+      "Order shipped",
+      "Archive record 24",
+    ],
+  },
   {
     name: "Page snapshot iframe viewport",
     body: pageSnapshotIframeViewportCase,

@@ -211,12 +211,14 @@ and `href:` locators directly. If a ref goes stale, try the locator shown
 alongside it. If neither a ref nor a locator is available, use text or CSS
 that matches exactly one element.
 
-`page.snapshot()` covers only the current viewport by default;
-`page.snapshot({ scope: "full_page" })` covers the whole page. For an iframe,
-take a subtree snapshot rooted at the ref on its `iframe` line:
+`page.snapshot()` covers the viewport by default. Use
+`page.snapshot({ scope: "full_page" })` for the whole page. To get refs inside
+an iframe, pass its `iframe` ref as `root` in
 `console.log(await page.snapshot({ scope: "subtree", root: "@12" }));`
 
-Use the refs from that snapshot to act inside the iframe.
+New pages print in full. Later prints may show `unchanged` or changes since
+the last print (`+` appeared, `-` left view, `~` changed). Use
+`console.log(await page.snapshot({ diff: false }))` for the full view.
 
 ### Waiting for the result
 
