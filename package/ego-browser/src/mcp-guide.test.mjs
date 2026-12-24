@@ -135,7 +135,7 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
     network: /Service Worker[\s\S]*egoRepl\.downloadDir/,
     cdp: /page\.cdp[\s\S]*task\.cdp[\s\S]*snapshot[\s\S]*sessionId/,
     permissions:
-      /do not assume[\s\S]*explicitly allows[\s\S]*Browser\.setPermission/i,
+      /do not assume[\s\S]*other sessions[\s\S]*explicit[\s\S]*Browser\.setPermission/i,
     "clearing-state":
       /whole profile[\s\S]*Storage\.clearDataForOrigin[\s\S]*explicit user approval/,
   };
@@ -143,6 +143,15 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
     assert.ok(topics[0].includes(topic), topic);
     assert.match(help(topic), match);
   }
+  const permissions = help("permissions");
+  assert.match(
+    permissions,
+    /Browser\.grantPermissions[\s\S]*Browser\.resetPermissions/,
+  );
+  assert.match(permissions, /whole context[\s\S]*task\.handOff/);
+  assert.match(permissions, /await page\.cdp\("Browser\.setPermission"/);
+  assert.doesNotMatch(permissions, /lasts only for the current round/);
+  assert.doesNotMatch(help("handoff"), /Set site permissions in advance/);
   assert.match(
     help("task.finish"),
     /open task[\s\S]*new round[\s\S]*void \(await task\.finish[\s\S]*user's Pages/,

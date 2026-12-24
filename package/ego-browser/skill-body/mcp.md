@@ -152,9 +152,22 @@ window management and routing through another CDP session are unavailable.
 
 ## permissions
 
-The user handles browser prompts and device choosers that are already showing.
-Set permissions only for the intended origin and browser context, which may be shared
-with other tabs. Do not assume a persistent session clears permissions at round end.
+A permission override affects the browser context shared by tabs and sessions
+on this profile. Do not assume it expires at the end of a round. Resetting or
+finishing a session that set an override can clear other sessions' overrides
+in the same context, even for different permissions. Recheck the site's actual
+permission state after a reset or finish. Never reapply an override automatically.
+
+Use `page.cdp()` on the intended Page. Verify its origin and browserContextId
+immediately before the change. Explain the shared impact and obtain explicit
+approval for the intended site, permission and change. Prefer a single
+`Browser.setPermission` for one origin. `Browser.grantPermissions` can deny
+permissions omitted from its list. `Browser.resetPermissions` clears overrides
+for the whole context. Use these broader operations only if the user has
+explicitly authorized that scope. Never use reset as routine cleanup.
+
+For an existing prompt, a device chooser or uncertain scope, call
+`await task.handOff()` and let the user act in the browser. See `help("handoff")`.
 
 ## clearing-state
 

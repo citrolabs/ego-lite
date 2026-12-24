@@ -71,14 +71,15 @@ export function renderMcpGuide(guide, supplements, clearing) {
     mcp("mouse"),
     edit(pointer, /^[\s\S]*?(?=```js\nawait page\.mouse\.click)/, ""),
   );
-  const handoff = edit(prompts, /After the user confirms[\s\S]*/, "").replace(
-    '"Browser permission requests"',
-    '`help("permissions")`',
+  const handoff = edit(
+    edit(prompts, /After the user confirms[\s\S]*/, ""),
+    /Set site permissions[\s\S]*?shows\./,
+    'For site permissions, first read `help("permissions")`. The user handles visible permission prompts and device choosers.',
   );
   const permission = edit(
     cli("Browser permission requests"),
-    "; the setting lasts only for the current round",
-    "",
+    /^[\s\S]*?(?=```js)/,
+    "Example for an approved geolocation denial on this origin:\n\n",
   );
   const cdp = edit(
     cli("Using CDP"),

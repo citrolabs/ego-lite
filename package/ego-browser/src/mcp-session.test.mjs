@@ -101,6 +101,8 @@ async function embedded(scenario, modules) {
       let result = {};
       if (method === "Target.attachToTarget")
         result = { sessionId: "s_" + params.targetId };
+      if (method === "Target.getTargetInfo")
+        result = { targetInfo: { browserContextId: "shared", targetId: "A" } };
       if (method === "Target.getTargets")
         result = { targetInfos: [...tabs, { targetId: "foreign" }] };
       if (method === "Target.closeTarget") {
@@ -711,6 +713,44 @@ test("a local site plugin can use a frozen MCP Page only while it is running", (
       "mouseReleased",
       "keyUp",
     ]);
+  }));
+
+test("MCP permission commands require the current Page's verified browser context", () =>
+  check(async ({ assert, run, calls }) => {
+    const commands = [
+      [
+        "Browser.setPermission",
+        {
+          permission: { name: "geolocation" },
+          setting: "denied",
+          origin: "https://example.test",
+        },
+      ],
+      [
+        "Browser.grantPermissions",
+        { permissions: ["geolocation"], origin: "https://example.test" },
+      ],
+      ["Browser.resetPermissions", {}],
+    ];
+    const record = await run(async () => {
+      const task = await egoRepl.task();
+      const page = task.page("p1");
+      for (const [method, params] of commands) {
+        for (const browserContextId of [undefined, "foreign"]) {
+          await assert.rejects(
+            page.cdp(method, { ...params, browserContextId }),
+            { error_code: "EGO_MCP_CDP_SCOPE" },
+          );
+        }
+        await page.cdp(method, { ...params, browserContextId: "shared" });
+      }
+    });
+    assert.equal(record.execution.status, "completed", record.error?.message);
+    for (const [method, params] of commands) {
+      const writes = calls.filter(([name]) => name === method);
+      assert.equal(writes.length, 1);
+      assert.deepEqual(writes[0][1], { ...params, browserContextId: "shared" });
+    }
   }));
 
 test("SDK target selection stays within this task and Page", () =>
