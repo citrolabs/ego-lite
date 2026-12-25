@@ -1,6 +1,7 @@
 import { writeSync } from "node:fs";
 
 import { formatCliLogValue } from "./format.js";
+import { isQuietContext, runQuietly } from "./quiet-context.js";
 import {
   consumeUnhandledPageNotices,
   resetPageNotices,
@@ -33,6 +34,7 @@ let flushed = false;
 let lifecycleHooked = false;
 let finalizing = false;
 let hardStopsSuppressed = 0;
+let sinkGeneration = 0;
 
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 export function bufferOutput(chunk: string): void {
@@ -61,7 +63,7 @@ export function createRoundConsole(
  * the guidance exactly once.
  */
 export function markHardStop(message: string): void {
-  if (hardStopsSuppressed > 0) return;
+  if (hardStopsSuppressed > 0 || isQuietContext()) return;
   if (hardStopMessage === null) {
     hardStopMessage = message;
   }
@@ -102,6 +104,22 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
 }
 
 /**
+ * Drain one program's output and start a fresh round, for hosts that keep the
+ * context alive across programs (the `ego-run` daemon drives the REPL this
+ * way). `installLifecycleFlush` only ever fires once per process, so a
+ * long-lived context has to flush explicitly after each program.
+ */
+export function flushRound(stream: WritableLike, thrown: boolean): boolean {
+  // Reported to the host: after a hard stop the program's output was
+  // replaced by the stop guidance, so its value must not be shown either.
+  const hardStopped = hardStopMessage !== null;
+  flushed = false;
+  flushSink(stream, thrown);
+  resetSink();
+  return hardStopped;
+}
+
+/**
  * Re-read the task spaces this round operated before the status line is
  * printed. The script has already settled, so a space the user took back in
  * the meantime must not turn its output into a hard stop: errors from this
@@ -109,16 +127,47 @@ export function flushSink(stream: WritableLike, thrown: boolean): void {
  */
 export async function finalizeRoundStatus(): Promise<void> {
   if (hardStopMessage !== null) return;
+  await suppressingHardStops(() => refreshRoundStatus());
+}
+
+/**
+ * Two layers, because a refusal can surface in two ways. Errors raised in
+ * the work's own async chain are recognized by the quiet context, which
+ * follows the work even when it outlives its program. Errors raised from a
+ * native callback carry no such context, so until the sink is reset for the
+ * next program every hard stop is ignored: the script has settled, and
+ * nothing that happens now may replace its output. The reset ends that
+ * window, so the next program's own hard stops count again.
+ */
+async function suppressingHardStops<T>(work: () => Promise<T>): Promise<T> {
+  const generation = sinkGeneration;
   hardStopsSuppressed += 1;
   try {
-    await refreshRoundStatus();
+    return await runQuietly(work);
   } finally {
-    hardStopsSuppressed -= 1;
+    if (generation === sinkGeneration) hardStopsSuppressed -= 1;
   }
+}
+
+/**
+ * Run cleanup whose browser commands may be refused (the user took the space
+ * back, or it was handed off) without that refusal becoming a hard stop: the
+ * program has finished, and its output must survive its own teardown.
+ */
+export async function withHardStopsSuppressed<T>(
+  work: () => Promise<T>,
+): Promise<T> {
+  // Only the quiet context, never the settle window: teardown of a scope the
+  // previous program left open is queued after the sink was reset for the
+  // next program, and a window opened then would hide that program's own
+  // hard stops until the teardown settled.
+  return runQuietly(work);
 }
 
 /** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */
 export function resetSink(): void {
+  sinkGeneration += 1;
+  hardStopsSuppressed = 0;
   buffer = [];
   hardStopMessage = null;
   flushed = false;
