@@ -170,6 +170,9 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
   assert.match(help("page.waitForFunction"), /undefined, \{ timeout: 5000 \}/);
   assert.match(help("page.selectOption"), /zero-based index/);
   assert.match(help("task.userPage"), /undefined.*task\.tabs/);
+  assert.equal(help("page"), help("pages"));
+  assert.match(help("file"), /file_upload[\s\S]*file_download/);
+  assert.equal(help("files"), help("file"));
 });
 
 test("MCP workflow describes local execution and protects Pages with unknown ownership", (t) => {

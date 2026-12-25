@@ -52,12 +52,19 @@ For a session that has never opened a task, see `help("profiles")` first if the 
 specified a profile. Otherwise use this example with the user's target URL.
 
 ```js
-const task = await egoRepl.task();
-const page = task.page("p1");
-await page.goto("https://example.com");
+var task = await egoRepl.task();
+var page = task.page("p1");
+try {
+  await page.goto("https://example.com");
+} catch {
+  page = await task.newPage();
+  await page.goto("https://example.com");
+}
 console.log(await page.snapshot());
 ```
 
+Top-level `const` and `let` names stay bound for the whole session even if an `await`
+throws; declare reusable bindings with `var` or wrap one-off probes in `{ ... }`.
 Reuse bindings in later rounds. Do not replay the opening script. For example,
 with a live `page`, the user's email and a snapshot showing an email field
 `@21` and a Sign in button, continue in the same session.
@@ -97,7 +104,9 @@ Setting `path` alone still sends the image. With `emit: false` and no path,
 the file goes to a managed directory. An external save-only path
 does not produce a managed file reference.
 A large image may appear as a scaled preview. Check the dimensions before using CSS pixel
-coordinates. Use `file_download` with the session and file reference if you need the original.
+coordinates. `clip` uses document CSS pixels (`rect.left + scrollX`, `rect.top + scrollY`),
+not viewport-only `getBoundingClientRect()` offsets. Use `file_download` with the session
+and file reference if you need the original.
 
 ## mouse
 
