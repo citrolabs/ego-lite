@@ -295,7 +295,7 @@ async function resolveTask(
     );
   if (options && binding)
     throw new Error(
-      "This session already has a task. Reuse its handle or call await useTaskSpace() to recover it.",
+      "This session already has a task. Reuse its handle or call await useTaskSpace() to recover it. Start a separate session for another workspace.",
     );
   if (!options && !binding)
     throw new Error(

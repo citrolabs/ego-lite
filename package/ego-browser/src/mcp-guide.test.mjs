@@ -304,7 +304,10 @@ test("js_repl covers the first decision before any help call", (t) => {
   assert.match(guide, /inspect the current tabs.*fresh snapshot/);
   assert.match(guide, /recover the original session.*js_repl\(\{session:/);
   assert.match(guide, /outcome_unknown.*final.*frozen/);
-  assert.match(guide, /finish the open task in a separate call/);
+  assert.match(
+    guide,
+    /finish each open task in a separate call with its own `session`/,
+  );
   // Every pointer in the static guide must resolve in the bundled SDK,
   // including the second name in a combined help query.
   for (const [, args] of guide.matchAll(/\bhelp\(([^)]*)\)/g)) {
@@ -319,6 +322,69 @@ test("js_repl covers the first decision before any help call", (t) => {
   assert.equal(
     help("page.screenshot", "download"),
     [help("page.screenshot"), help("download")].join("\n\n"),
+  );
+});
+
+test("MCP keeps the tabs of each workspace together and preserves both handles across profiles", (t) => {
+  const help = capture(t);
+  assert.doesNotMatch(
+    guide,
+    /One goal, one space|Omit `session` for a new goal/,
+  );
+  assert.match(
+    guide,
+    /Use one session per workspace.*all tabs.*second browser profile.*keep both handles/,
+  );
+  assert.match(
+    guide,
+    /profile lookup.*file import.*returned `session`.*first navigation[\s\S]*?var task = await createTaskSpace/,
+  );
+  assert.match(guide, /permissions of the local Node\.js process/);
+  assert.match(guide, /Combine known actions.*wait.*one `js_repl` call/);
+  assert.match(
+    guide,
+    /navigation fails.*check the original session.*bypass a pause/,
+  );
+  assert.match(guide, /`search` lists MCP operations.*help\("page"\)/);
+  assert.match(
+    help("createTaskSpace"),
+    /all its tabs.*second workspace.*separate session/,
+  );
+  assert.match(
+    help("profiles"),
+    /lookup's session.*omit `session`.*both handles.*Verify the account/,
+  );
+  assert.match(
+    help("download"),
+    /shared absolute path.*flag: "wx".*files\.export.*source session.*files\.import.*source_path.*destination session.*uploadPath/,
+  );
+});
+
+test("MCP reads pending results before checking a stopped task for handback", (t) => {
+  const help = capture(t);
+  for (const text of [
+    guide,
+    help("handoff"),
+    help("task.handOff"),
+    help("recovery"),
+  ]) {
+    assert.match(
+      text,
+      /js_repl\(\{session:"<returned session>"\}\).*unread result.*`stopped`.*user control.*check again with just the same `session`/,
+    );
+    assert.doesNotMatch(
+      text,
+      /Checking the session alone cannot|Then request a tab check/,
+    );
+  }
+  assert.match(help("handoff"), /wait_timeout.*killed.*cannot restart it/);
+  assert.match(
+    help("recovery"),
+    /output_expired=true.*summary.*original output is gone.*check the original task/,
+  );
+  assert.match(
+    help("recovery"),
+    /cursor.*only reads.*stopped[\s\S]*control_returned executed=false.*ran no user code.*verify the account/,
   );
 });
 

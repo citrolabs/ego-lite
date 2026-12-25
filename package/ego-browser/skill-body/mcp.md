@@ -13,7 +13,8 @@ await page.goto("https://example.com");
 ```
 
 Names are for display only. On a confirmed name conflict, the SDK may add a suffix.
-Reuse the same `session`, task and Page for follow-ups. If a binding is missing,
+Reuse the same `session` and task for all its tabs and follow-ups. A second workspace
+needs a separate session. Keep both handles. If a binding is missing,
 see `help("recovery")`. Never create a replacement task to resume work.
 
 ## profiles
@@ -23,6 +24,9 @@ This leaves the browser task unopened. Match exactly one returned `{ id, name, i
 Display names may repeat. Ask if the choice is ambiguous.
 Use the returned `id` in the same session, e.g. `await createTaskSpace("Check orders", { profileId: "Profile 2" })`.
 Sessions on the same profile can share sign-ins, cookies and site permissions.
+For work across profiles, keep a separate `session` for each workspace. Reuse the profile
+lookup's session for the first task and omit `session` to start the second. Keep both handles.
+Verify the account in each tab before moving data. See `help("download", "upload")` for files.
 
 ## pages
 
@@ -105,18 +109,23 @@ await task.handOff();
 ```
 
 MCP waits for control to return. If the result is `waiting_for_user`, wait with
-`js_repl({session:"<returned session>"})`. A `wait_timeout` ends the wait and leaves control with the user.
-Never repeat the handoff. A chat reply alone does not restore control.
+`js_repl({session:"<returned session>"})`. Never repeat the handoff. A chat reply alone
+does not restore control. A `wait_timeout` or `killed` ends this wait. Checking the session
+again cannot restart it or confirm a late return.
+
+## check handback
 
 If the user takes over, stop browser actions. Do not retry, reclaim control or finish.
 If a browser prompt is identified, ask the user to handle it and return control.
-After a takeover or an expired wait, wait for the user to say they returned control.
-Then request a tab check with `console.log(await task.tabs())` in the original session.
-Checking the session alone cannot verify a new handback. For site permissions, see `help("permissions")`.
+
+Checking with `js_repl({session:"<returned session>"})` first delivers any unread result.
+A `cursor` only reads more of that output. If `stopped` confirms user control and the user
+says they returned it, check again with just the same `session`. Stay paused if they still
+have control. For other stops, follow the specific reason in the result.
 
 Only after the browser confirms control returned, check `console.log(await task.tabs())`
-in the original session. If the result says `executed=false`, the proposed operation did
-not run. Identify the active Page and take a fresh snapshot before continuing.
+in the original session. A `control_returned executed=false` check ran no user code.
+Identify the intended Page, take a fresh snapshot and verify the account before continuing.
 
 ## TaskSpace.finish
 
@@ -172,6 +181,14 @@ Check `search({query:"files.export"})` for availability. If enabled, export the
 same file with an authorized relative `destination_path`. On conflict, choose a new
 destination for that reference. A path or filename cannot identify a saved version.
 
+To move an authorized file between workspaces on this device, save to a new shared
+absolute path and select that path in the destination session. For extracted data,
+Node can write a new file there with `{ flag: "wx" }`. Check the contents and target account
+before uploading. For a managed copy, if both operations share an approved directory,
+use `files.export` in the source session and `files.import` with `source_path` in the
+destination session. Use the destination's `uploadPath(name)`. File references belong
+to their original session.
+
 ## saved response
 
 `page.fetch` with `saveAs` returns `savedPath` instead of `body` and can save error pages.
@@ -220,10 +237,14 @@ After context loss, find the original `session` in earlier tool results.
 Use `js_repl({session:"<returned session>"})` to check the latest operation.
 Never replay the opening script or identify the task by name.
 If the user has control or the original task is unavailable, stop browser actions.
+
 For `PREVIOUS_RUN`, the new script did not run. Read the previous result with
-the session alone. Use a returned cursor only for further pages of that output.
-An old success cannot confirm an interrupted submission. With `PREVIOUS_RUN_EXPIRED`,
-stop and ask the user to check the outcome. Never replay a script to recover missing output.
+the session alone. With `output_expired=true`, the summary identifies the operation and
+its status, but the original output is gone. An old success cannot confirm an interrupted
+submission. If the session is lost or you get `PREVIOUS_RUN_EXPIRED`, stop and ask the user
+to check the original task in ego lite and take control or stop it if needed.
+Never replay a script to recover missing output.
+
 An `outcome_unknown` result is final. The action may have taken effect. The session is
 frozen. Do not wait again, replay the action, reset the session or finish the task.
 

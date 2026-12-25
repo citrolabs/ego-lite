@@ -55,13 +55,17 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
     /^[\s\S]*?(?=Keep at most five Pages)/,
     "",
   );
-  const rules = edit(cli("Rules"), /- \*\*Every time a goal[\s\S]*/, "")
+  // The CLI limits a goal to one space. MCP binds one space per session.
+  const rules = edit(
+    edit(cli("Rules"), /- \*\*Every time a goal[\s\S]*/, ""),
+    /^- \*\*One goal, one space\.\*\*.*\n/m,
+    "",
+  )
     .replace("listed in this guide", "listed by `help()`")
     .replace(
       'hand off control (see "When the user must act")',
       'explain what to do before handing off control (see `help("handoff")`)',
-    )
-    .replace(" Use more than one only when the user explicitly asks.", "");
+    );
   const passages = {
     rules,
     scope: paragraph(selectors, "`page.snapshot()` covers"),
@@ -121,7 +125,7 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
         "",
       ),
     ),
-    handoff: mcp("handoff"),
+    handoff: join(mcp("handoff"), mcp("check handback")),
     "TaskSpace.finish": join(
       mcp("TaskSpace.finish"),
       edit(
@@ -162,6 +166,7 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
     permissions: join(mcp("permissions"), permission),
     recovery: join(
       mcp("recovery"),
+      mcp("check handback"),
       "If the task is still active and a completed action did not have the expected result, check the page.",
       retry,
     ),

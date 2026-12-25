@@ -1,11 +1,13 @@
 This guide opened no browser and created no session. You can now run JavaScript with
-`js_repl({ code: "..." })`. Omit `session` for a new goal. Reuse the returned `session` for follow-ups.
-If you are resuming a task, recover its session from the original tool result before running code.
+`js_repl({ code: "..." })`. Use one session per workspace. Omit `session` to start a new one.
+Reuse the returned `session` for all tabs and follow-ups in that workspace. If the task needs
+another workspace, for example in a second browser profile, start a separate session and keep both handles.
 
 Scripts run in a persistent Node.js session with top-level await and built-in ego-browser APIs.
-Batch steps you can plan from the current page state into one `js_repl` call.
+Run only trusted code. It has the permissions of the local Node.js process.
+Combine known actions, the wait for their result and the final observation in one `js_repl` call.
 
-Each script runs as one round. Create one task space to hold the tabs for your goal. Each tab is a Page
+Each script runs as one round. Create one task space per session to hold its tabs. Each tab is a Page
 with a label such as `p2`. Variables, Pages and the task survive between rounds.
 Only the local browser can run scripts. If the user requests another device,
 check `execute({operation:"devices.list",params:{}})`. An online device can still be unavailable for execution.
@@ -17,7 +19,10 @@ Only if the user specifies a browser profile, first run `console.log(await profi
 Ask if there is no unique match. Replace the task creation line below with
 `var task = await createTaskSpace("Goal", { profileId: "<returned id>" })`.
 
-For a new goal, replace the name and URL below. Leave the initial tab alone and use
+If a profile lookup, SDK `help()` query or file import came first, include its returned `session`
+even on this first navigation. If resuming work, recover the original session and reuse its task.
+
+For a new workspace, replace the name and URL below. Leave the initial tab alone and use
 `newPage()` for your first navigation. Pass only the JavaScript inside the backticks
 as the tool's `code` argument. The SDK is already loaded.
 
@@ -32,14 +37,16 @@ console.log(await page.snapshot())
 });
 ```
 
-If a profile lookup, SDK `help()` query or file import came first, include its returned `session`
-even on this first navigation. Run calls on the same session in sequence.
+Run calls on the same session in sequence.
 A busy session declines new scripts. For `running` or `waiting_for_user`, wait with
 `js_repl({session:"<returned session>"})`. Do not resubmit the script.
 
 ## Operating rules
 
 {{rules}}
+
+If navigation fails or a result is missing, check the original session. Never start over
+to bypass a pause or retry an action with an unknown outcome.
 
 Pause when new information would change your next action. Before sending, publishing,
 placing an order or making another consequential change, inspect the actual destination
@@ -146,8 +153,12 @@ See `help("popups")`, `help("upload")` or `help("download")` before the click.
 For sign-in, verification or another manual step, first tell the user what to do
 and ask them to return control in the browser. Then end the script with
 `await task.handOff()`. The server waits for handback. A chat reply alone does not restore control.
-Once the browser confirms control returned, inspect the current tabs in the original
-session, identify the intended Page and take a fresh snapshot. It may be a new tab.
+
+Checking with `js_repl({session:"<returned session>"})` delivers any unread result first.
+For `stopped` due to user control, wait until the user says they returned control.
+Then check again with just the same `session`. Once the browser confirms control returned,
+inspect the current tabs in the original session and take a fresh snapshot.
+Verify the Page and account before continuing. It may be a new tab.
 
 Before clearing cookies, cache or storage, read `help("clearing-state")`.
 Before changing site permissions, read `help("permissions")` and get explicit approval for
@@ -157,7 +168,8 @@ the site and change. Both can affect other sessions sharing the profile.
 
 After context loss, recover the original session from earlier tool results. Check
 `js_repl({session:"<returned session>"})` before continuing. An earlier success cannot
-confirm an interrupted call. If you cannot identify the session, stop. Never start
+confirm an interrupted call. If you cannot identify the session, stop and ask the user
+to inspect the original task in ego lite. Never start
 a replacement task to resume work. For lost bindings, see `help("recovery")`.
 
 For known slow work, set `timeout_ms` to cover the whole round. Waiting does not extend it.
@@ -166,7 +178,7 @@ If the user asks to stop, stop submitting actions. Earlier actions may have take
 
 ## Finish
 
-Once the goal is complete, finish the open task in a separate call with the same
+Once the goal is complete, finish each open task in a separate call with its own
 `session`. Run `void (await task.finish({ keep: [] }))` and wait for completion before reporting.
 To leave a result Page open for the user, see `help("task.finish")` first.
 Do not finish on takeover, unresolved error or uncertain results. A help query,
@@ -174,7 +186,7 @@ profile lookup or upload alone needs no finish. Once finished, stop using that s
 
 ## Reference
 
-When unsure of a method or option, call `help()` in your script for the index, `help("page")` for Page methods or
+`search` lists MCP operations. In your script, call `help()` for the SDK index, `help("page")` for Page methods or
 `help("file")` for file transfers. Look up related topics together, e.g.
 `help("page.screenshot", "download")` or `help("network", "cdp")`.
 Help prints its own output. Do not wrap it in `console.log`. To reread this guide,
