@@ -4,6 +4,7 @@ import {
   createReadStream,
   lstatSync,
   realpathSync,
+  unlinkSync,
 } from "node:fs";
 import {
   copyFile,
@@ -36,6 +37,9 @@ export type RoundFiles = {
     max_space_files: number;
     used_bytes: number;
     used_files: number;
+    // Older MCP servers send only the aggregate limits.
+    capture_files_left?: number;
+    capture_bytes_left?: number;
   };
 };
 
@@ -77,6 +81,13 @@ let fileSaves: FileSave[] = [];
 const ended = new Error("This SDK round has ended.");
 let writeStop: Error | undefined;
 let artifacts: Artifact[] = [];
+type PrivateCapture = {
+  path: string;
+  directory: BigIntStats;
+  file: BigIntStats;
+  sha256: string;
+};
+let privateCaptures: PrivateCapture[] = [];
 
 export function resetRoundFiles(files?: RoundFiles): void {
   current = files;
@@ -84,6 +95,7 @@ export function resetRoundFiles(files?: RoundFiles): void {
   fileSaves = [];
   writeStop = files ? undefined : ended;
   artifacts = [];
+  privateCaptures = [];
   sequence = 0;
 }
 
@@ -242,13 +254,21 @@ function save(files: RoundFiles, action: () => Promise<void>): Promise<void> {
   return pending;
 }
 
-function checkQuota(files: RoundFiles, size: number): void {
+function checkQuota(
+  files: RoundFiles,
+  size: number,
+  target: FileSave["target"],
+): void {
   if (files.usageUncertain)
     throw new SaveError(
       "FILE_SAVE_FAILED",
       "Managed storage usage is uncertain until the next round. Check saved files before continuing.",
     );
   const limits = files.file_limits;
+  const captureBudget =
+    target === "screenshots" &&
+    (limits?.capture_files_left !== undefined ||
+      limits?.capture_bytes_left !== undefined);
   if (
     !limits ||
     ![
@@ -258,6 +278,9 @@ function checkQuota(files: RoundFiles, size: number): void {
       limits.max_space_files,
       limits.used_bytes,
       limits.used_files,
+      ...(captureBudget
+        ? [limits.capture_files_left, limits.capture_bytes_left]
+        : []),
       size,
     ].every((n) => Number.isSafeInteger(n) && n >= 0)
   ) {
@@ -275,6 +298,16 @@ function checkQuota(files: RoundFiles, size: number): void {
     throw new SaveError(
       "FILE_TOO_LARGE",
       "The file exceeds the managed file size limit.",
+    );
+  if (
+    captureBudget &&
+    (limits.capture_files_left === 0 ||
+      limits.capture_bytes_left === 0 ||
+      size > limits.capture_bytes_left)
+  )
+    throw new SaveError(
+      "DEVICE_FILE_QUOTA_EXCEEDED",
+      "The private screenshot limit was reached. Storage is reserved for downloads.",
     );
   if (
     limits.used_files >= limits.max_space_files ||
@@ -324,7 +357,7 @@ function prepare(
   path: string,
   operation: FileSave["operation"],
   stage: FileSave["stage"],
-  privateCapture = false,
+  privateCapture?: "only" | "after_external",
 ): FileSave {
   checkWrite();
   if (fileSaves.length >= 256)
@@ -350,7 +383,9 @@ function prepare(
     fact.target = target;
     if (target !== "external") fact.name = basename(path);
     if (lstatSync(path, { throwIfNoEntry: false })) throw collision(fact);
-    if (target !== "external") checkQuota(files, 0);
+    // Always save an explicit external original before checking its optional copy.
+    if (target !== "external" && privateCapture !== "after_external")
+      checkQuota(files, 0, target);
     fact.code =
       stage === "before_capture" ? "CAPTURE_FAILED" : "FILE_SAVE_FAILED";
     return fact;
@@ -382,6 +417,70 @@ function sameFile(a: BigIntStats, b: BigIntStats): boolean {
   return a.isFile() && a.dev === b.dev && a.ino === b.ino;
 }
 
+function stillOwned({ path, directory, file }: PrivateCapture): boolean {
+  const parent = lstatSync(dirname(path), { bigint: true });
+  if (
+    !parent.isDirectory() ||
+    parent.ino === 0n ||
+    parent.dev !== directory.dev ||
+    parent.ino !== directory.ino
+  )
+    return false;
+  const actual = lstatSync(path, { bigint: true });
+  return (
+    actual.ino !== 0n &&
+    sameFile(actual, file) &&
+    actual.nlink === 1n &&
+    actual.size === file.size &&
+    actual.ctimeNs === file.ctimeNs &&
+    actual.mtimeNs === file.mtimeNs &&
+    actual.birthtimeNs === file.birthtimeNs
+  );
+}
+
+async function verifyCapture(
+  path: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path, { signal }))
+    hash.update(chunk);
+  return hash.digest("hex");
+}
+
+// Only after closeRoundWrites settled and the entire manifest was withheld.
+// An uncertain identity or a slow disk leaves the copy for normal TTL cleanup.
+export async function discardPrivateCaptures(deadline: number): Promise<void> {
+  const files = current;
+  const remaining = deadline - Date.now();
+  if (!files || !writeStop || !privateCaptures.length || remaining <= 0) return;
+  const signal = AbortSignal.timeout(remaining);
+  // Aborting a stream cannot interrupt a read already in the OS.
+  const expired = new Promise<void>((resolve) =>
+    signal.addEventListener("abort", () => resolve(), { once: true }),
+  );
+  for (const capture of privateCaptures) {
+    if (files !== current || signal.aborted || Date.now() >= deadline) return;
+    try {
+      if (!stillOwned(capture)) continue;
+      const digest = await Promise.race([
+        verifyCapture(capture.path, signal),
+        expired,
+      ]);
+      // Keep the last identity check and unlink in the same JS turn.
+      if (
+        digest === capture.sha256 &&
+        files === current &&
+        Date.now() < deadline &&
+        stillOwned(capture)
+      )
+        unlinkSync(capture.path);
+    } catch {
+      // Never change the outcome or expose a private path on cleanup failure.
+    }
+  }
+}
+
 async function removeOwnedTemp(
   path: string,
   owned?: BigIntStats,
@@ -409,13 +508,15 @@ async function writeNew(
   const hash = createHash("sha256");
   let created = false;
   let owned: BigIntStats | undefined;
+  let directory: BigIntStats | undefined;
   let size = 0;
   try {
     size =
       typeof source === "string" ? (await stat(source)).size : source.length;
     if (managed) {
-      checkQuota(files, size);
-      if (!(await lstat(dirname(path))).isDirectory()) blockedPath();
+      checkQuota(files, size, fact.target);
+      directory = await lstat(dirname(path), { bigint: true });
+      if (!directory.isDirectory()) blockedPath();
     } else {
       await mkdir(dirname(path), { recursive: true });
       if (destinationType(files, path) !== "external") blockedPath();
@@ -484,6 +585,13 @@ async function writeNew(
     if (managed && fact.saved !== false) {
       files.file_limits.used_files++;
       files.file_limits.used_bytes += size;
+      if (
+        fact.target === "screenshots" &&
+        files.file_limits.capture_files_left !== undefined
+      ) {
+        files.file_limits.capture_files_left--;
+        files.file_limits.capture_bytes_left -= size;
+      }
     }
   }
   const result = await lstat(path, { bigint: true }).catch(() => undefined);
@@ -502,7 +610,11 @@ async function writeNew(
     );
   }
   delete fact.code;
-  return { size_bytes: size, sha256: hash.digest("hex") };
+  const sha256 = hash.digest("hex");
+  // A handoff can stop record() immediately after an in-flight link succeeds.
+  if (fact.target === "screenshots" && current === files)
+    privateCaptures.push({ path, directory, file: result, sha256 });
+  return { size_bytes: size, sha256 };
 }
 
 /** Reserve order before the Page resolves. Capture the bytes exactly once. */
@@ -524,7 +636,13 @@ export function reserveScreenshot(
     explicit && !external
       ? explicit
       : !path || emit
-        ? prepare(files, privatePath, "screenshot", "before_capture", true)
+        ? prepare(
+            files,
+            privatePath,
+            "screenshot",
+            "before_capture",
+            external ? "after_external" : "only",
+          )
         : undefined;
   return {
     path: path ?? privatePath,

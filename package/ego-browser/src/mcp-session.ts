@@ -24,6 +24,7 @@ import {
 import { disposeDownloadArtifacts } from "./driver/downloads.js";
 import {
   closeRoundWrites,
+  discardPrivateCaptures,
   resetRoundFiles,
   roundArtifacts,
   roundFileSaves,
@@ -406,10 +407,11 @@ function freezeUnconfirmedRound(): void {
 
 async function endRun(round: Round, { thrown, error }: ScriptEvent) {
   const deadline = finishDeadline(round);
+  let clean = false;
   if (round.abort) {
     const cleanBy = cleanupDeadline(deadline);
     const repliesBy = Math.min(cleanBy, Date.now() + 1_250);
-    const clean = await stopSdk(round, cleanBy);
+    clean = await stopSdk(round, cleanBy);
     if (!isCurrentRound()) return;
     disposeDownloadArtifacts();
     // Check every exit, even when JS caught the error, a sibling promise
@@ -459,7 +461,11 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
         ? "failed"
         : "completed";
   const notices = stop || thrown ? [] : roundNotices();
-  if (stop) discardMcpStreams(OUTPUT_MARKER);
+  if (stop) {
+    if (clean) await discardPrivateCaptures(deadline);
+    if (!isCurrentRound()) return;
+    discardMcpStreams(OUTPUT_MARKER);
+  }
   flushSink(process.stdout, !!thrown || handedOff, process.stderr);
   publish(round.id + ".ended", round, {
     phase: "ended",

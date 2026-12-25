@@ -159,7 +159,7 @@ async function embedded(scenario, modules, option) {
           "hex",
         );
         bytes.writeUInt32BE(++shot, 16);
-        result = { data: bytes.toString("base64") };
+        result = { data: option?.png ?? bytes.toString("base64") };
       }
       if (method.startsWith("Input.")) input.push(params.type);
       queueMicrotask(() =>
@@ -1260,6 +1260,120 @@ test("only a successful explicit handoff completes, without releasing any output
     assert.equal(ended.pages[0].openedBy, "unknown");
   }));
 
+test("takeover reclaims only this round's private copies and preserves explicit originals", () =>
+  check(async ({ assert, run, spaces, fs, join, paths }) => {
+    let task, page;
+    const published = await run(async () => {
+      task = await createTaskSpace("test");
+      page = task.page("p1");
+      await page.screenshot();
+    });
+    const previous = published.artifacts[0].name;
+    const unrelated = "ego-image-1-0123456789abcdef.png";
+    fs.writeFileSync(join(paths.screenshot_dir, unrelated), "other");
+    const external = join(paths.download_dir, "..", "external.png");
+    const managed = join(paths.download_dir, "requested.png");
+    const result = await run(async () => {
+      await page.screenshot({ emit: false });
+      await page.screenshot({ path: managed });
+      await page.screenshot({ path: external });
+      await page.fetch("https://example.test", {
+        saveAs: downloadPath("reply.txt"),
+      });
+      assert.equal(fs.readdirSync(paths.screenshot_dir).length, 4);
+      ego.listTabs = () => {
+        spaces.at(-1).ownership = "agentDelegatedToUser";
+        return {
+          error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+          error: "manual_takeover",
+        };
+      };
+      await task.tabs();
+    });
+    assert.equal(result.control?.kind, "taken_over", result.error?.message);
+    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.equal(result.err, "");
+    assert.deepEqual(result.file_saves, []);
+    assert.deepEqual(result.artifacts, []);
+    assert.deepEqual(
+      fs.readdirSync(paths.screenshot_dir).sort(),
+      [previous, unrelated].sort(),
+    );
+    assert.equal(
+      fs.readFileSync(join(paths.download_dir, "reply.txt"), "utf8"),
+      "reply",
+    );
+    assert.equal(fs.readFileSync(managed).readUInt32BE(16), 3);
+    assert.equal(fs.readFileSync(external).readUInt32BE(16), 4);
+  }));
+
+test("handoff preserves replaced, edited or hard-linked screenshots under the original names", () =>
+  check(async ({ assert, run, fs, paths, join }) => {
+    let replaced, edited, linked, ours;
+    const result = await run(async () => {
+      const task = await createTaskSpace("test");
+      const page = task.page("p1");
+      replaced = await page.screenshot();
+      edited = await page.screenshot();
+      linked = await page.screenshot();
+      ours = await page.screenshot();
+      const copy = join(paths.screenshot_dir, "replacement");
+      fs.copyFileSync(replaced, copy);
+      fs.renameSync(copy, replaced);
+      fs.writeFileSync(edited, Buffer.alloc(24, 7));
+      fs.linkSync(linked, join(paths.download_dir, "keep.png"));
+      await task.handOff();
+    });
+    assert.equal(result.control?.kind, "handed_off", result.error?.message);
+    assert.deepEqual(result.artifacts, []);
+    assert.deepEqual(result.file_saves, []);
+    assert.equal(fs.existsSync(ours), false);
+    assert.equal(fs.readFileSync(replaced).readUInt32BE(16), 1);
+    assert.deepEqual(fs.readFileSync(edited), Buffer.alloc(24, 7));
+    assert.equal(fs.statSync(linked).nlink, 2);
+  }));
+
+test("private capture cleanup respects the round deadline even if a read stalls", () =>
+  check(async ({ assert, run, fs }) => {
+    const { syncBuiltinESMExports } = await import("node:module");
+    const { PassThrough } = await import("node:stream");
+    const original = fs.default.createReadStream;
+    const pending = new PassThrough();
+    let path, signal, task;
+    const release = setTimeout(() => pending.end(), 2500);
+    try {
+      fs.default.createReadStream = (file, options) => {
+        signal = options.signal;
+        return pending;
+      };
+      syncBuiltinESMExports();
+      const live = await run(async () => {
+        task = await createTaskSpace("test");
+        await task.page("p1").screenshot();
+      });
+      assert.equal(live.artifacts.length, 1);
+      assert.equal(signal, undefined);
+      const result = await run(
+        async () => {
+          path = await task.page("p1").screenshot();
+          await task.handOff();
+        },
+        { deadline_ms: Date.now() + 400 },
+      );
+      assert.equal(result.control?.kind, "handed_off", result.error?.message);
+      assert.deepEqual(result.artifacts, []);
+      assert.ok(signal.aborted);
+      assert.equal(pending.writableEnded, false);
+      pending.end(fs.readFileSync(path));
+      await new Promise(setImmediate);
+      assert.ok(fs.existsSync(path));
+    } finally {
+      clearTimeout(release);
+      fs.default.createReadStream = original;
+      syncBuiltinESMExports();
+    }
+  }));
+
 test("a same-round handback cannot resume actions or publish output", () =>
   check(async ({ assert, run, spaces, modules, join, paths, fs }) => {
     const { registerRoundFinalizer } = await import(modules + "output-sink.js");
@@ -1753,6 +1867,109 @@ test("SDK saves cannot overwrite uploads, including through an alias, before any
     assert.deepEqual(result.artifacts, []);
   }));
 
+// Set EGO_MCP_SDK_FIXTURE to a fresh JSON path for the Rust contract tests.
+test("SDK protocol fixture covers file publication, a late save failure and withheld output", () =>
+  check(
+    async ({ assert, run, paths, join, fs, spaces, read, control_dir }) => {
+      const rounds = [];
+      const capture = async (name, body) => {
+        const result = await run(body);
+        const id = result.round_id;
+        const entered = fs.existsSync(join(control_dir, id + ".entered.json"))
+          ? read(id + ".entered")
+          : null;
+        const ended = read(id + ".ended");
+        const files = ended.artifacts.map(({ source, name }) => {
+          const dir =
+            source === "screenshots"
+              ? paths.screenshot_dir
+              : paths.download_dir;
+          return {
+            source,
+            name,
+            data: fs.readFileSync(join(dir, name), "base64"),
+          };
+        });
+        rounds.push({
+          name,
+          entered,
+          ended,
+          stdout: result.out,
+          stderr: result.err,
+          files,
+        });
+        return ended;
+      };
+      const invalid = await capture("not_entered", "const invalid = ;");
+      assert.equal(invalid.execution.entered, false);
+      assert.equal(invalid.error.code, "SyntaxError");
+      let task, page;
+      const saved = await capture("files", async () => {
+        task = await createTaskSpace("fixture");
+        page = task.page("p1");
+        await page.screenshot({ path: downloadPath("report.png") });
+        await page.fetch("https://example.test/data", {
+          saveAs: downloadPath("reply.txt"),
+        });
+      });
+      assert.deepEqual(
+        saved.artifacts.map((a) => a.kind),
+        ["screenshot", "download"],
+      );
+      const send = ego.sendCDPMessage.bind(ego);
+      ego.sendCDPMessage = (payload) => {
+        const { method, params } = JSON.parse(payload);
+        if (
+          method === "Runtime.evaluate" &&
+          params.expression.includes("window.fetch")
+        )
+          fs.writeFileSync(join(paths.download_dir, "late.txt"), "winner", {
+            flag: "wx",
+          });
+        send(payload);
+      };
+      const failed = await capture("save_failed", () =>
+        page.fetch("https://example.test/order", {
+          method: "POST",
+          saveAs: downloadPath("late.txt"),
+        }),
+      );
+      assert.equal(failed.file_saves[0].stage, "response_received");
+      assert.equal(failed.file_saves[0].code, "FILE_ALREADY_EXISTS");
+      ego.sendCDPMessage = send;
+      const stopped = await capture("takeover", async () => {
+        await page.screenshot();
+        console.log("withheld output");
+        ego.listTabs = () => {
+          spaces.at(-1).ownership = "agentDelegatedToUser";
+          return {
+            error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+            error: "manual_takeover",
+          };
+        };
+        await task.tabs();
+      });
+      assert.equal(stopped.control.kind, "taken_over");
+      assert.deepEqual(stopped.artifacts, []);
+      assert.deepEqual(stopped.file_saves, []);
+      const fixture = JSON.stringify(
+        { init: read("init"), probe: read("probe"), rounds },
+        (key, value) =>
+          key === "browser_instance" ? "browser-host:1234" : value,
+      );
+      assert.ok(!fixture.includes(process.env.EGO_BROWSER_STATE_DIR));
+      assert.doesNotMatch(fixture, /withheld output|ego-mcp-session-/);
+      if (process.env.EGO_MCP_SDK_FIXTURE)
+        fs.writeFileSync(process.env.EGO_MCP_SDK_FIXTURE, fixture, {
+          flag: "wx",
+          mode: 0o600,
+        });
+    },
+    {
+      png: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    },
+  ));
+
 test("screenshots preserve distinct bytes and order, managed save-only and fetch register once", () =>
   check(async ({ assert, run, paths, join, fs, createHash }) => {
     const file = join(paths.download_dir, "report.png");
@@ -1985,6 +2202,79 @@ test("external screenshots only create a separate managed original when emitted 
         ["screenshots", false, "FILE_TOO_LARGE"],
       ],
     );
+  }));
+
+test("a partial disk-full write and a competing process preserve originals and release unused quota", () =>
+  check(async ({ assert, run, paths, join, fs, modules }) => {
+    const { syncBuiltinESMExports } = await import("node:module");
+    const { execFileSync } = await import("node:child_process");
+    const { reserveScreenshot, saveDownload } = await import(
+      modules + "mcp-artifacts.js"
+    );
+    const { open, link } = fs.promises;
+    const winner = join(paths.download_dir, "report.txt");
+    const external = join(paths.download_dir, "..", "requested.png");
+    const data = Buffer.from("data");
+    const result = await run(
+      async () => {
+        fs.promises.link = async (from, to) => {
+          if (to === winner)
+            execFileSync(process.execPath, [
+              "-e",
+              "require('node:fs').writeFileSync(process.argv[1], 'winner', {flag:'wx'})",
+              winner,
+            ]);
+          return link(from, to);
+        };
+        fs.promises.open = async (path, ...args) => {
+          const handle = await open(path, ...args);
+          if (path.startsWith(paths.screenshot_dir))
+            handle.writeFile = async () => {
+              await handle.write(data.subarray(0, 1));
+              throw Object.assign(new Error("Disk full"), { code: "ENOSPC" });
+            };
+          return handle;
+        };
+        syncBuiltinESMExports();
+        try {
+          await assert.rejects(saveDownload(winner, data), {
+            code: "FILE_ALREADY_EXISTS",
+          });
+          await assert.rejects(reserveScreenshot("p1", external).record(data), {
+            code: "FILE_SAVE_FAILED",
+            saved: true,
+          });
+        } finally {
+          Object.assign(fs.promises, { open, link });
+          syncBuiltinESMExports();
+        }
+        await reserveScreenshot("p1", undefined).record(data);
+      },
+      {
+        file_limits: {
+          max_artifacts: 128,
+          max_file_bytes: 128,
+          max_space_bytes: 512,
+          max_space_files: 512,
+          used_files: 0,
+          used_bytes: 0,
+          capture_files_left: 1,
+          capture_bytes_left: 4,
+        },
+      },
+    );
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.deepEqual(
+      result.file_saves.map((s) => s.saved),
+      [false, true, false, true],
+    );
+    assert.deepEqual(fs.readFileSync(external), data);
+    assert.equal(fs.readFileSync(winner, "utf8"), "winner");
+    assert.deepEqual(fs.readdirSync(paths.download_dir), ["report.txt"]);
+    assert.equal(result.artifacts.length, 1);
+    assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [
+      result.artifacts[0].name,
+    ]);
   }));
 
 test("exclusive publication uses one complete winner, rolls back failed reservations and checks link identity", () =>
@@ -2384,21 +2674,23 @@ test("managed saves count a screenshot once, reject overwrites and serialize par
     assert.equal(result.file_saves.filter((f) => f.saved).length, 2);
   }));
 
-test("520 capture attempts respect the per-round and actual device count before writing", () =>
+test("520 capture attempts preserve download slots and reject before writing", () =>
   check(async ({ assert, run, paths, fs, modules }) => {
-    const { reserveScreenshot } = await import(modules + "mcp-artifacts.js");
+    const { reserveScreenshot, saveDownload } = await import(
+      modules + "mcp-artifacts.js"
+    );
     const save = () =>
       reserveScreenshot("p1", undefined, false).record(Buffer.from("x"));
     for (let round = 0; round < 5; round++) {
       const used = fs.readdirSync(paths.screenshot_dir).length;
       const result = await run(
         async () => {
-          // Four full batches, one extra same-round attempt and seven after the device filled.
+          // The last 128 device slots are reserved for explicit saves.
           const attempts = Array.from({ length: round < 4 ? 128 : 7 }, () =>
             Promise.resolve().then(save),
           );
           const outcomes = await Promise.allSettled(attempts);
-          if (round < 4) {
+          if (round < 3) {
             assert.ok(outcomes.every((o) => o.status === "fulfilled"));
             if (round === 0)
               await assert.rejects(Promise.resolve().then(save), {
@@ -2420,13 +2712,123 @@ test("520 capture attempts respect the per-round and actual device count before 
             max_space_files: 512,
             used_files: used,
             used_bytes: used,
+            capture_files_left: 384 - used,
+            capture_bytes_left: 768 - used,
           },
         },
       );
       assert.equal(result.execution.status, "completed", result.error?.message);
-      assert.equal(result.artifacts.length, round < 4 ? 128 : 0);
+      assert.equal(result.artifacts.length, round < 3 ? 128 : 0);
+      if (round < 3)
+        assert.equal(
+          result.file_saves.filter(
+            (f) => f.target === "screenshots" && f.saved === true,
+          ).length,
+          128,
+        );
+      else
+        assert.ok(
+          result.file_saves.every(
+            (f) => f.stage === "before_capture" && !f.saved,
+          ),
+        );
     }
-    assert.equal(fs.readdirSync(paths.screenshot_dir).length, 512);
+    const explicit = await run(
+      async () => {
+        await reserveScreenshot(
+          "p1",
+          downloadPath("requested.png"),
+          false,
+        ).record(Buffer.from("x"));
+        await saveDownload(downloadPath("report.txt"), Buffer.from("report"));
+      },
+      {
+        file_limits: {
+          max_artifacts: 128,
+          max_file_bytes: 1024,
+          max_space_bytes: 1024,
+          max_space_files: 512,
+          used_files: 384,
+          used_bytes: 384,
+          capture_files_left: 0,
+          capture_bytes_left: 384,
+        },
+      },
+    );
+    assert.equal(
+      explicit.execution.status,
+      "completed",
+      explicit.error?.message,
+    );
+    assert.deepEqual(
+      explicit.artifacts.map((a) => a.source),
+      ["downloads", "downloads"],
+    );
+    assert.equal(fs.readdirSync(paths.screenshot_dir).length, 384);
+  }));
+
+test("private capture bytes are charged once at write time and never block external originals", () =>
+  check(async ({ assert, run, paths, join, fs, modules }) => {
+    const { reserveScreenshot } = await import(modules + "mcp-artifacts.js");
+    const external = join(paths.download_dir, "..", "requested.png");
+    const bytes = Buffer.from("data");
+    const limits = {
+      max_artifacts: 128,
+      max_file_bytes: 128,
+      max_space_bytes: 512,
+      max_space_files: 512,
+      used_files: 0,
+      used_bytes: 0,
+      capture_files_left: 5,
+      capture_bytes_left: 4,
+    };
+    const result = await run(
+      async () => {
+        const captures = [
+          reserveScreenshot("p1", undefined),
+          reserveScreenshot("p1", undefined),
+        ];
+        const saved = await Promise.allSettled(
+          captures.map((c) => c.record(bytes)),
+        );
+        assert.equal(saved[0].status, "fulfilled");
+        assert.equal(saved[1].reason.code, "DEVICE_FILE_QUOTA_EXCEEDED");
+        await reserveScreenshot("p1", downloadPath("saved.png")).record(bytes);
+      },
+      { file_limits: limits },
+    );
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.deepEqual(
+      result.artifacts.map((a) => a.source),
+      ["screenshots", "downloads"],
+    );
+    const partial = await run(
+      async () => {
+        await assert.rejects(reserveScreenshot("p1", external).record(bytes), {
+          code: "FILE_SAVE_FAILED",
+          saved: true,
+        });
+      },
+      { file_limits: { ...limits, capture_files_left: 0 } },
+    );
+    assert.equal(partial.execution.status, "completed", partial.error?.message);
+    assert.deepEqual(
+      partial.file_saves.map((f) => [f.target, f.saved, f.code]),
+      [
+        ["external", true, undefined],
+        ["screenshots", false, "DEVICE_FILE_QUOTA_EXCEEDED"],
+      ],
+    );
+    assert.deepEqual(fs.readFileSync(external), bytes);
+    assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [
+      result.artifacts[0].name,
+    ]);
+    for (const capture_bytes_left of [undefined, -1, "4"]) {
+      const invalid = await run(() => reserveScreenshot("p1", undefined), {
+        file_limits: { ...limits, capture_bytes_left },
+      });
+      assert.equal(invalid.error.code, "FILE_SAVE_FAILED");
+    }
   }));
 
 test("a failed round releases held keys and mouse buttons before new input", () =>
@@ -3201,7 +3603,13 @@ test("manual Session preserves the process sink without enabling the MCP timer o
   assert.equal(result.stdout, "before exit\nmanual 1\nmanual 2\n");
 });
 
-for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
+for (const mode of [
+  "copy",
+  "screenshot",
+  "private-handoff",
+  "io-error",
+  "timeout",
+]) {
   test(`round cleanup waits for submitted file writes (${mode})`, () =>
     check(
       async ({ assert, run, fs, join, paths, modules, control_dir }, mode) => {
@@ -3221,6 +3629,8 @@ for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
         let attempts = 0;
         fs.promises[method] = async (...args) => {
           const target = args[1];
+          if (mode === "timeout" && target.startsWith(paths.screenshot_dir))
+            return original(...args);
           if (target !== file && !target.startsWith(paths.screenshot_dir))
             return original(...args);
           attempts++;
@@ -3235,7 +3645,14 @@ for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
             async () => {
               onAmbientCleanup(() => cleaning.resolve());
               console.log("private");
-              if (mode === "screenshot") {
+              if (mode === "private-handoff") {
+                const task = await createTaskSpace("test");
+                void reserveScreenshot("p1", undefined).record(
+                  Buffer.from("pending"),
+                );
+                await started.promise;
+                await task.handOff();
+              } else if (mode === "screenshot") {
                 const page = (await createTaskSpace("test")).page("p1");
                 void page.screenshot({ path: file });
                 await started.promise;
@@ -3247,6 +3664,10 @@ for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
                   }),
                 ]);
               } else {
+                if (mode === "timeout")
+                  await reserveScreenshot("p1", undefined).record(
+                    Buffer.from("earlier"),
+                  );
                 // No await. Neither the second screenshot copy nor the queued save
                 // may start after the SDK enters cleanup.
                 void reserveScreenshot("p1", file).record(Buffer.from("old"));
@@ -3265,8 +3686,15 @@ for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
           const result = await first;
           assert.equal(attempts, 1);
           assert.deepEqual(result.artifacts, []);
+          if (mode === "private-handoff") {
+            assert.equal(result.control?.kind, "handed_off");
+            assert.deepEqual(result.file_saves, []);
+            assert.deepEqual(fs.readdirSync(paths.screenshot_dir), []);
+            return;
+          }
           if (mode === "timeout") {
             assert.equal(result.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
+            assert.equal(fs.readdirSync(paths.screenshot_dir).length, 1);
             assert.equal(result.out, "[ego-mcp-v1]\n");
             assert.equal(
               (await run(() => saveDownload(file, Buffer.from("new"))))
