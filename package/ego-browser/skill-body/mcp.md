@@ -167,6 +167,8 @@ Use a new absolute path on the browser device for a shared destination, or
 `downloadPath("report.pdf")` for a managed copy. External saves have no file reference.
 Check that the recipient can read the output before reporting delivery.
 Prefer a download event for large files.
+After a timeout, check whether the download started before clicking again.
+If the default location could not be restored, ask the user to check where the next download lands.
 
 Choose a new name before the click. If `download.saveAs()` throws
 `error.code === "FILE_ALREADY_EXISTS"` and `error.saved === false`, you may reuse
@@ -244,6 +246,10 @@ its status, but the original output is gone. An old success cannot confirm an in
 submission. If the session is lost or you get `PREVIOUS_RUN_EXPIRED`, stop and ask the user
 to check the original task in ego lite and take control or stop it if needed.
 Never replay a script to recover missing output.
+
+For `SESSION_RESET`, check `executed`. If true, the script ran and its output was
+withheld. Use `js_repl_reset({session})` to check the original task, then verify
+what took effect before deciding how to continue.
 
 An `outcome_unknown` result is final. The action may have taken effect. The session is
 frozen. Do not wait again, replay the action, reset the session or finish the task.

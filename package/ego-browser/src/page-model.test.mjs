@@ -1977,18 +1977,24 @@ test("waitForControl after handOff reports the space ready again", async () => {
 });
 
 /**
- * A ledger and task whose Nth ledger read (after arming) waits until released,
+ * A ledger and task whose next ledger read (after arming) waits until released,
  * counting tab lists and reconciles so a test can see work after a timeout.
  */
 function delayedReadTask(fixture) {
   const store = new PageLedgerStore({ rootDir: fixture.rootDir });
-  const probe = { blockRead: 0, release: () => {}, reconciles: 0, tabLists: 0 };
+  const probe = {
+    blockRead: false,
+    release: () => {},
+    reconciles: 0,
+    tabLists: 0,
+  };
   const ledger = new Proxy(store, {
     get(target, name) {
       const value = Reflect.get(target, name, target);
       if (name === "read") {
         return async (...args) => {
-          if (probe.blockRead > 0 && --probe.blockRead === 0) {
+          if (probe.blockRead) {
+            probe.blockRead = false;
             await new Promise((resolve) => {
               probe.release = resolve;
             });
@@ -2015,8 +2021,8 @@ function delayedReadTask(fixture) {
   return { task, probe };
 }
 
-async function expireRefreshDuringRead(probe, nthRead) {
-  probe.blockRead = nthRead;
+async function expireRefreshDuringRead(probe) {
+  probe.blockRead = true;
   probe.reconciles = 0;
   probe.tabLists = 0;
   await refreshRoundStatus(20);
@@ -2035,8 +2041,7 @@ test("a timed-out round status refresh starts no browser call or ledger write", 
     resetSink();
     const { task, probe } = delayedReadTask(fixture);
     await openTestPage(task, "https://example.test/one");
-    // The second read is the one inside reconciliation.
-    await expireRefreshDuringRead(probe, 2);
+    await expireRefreshDuringRead(probe);
   });
 });
 
@@ -2078,7 +2083,7 @@ test("a timed-out refresh of a fresh ledger lists no tabs", async () => {
     resetSink();
     const { task, probe } = delayedReadTask(fixture);
     task.userPage();
-    await expireRefreshDuringRead(probe, 1);
+    await expireRefreshDuringRead(probe);
   });
 });
 
@@ -7316,6 +7321,70 @@ for (const mode of ["direct", "after-click", "unobserved"]) {
     } finally {
       resetSink();
     }
+  });
+}
+
+for (const phase of ["resolving", "hover", "pressed", "mouse"]) {
+  test(`a download timeout during ${phase} stops new clicks but releases dispatched input`, async () => {
+    await withFixture(async (fixture) => {
+      const event = Promise.withResolvers();
+      const blocked = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      const inputs = [];
+      const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+      const armed = Promise.withResolvers();
+      const task = taskForRound(fixture, "round-a", {
+        ledger,
+        prepareDownload() {
+          return {
+            async ready() {
+              armed.resolve();
+            },
+            event: event.promise,
+            async dispose() {},
+          };
+        },
+        async cdp(method, params, ...args) {
+          if (method === "Input.dispatchMouseEvent") {
+            inputs.push(params.type);
+            if (
+              params.type ===
+              (phase === "pressed" ? "mousePressed" : "mouseMoved")
+            ) {
+              blocked.resolve();
+              await resume.promise;
+            }
+          }
+          return fixture.services.cdp(method, params, ...args);
+        },
+      });
+      const page = await openTestPage(task, "https://example.test/source");
+      const pending = page.waitForEvent("download");
+      const click = () =>
+        phase === "mouse" ? page.mouse.click(1, 2) : page.click("#download");
+      if (phase === "resolving") {
+        await armed.promise;
+        const get = ledger.getPage.bind(ledger);
+        ledger.getPage = async (...args) => {
+          blocked.resolve();
+          await resume.promise;
+          return get(...args);
+        };
+      }
+      const action = click();
+      await blocked.promise;
+      event.reject(new Error("download timed out"));
+      await assert.rejects(pending, /download timed out/);
+      resume.resolve();
+      if (phase === "pressed") await action;
+      else await assert.rejects(action, /download timed out/);
+      const buttons = () => inputs.filter((type) => type !== "mouseMoved");
+      const pair = ["mousePressed", "mouseReleased"];
+      assert.deepEqual(buttons(), phase === "pressed" ? pair : []);
+      inputs.length = 0;
+      await click();
+      assert.deepEqual(buttons(), pair, "a later action is independent");
+    });
   });
 }
 

@@ -54,6 +54,12 @@ let hardStopsSuppressed = 0;
 let finalizers: RoundFinalizer[] = [];
 let finalizersRun: Promise<void> | null = null;
 let preface: string[] = [];
+let downloadWarning = false;
+
+/** A fixed safety warning survives a hard stop. Never include script data. */
+export function warnDownloadRestore(): void {
+  downloadWarning = true;
+}
 
 /**
  * Async work that runs once after the script settled and before output is
@@ -260,6 +266,10 @@ export function flushSink(
       if (status.line) stream.write(status.line);
     }
   }
+  if (downloadWarning && !isMcpMode())
+    errorStream.write(
+      "[warn] Could not confirm that the default download location was restored. The next download may go to the wrong folder. Ask the user to check their download settings. Do not repeat the action.\n",
+    );
   buffer = [];
   preface = [];
 }
@@ -287,6 +297,7 @@ export async function finalizeRoundStatus({
 
 /** Clear all output and decorations before the next script. */
 export function resetSink(): void {
+  downloadWarning = false;
   buffer = [];
   beforeHandoff = undefined;
   hardStopMessage = null;

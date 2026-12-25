@@ -123,6 +123,12 @@ export function beginTaskRound(snapshot: TaskSnapshot | null): void {
   }
   lostControl = false;
   setMcpTaskGuard({
+    canRetryTabRead: () =>
+      snapshot?.state === "active" &&
+      !controlChange &&
+      !creating &&
+      !finishing &&
+      !resolving,
     userInControl: () =>
       controlChange === "handed_off" ||
       binding?.state === "user_control" ||
@@ -413,7 +419,11 @@ function controlEvent(
     return { kind: "returned" };
   if (binding?.state !== "user_control") return undefined;
   const stop = hardStop();
-  if (!stop && !thrown && controlChange === "handed_off")
+  if (
+    (!stop || stop.code === "EGO_MCP_OUTCOME_UNKNOWN") &&
+    !thrown &&
+    controlChange === "handed_off"
+  )
     return { kind: "handed_off" };
   // Native manual_takeover is also used after handOff(). A bare ownership
   // change cannot tell us who initiated the transfer.
@@ -432,8 +442,23 @@ export function taskResult(thrown: boolean) {
   const status = binding && roundSpaceStatus(binding.id);
   const unfinished = creating || finishing || resolving;
   const previous = binding?.state;
-  if (binding && binding.state !== "finished" && binding.state !== "pending") {
-    binding.state = observedState(status?.state, unfinished);
+  const needsReset =
+    !!status?.tabsUnavailable &&
+    previous === "active" &&
+    !thrown &&
+    !unfinished &&
+    !hardStop() &&
+    !controlChange;
+  if (
+    !needsReset &&
+    binding &&
+    binding.state !== "finished" &&
+    binding.state !== "pending"
+  ) {
+    // The native handoff can be acknowledged even when a different
+    // operation (such as resetting the download path) remains unconfirmed.
+    if (controlChange !== "handed_off")
+      binding.state = observedState(status?.state, unfinished);
   }
   const control = controlEvent(previous, thrown);
   // The round-end ownership read may be the first verified handback.
@@ -461,5 +486,11 @@ export function taskResult(thrown: boolean) {
       )?.openerLabel,
     }),
   );
-  return { task: binding ? { ...binding } : null, pages, control, uncertain };
+  return {
+    task: binding ? { ...binding } : null,
+    pages,
+    control,
+    uncertain,
+    needsReset,
+  };
 }

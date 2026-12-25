@@ -4,6 +4,9 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { renderMcpGuide } from "../scripts/render-mcp-guide.mjs";
+import { renderGuide } from "../scripts/render-guide.mjs";
+import { mcpTopics } from "../dist/src/mcp-topics.js";
 
 import { helperContext } from "../dist/src/helpers.js";
 import { setMcpMode } from "../dist/src/mcp-context.js";
@@ -17,6 +20,48 @@ const guide = await readFile(
   new URL("../dist/quick-start.md", import.meta.url),
   "utf8",
 );
+
+test("MCP excerpts follow shared API examples when the CLI wording changes", async () => {
+  const read = (path) => readFile(new URL(path, import.meta.url), "utf8");
+  const cli = renderGuide(await read("../skill-body/SKILL.md"));
+  const sources = await Promise.all([
+    read("../skill-body/mcp.md"),
+    read("../skill-body/js-repl.md"),
+    read("../../../skills/ego-browser/references/clearing-state.md"),
+  ]);
+  const render = (body) => renderMcpGuide(body, ...sources);
+  assert.deepEqual(render(cli), { guide: guide.trimEnd(), topics: mcpTopics });
+  const changed = render(
+    cli
+      .replace("Do not use `waitForTimeout()`", "Avoid `waitForTimeout()`")
+      .replace("Synchronous JavaScript dialogs", "Browser dialogs")
+      .replace("Keep at most five Pages", "Keep up to five Pages")
+      .replace("When the space still holds", "If the space still holds")
+      .replace("Select a dropdown", "Choose a dropdown")
+      .replace("One goal, one space.", "CLI-specific rule."),
+  );
+  assert.match(changed.guide, /Avoid `waitForTimeout\(\)`/);
+  assert.doesNotMatch(changed.guide, /CLI-specific rule/);
+  assert.match(
+    changed.topics["Page.waitForTimeout"],
+    /Avoid `waitForTimeout\(\)`/,
+  );
+  assert.match(changed.topics["Page.selectOption"], /Choose a dropdown/);
+  assert.match(changed.topics["TaskSpace.finish"], /If the space still holds/);
+  assert.match(changed.topics.pages, /Keep up to five Pages/);
+  assert.match(changed.topics.dialogs, /^Browser dialogs/);
+  assert.doesNotMatch(changed.topics.popups, /Browser dialogs/);
+  for (const replacement of [
+    "missing",
+    "`waitForTimeout()`\n\nAlso `waitForTimeout()`",
+  ]) {
+    assert.throws(
+      () => render(cli.replace("`waitForTimeout()`", replacement)),
+      /waitForTimeout/,
+    );
+  }
+});
+
 const hidden =
   /\b(?!createTaskSpace\(|useTaskSpace\(\))\w*TaskSpaces?\(|\b(?:taskSpace|waitForAgentControl|waitForControl|task\.open)\(|\begoRepl\b|ego-browser (?:nodejs|skill)|ego-browser:skill|references\/|\bheredoc\b|last line of output|\b(?:file_upload|file_download|code_poll|code_kill|run_id|device_list)\b/;
 const unavailable = [
@@ -511,7 +556,7 @@ test("bundled SDK applies the policy to handles cached during preload and to ego
     assert.match(target.help("createTaskSpace"),/await createTaskSpace/);
     log.length=0;
     process.emit("ego:script-start",{id:1});
-    __egoMcp.init({version:1,generation:"test",control_dir:${JSON.stringify(dir)}});
+    __egoMcp.init({version:2,generation:"test",control_dir:${JSON.stringify(dir)}});
     const blockedCode = {error_code:"EGO_MCP_HELPER_UNAVAILABLE",message:/help\\("createTaskSpace"\\)/};
     for(const name of ${JSON.stringify(unavailable)}) {
       for(const source of [api,globalThis,ego.helpers,target.ego.helpers]){
@@ -590,6 +635,11 @@ test("MCP transfer and popup samples can be repeated without redeclaring top-lev
   assert.match(guide, /same round.*absolute path.*downloadPath/);
   assert.match(guide, /running.*waiting_for_user.*js_repl\(\{session:/);
   assert.match(help("recovery"), /PREVIOUS_RUN/);
+  assert.match(
+    help("recovery"),
+    /SESSION_RESET.*executed.*withheld.*js_repl_reset/s,
+  );
+  assert.match(help("download"), /default location could not be restored/);
 });
 
 test("MCP first round, recovery and file examples run against their advertised helpers", async (t) => {

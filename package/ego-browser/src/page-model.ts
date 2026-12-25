@@ -2,6 +2,7 @@ import {
   isMcpMode,
   assertMcpOperation,
   checkMcpSpace,
+  canRetryTabRead,
   mcpFinishing,
   mcpHandOff,
   atMcpUserBoundary,
@@ -1068,8 +1069,14 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     }
     await invokeEgo("task.close", () => ego.closeTaskSpace());
   },
-  async cdp(method, params = {}, sessionId, timeoutMs) {
-    const response = await browserCdp(method, params, sessionId, timeoutMs);
+  async cdp(method, params = {}, sessionId, timeoutMs, spaceId?: number) {
+    const response = await browserCdp(
+      method,
+      params,
+      sessionId,
+      timeoutMs,
+      spaceId,
+    );
     return response?.result || {};
   },
   async showAgentMousePosition(x, y) {
@@ -1319,14 +1326,29 @@ class TaskSpace {
         // A slow read must not lead to a browser call or ledger write after
         // the refresh has run out of time, on either branch below.
         signal.throwIfAborted();
+        let tabs: RuntimeTab[];
+        try {
+          tabs = await this.#services.listTabs();
+        } catch (error) {
+          if (!canRetryTabRead()) throw error;
+          signal.throwIfAborted();
+          await checkMcpSpace(this.id);
+          signal.throwIfAborted();
+          try {
+            tabs = await this.#services.listTabs();
+          } catch (retryError) {
+            signal.throwIfAborted();
+            if (!canRetryTabRead()) throw retryError;
+            return { state: "unknown", pages: null, tabsUnavailable: true };
+          }
+        }
+        signal.throwIfAborted();
         if (before && !before.initialized) {
           // Reconciling would set the control baseline and turn tabs opened
           // later into agent Pages. Report the labeled Pages read-only instead.
-          const tabs = await this.#services.listTabs();
-          signal.throwIfAborted();
           return readyRoundStatus(before, tabs);
         }
-        const { ledger, tabs } = await this.#reconcilePages(signal);
+        const { ledger } = await this.#applyInventory(before, tabs, signal);
         return readyRoundStatus(ledger, tabs);
       },
       // Exclusive: reconciling with a tab list read before a parallel
@@ -1961,7 +1983,7 @@ class TaskSpace {
     });
   }
 
-  async #reconcilePages(signal?: AbortSignal): Promise<{
+  async #reconcilePages(): Promise<{
     ledger: PageLedger;
     tabs: RuntimeTab[];
   }> {
@@ -1971,11 +1993,14 @@ class TaskSpace {
       typeof this.#services.ledger.read === "function"
         ? await this.#services.ledger.read(this.id)
         : undefined;
-    // The round-end refresh passes a signal: once it fires, start no further
-    // browser call or ledger write.
-    signal?.throwIfAborted();
-    const tabs = await this.#services.listTabs();
-    signal?.throwIfAborted();
+    return this.#applyInventory(before, await this.#services.listTabs());
+  }
+
+  async #applyInventory(
+    before: PageLedger | undefined,
+    tabs: RuntimeTab[],
+    signal?: AbortSignal,
+  ) {
     const targets = tabs.map((tab) => tab.targetId);
     if (isMcpMode()) {
       targets.sort(
@@ -1987,7 +2012,6 @@ class TaskSpace {
     const ledger = await this.#services.ledger.reconcile(this.id, targets, {
       assignLabels: this.ownership === "agent",
       protectUnattributed: isMcpMode(),
-      ...(atMcpUserBoundary(this.id) ? { afterUserControl: true } : {}),
       blankTargetIds: blankTabIds(tabs),
       signal,
     });
@@ -2242,6 +2266,8 @@ type ArmedDownload = {
 
 type PendingDownload = {
   arm: Promise<ArmedDownload>;
+  check(): void;
+  cleanup?: Promise<void>;
   dispose(reason: Error): Promise<void>;
 };
 
@@ -2377,18 +2403,12 @@ class Page {
       this.#services,
       (operation) =>
         this.#runRawAction((sessionId) => operation(this.#services, sessionId)),
-      (operation) =>
-        this.#runObservedAction((sessionId) =>
-          operation(this.#services, sessionId),
-        ),
+      (operation) => this.#runObservedAction(operation),
     );
     this.mouse = new PageMouse(
       (operation) =>
         this.#runRawAction((sessionId) => operation(this.#services, sessionId)),
-      (operation) =>
-        this.#runObservedAction((sessionId) =>
-          operation(this.#services, sessionId),
-        ),
+      (operation) => this.#runObservedAction(operation),
       () => this.keyboard.modifierMask(),
     );
     if (isMcpMode()) {
@@ -2847,7 +2867,8 @@ class Page {
 
   #waitForDownload(timeoutMs: number): Promise<Download> {
     const waits = this.#waiters;
-    if (waits.download || waits.activeDownload) {
+    const previous = waits.activeDownload?.cleanup;
+    if (waits.download || (waits.activeDownload && !previous)) {
       throw new Error("this Page already has an active download wait");
     }
     // Include Page resolution, the gate queue and session attachment in the
@@ -2873,6 +2894,12 @@ class Page {
       return ms;
     };
     const arm = async () => {
+      // An expired waiter owns only its cleanup. Reserve this wait now,
+      // but spend its own budget before arming or entering the gate.
+      if (previous) {
+        await previous;
+        remaining();
+      }
       const page = await this.#resolve();
       remaining();
       return this.#services.gate.withPage(
@@ -2891,13 +2918,14 @@ class Page {
       );
     };
     const pending: PendingDownload = {
+      check: remaining,
       arm: Promise.race([arm(), stopped.promise]).finally(() => {
         clearTimeout(timer);
         unregister();
       }),
       dispose(reason) {
         cancelArm(reason);
-        return interception?.dispose(reason) ?? Promise.resolve();
+        return interception?.dispose(reason) ?? previous ?? Promise.resolve();
       },
     };
     waits.download = pending;
@@ -2915,7 +2943,11 @@ class Page {
         track(artifact.finished);
         return new Download(this, artifact);
       } catch (error) {
-        if (interception) track(interception.dispose(asError(error)));
+        const cleanup = pending.dispose(asError(error));
+        if (interception) {
+          pending.cleanup = cleanup;
+          track(cleanup);
+        }
         throw error;
       } finally {
         if (waits.download === pending) waits.download = undefined;
@@ -3680,6 +3712,7 @@ class Page {
       timeout?: number;
     } = {},
   ): Promise<PageActionReceipt> {
+    const download = this.#waiters.download;
     const page = await this.#resolve();
     const selectors = Array.isArray(selector) ? selector : [selector];
     const timeoutMs = options.timeout ?? DEFAULT_PAGE_ACTION_TIMEOUT_MS;
@@ -3705,8 +3738,9 @@ class Page {
               iframeSessions,
               recheckRow ? { ...services, recheckRow } : services,
             ),
+          download,
         ),
-      { guardFileChooser: options.guardFileChooser },
+      { guardFileChooser: options.guardFileChooser, download },
     );
     return receipt;
   }
@@ -3828,16 +3862,24 @@ class Page {
    * which carry the action deadline into the driver's scroll loops.
    */
   #inputTrackingServices(
-    deadline: number,
-    onInput: (method: string) => void,
+    download?: PendingDownload,
+    deadline?: number,
+    onInput?: (method: string) => void,
   ): PageModelServices {
     const services = this.#services;
     return {
       ...services,
       actionDeadline: deadline,
       cdp(method, params, sessionId, timeoutMs) {
+        // Resolution and hover can outlive the original download wait.
+        // Never start a late click. A dispatched press still needs its release.
+        if (
+          method === "Input.dispatchMouseEvent" &&
+          params?.type === "mousePressed"
+        )
+          download?.check();
         if (method.startsWith("Input.") || method === "DOM.setFileInputFiles")
-          onInput(method);
+          onInput?.(method);
         return services.cdp(method, params, sessionId, timeoutMs);
       },
     };
@@ -3859,15 +3901,20 @@ class Page {
       prepared: Prepared,
       services: PageModelServices,
     ) => Promise<Result>,
+    download?: PendingDownload,
   ): Promise<Result> {
     const startedAt = this.#services.now();
     const deadline = startedAt + timeoutMs;
     let lastBlocker: Error | undefined;
     while (true) {
       let inputDispatched: string | undefined;
-      const services = this.#inputTrackingServices(deadline, (method) => {
-        inputDispatched = method;
-      });
+      const services = this.#inputTrackingServices(
+        download,
+        deadline,
+        (method) => {
+          inputDispatched = method;
+        },
+      );
       try {
         const prepared = await prepare(deadline - this.#services.now());
         return await perform(prepared, services);
@@ -3940,12 +3987,21 @@ class Page {
   }
 
   async #runObservedAction(
-    operation: (sessionId: string) => Promise<void>,
+    operation: (
+      services: PageModelServices,
+      sessionId: string,
+    ) => Promise<void>,
   ): Promise<PageActionReceipt> {
+    const download = this.#waiters.download;
     const page = await this.#resolve();
-    const { receipt } = await this.#runActionBoundary(page, operation, {
-      guardFileChooser: true,
-    });
+    const services = download
+      ? this.#inputTrackingServices(download)
+      : this.#services;
+    const { receipt } = await this.#runActionBoundary(
+      page,
+      (sessionId) => operation(services, sessionId),
+      { guardFileChooser: true, download },
+    );
     return receipt;
   }
 
@@ -3998,13 +4054,15 @@ class Page {
       // the ordering round trip to see a popup created by the input itself.
       inputAction = true,
       sessionTimeoutMs,
+      download,
     }: {
       guardFileChooser?: boolean;
       inputAction?: boolean;
       sessionTimeoutMs?: number;
+      download?: PendingDownload;
     } = {},
   ): Promise<{ value: T; receipt: PageActionReceipt }> {
-    const explicitDownload = this.#waiters.download;
+    const explicitDownload = inputAction ? download : this.#waiters.download;
     const armedDownload = explicitDownload
       ? await explicitDownload.arm
       : undefined;
@@ -4023,6 +4081,7 @@ class Page {
     return this.#withPage(
       page,
       async ({ sessionId }) => {
+        explicitDownload?.check();
         await this.#activate(page.targetId);
         await armedDownload?.interception.ready(sessionId);
         const fileChooserGuard =
@@ -4041,6 +4100,7 @@ class Page {
           let actionError: unknown;
           let value: T | undefined;
           try {
+            explicitDownload?.check();
             value = await operation(sessionId);
           } catch (error) {
             actionError = error;

@@ -25,10 +25,23 @@ function edit(text, from, to) {
   return result.trim();
 }
 
-function paragraph(text, start) {
-  const found = text.split("\n\n").find((part) => part.startsWith(start));
-  if (!found) throw new Error(`Missing guide paragraph: ${start}`);
-  return found;
+// Select by API or section link, not the wording around it. A missing or
+// ambiguous anchor must fail the build instead of copying a nearby CLI rule.
+function excerpt(text, anchor, separator = "\n\n") {
+  const matches = text
+    .split(separator)
+    .filter((block) => block.includes(anchor));
+  if (matches.length !== 1)
+    throw new Error(
+      `Expected one guide passage for ${anchor}, found ${matches.length}`,
+    );
+  const [body] = matches;
+  const start = text.indexOf(body);
+  return {
+    body,
+    before: text.slice(0, start).trimEnd(),
+    from: text.slice(start),
+  };
 }
 
 const join = (...parts) => parts.join("\n\n");
@@ -37,7 +50,7 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
   const cli = sections(guide.replace(/^\[ego-browser:skill\].*$/gm, ""));
   const mcp = sections(supplements);
   const pointer = cli("Screenshots, mouse, and keyboard");
-  const dialogs = cli("Popups and dialogs");
+  const dialogs = excerpt(cli("Popups and dialogs"), "`receipt.dialog`");
   const events = mcp("events");
   const waiting = edit(
     cli("Waiting for the result"),
@@ -45,30 +58,40 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
     '`help("recovery")`',
   );
   // Share individual paragraphs between first use and named method help.
-  const navigation = paragraph(waiting, "`goto()`");
-  const condition = paragraph(waiting, "Do not use `waitForTimeout()`");
-  const scroll = paragraph(waiting, "`click()`, `fill()`");
+  const navigation = excerpt(waiting, "`goto()`").body;
+  const condition = excerpt(waiting, "`waitForTimeout()`").body;
+  const scroll = excerpt(waiting, "`dragAndDrop()`").body;
   const selectors = cli("Choosing elements from a snapshot");
   const retry = cli("An action did not produce the expected result");
-  const pages = edit(
+  // The Page limit and the CDP cross-reference share paragraphs with
+  // CLI-only or common instructions. Select their individual sentences.
+  const sentence = /(?<=\.)\s+/;
+  const pages = excerpt(
     cli("Using several Pages"),
-    /^[\s\S]*?(?=Keep at most five Pages)/,
-    "",
+    "`await page.close()`",
+    sentence,
+  ).from;
+  const cdp = edit(
+    excerpt(cli("Using CDP"), '"CDP parameters and console events"', sentence)
+      .before,
+    '"Browser permission requests"',
+    '`help("permissions")`',
   );
-  // The CLI limits a goal to one space. MCP binds one space per session.
-  const rules = edit(
-    edit(cli("Rules"), /- \*\*Every time a goal[\s\S]*/, ""),
-    /^- \*\*One goal, one space\.\*\*.*\n/m,
-    "",
-  )
-    .replace("listed in this guide", "listed by `help()`")
-    .replace(
+  // Opt in to shared rules only. A CLI-only rule can move without becoming
+  // part of the persistent session's quick start.
+  const rule = (anchor) => excerpt(cli("Rules"), anchor, "\n").body;
+  const rules = [
+    edit(rule("`locator()`"), "listed in this guide", "listed by `help()`"),
+    edit(
+      rule('"When the user must act"'),
       'hand off control (see "When the user must act")',
       'explain what to do before handing off control (see `help("handoff")`)',
-    );
+    ),
+    rule("`(user)`"),
+  ].join("\n");
   const passages = {
     rules,
-    scope: paragraph(selectors, "`page.snapshot()` covers"),
+    scope: excerpt(selectors, "`page.snapshot()`").body,
     scroll,
     navigation,
     condition,
@@ -83,20 +106,16 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
       return passages[key];
     },
   );
-  const mouse = join(
-    mcp("mouse"),
-    edit(pointer, /^[\s\S]*?(?=```js\nawait page\.mouse\.click)/, ""),
+  const mouse = join(mcp("mouse"), excerpt(pointer, "page.mouse.click(").from);
+  const permission = join(
+    "Example for an approved geolocation denial on this origin:",
+    excerpt(cli("Browser permission requests"), '"Browser.setPermission"').body,
   );
-  const permission = edit(
-    cli("Browser permission requests"),
-    /^[\s\S]*?(?=```js)/,
-    "Example for an approved geolocation denial on this origin:\n\n",
+  const upload = edit(
+    cli("Uploading files"),
+    /"\/absolute\/path\/report\.pdf"/g,
+    "report",
   );
-  const cdp = edit(
-    cli("Using CDP"),
-    /For parameters and debugging notes,[\s\S]*/,
-    "",
-  ).replace('"Browser permission requests"', '`help("permissions")`');
   const shared = {
     createTaskSpace: mcp("createTaskSpace"),
     profiles: mcp("profiles"),
@@ -106,11 +125,11 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
     "Page.waitForURL": condition,
     "Page.waitForSelector": condition,
     "Page.waitForTimeout": condition,
-    "Page.waitForFunction": paragraph(waiting, "`waitForFunction()` takes"),
+    "Page.waitForFunction": excerpt(waiting, "page.waitForFunction(").body,
     "Page.hover": scroll,
     "Page.fill": scroll,
     "Page.dragAndDrop": scroll,
-    "Page.selectOption": paragraph(waiting, "Select a dropdown"),
+    "Page.selectOption": excerpt(waiting, "page.selectOption(").body,
     mouse,
     keyboard: mcp("keyboard"),
     "Page.click": mcp("Page.click"),
@@ -119,33 +138,19 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
       mcp("pages"),
       pages,
       cli("Easily confused APIs and options"),
-      edit(
-        cli("The last line of script output"),
-        /^[\s\S]*?(?=`\(user\)` marks)/,
-        "",
-      ),
+      excerpt(cli("The last line of script output"), "`(user)`").body,
     ),
     handoff: join(mcp("handoff"), mcp("check handback")),
     "TaskSpace.finish": join(
       mcp("TaskSpace.finish"),
-      edit(
-        cli("Finishing when done"),
-        /^[\s\S]*?(?=When the space still holds)/,
-        "",
-      ),
+      excerpt(cli("Finishing when done"), "`finish({ keep: [] })`").body,
     ),
-    popups: join(
-      events,
-      edit(dialogs, /Synchronous JavaScript dialogs[\s\S]*/, ""),
-    ),
-    dialogs: edit(dialogs, /^[\s\S]*?(?=Synchronous JavaScript dialogs)/, ""),
+    popups: join(events, dialogs.before),
+    dialogs: dialogs.from,
     upload: join(
       mcp("upload"),
       edit(
-        cli("Uploading files"),
-        /"\/absolute\/path\/report.pdf"/g,
-        "report",
-      ).replace(
+        upload,
         "handle it with the dialog methods above",
         'see `help("dialogs")` before continuing',
       ),
@@ -172,10 +177,7 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
     ),
     "clearing-state": join(
       edit(
-        clearing,
-        /## Profile-wide clears need user approval[\s\S]*/,
-        "",
-      ).replace(
+        excerpt(clearing, "## Profile-wide clears need user approval").before,
         "Read this file before clearing any cookie, cache, or storage. ",
         "",
       ),

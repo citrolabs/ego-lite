@@ -1,5 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
+  clearReceipts,
+  confirmCommand,
+  confirmSendFailure,
+  trackCommand,
+} from "./round-commands.js";
+import {
   isMcpMode,
   markMcpCleanupFailure,
   mcpLostControl,
@@ -93,56 +99,8 @@ const readOnlyProbes = new Set([
   "Target.getTargets",
   "Target.getTargetInfo",
 ]);
-const unconfirmed = new Map<number, "command" | "release" | "probe">();
-let releaseFailed = false;
-let ambiguousSends = false;
-let onDrained: (() => void) | undefined;
-
 export function clearRoundCommands(): void {
-  // Shared probes still waiting for an answer can outlive this round. If
-  // a caller has already abandoned one, don't retain its id indefinitely
-  // or attribute a later id-less send failure to another command.
-  for (const [id, kind] of unconfirmed) {
-    if (kind === "probe" && pending.has(id)) continue;
-    if (kind === "probe") ambiguousSends = true;
-    unconfirmed.delete(id);
-  }
-  releaseFailed = false;
-  onDrained = undefined;
-}
-
-function waitingForCommand(): boolean {
-  for (const kind of unconfirmed.values()) {
-    if (kind !== "probe") return true;
-  }
-  return false;
-}
-
-export function roundCommandsConfirmed(): boolean {
-  return !waitingForCommand() && !releaseFailed;
-}
-
-function confirmCommand(id: number, failed: boolean): void {
-  const command = unconfirmed.get(id);
-  if (!command) return;
-  if (failed && command === "release") releaseFailed = true;
-  unconfirmed.delete(id);
-  if (onDrained && !waitingForCommand()) onDrained();
-}
-
-export async function drainRoundCommands(budget: number): Promise<boolean> {
-  if (waitingForCommand() && budget > 0) {
-    await new Promise<void>((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        if (onDrained === finish) onDrained = undefined;
-        resolve();
-      };
-      const timer = setTimeout(finish, budget);
-      onDrained = finish;
-    });
-  }
-  return roundCommandsConfirmed();
+  clearReceipts(pending);
 }
 
 const browserEvents = [];
@@ -963,6 +921,7 @@ function rawCdp(
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
   sharedSetup = false,
+  spaceId?: number,
 ) {
   try {
     if (!isAllowedAfterCancel(method, params)) {
@@ -1030,7 +989,7 @@ function rawCdp(
     try {
       const released = isMcpMode() && trackHeldInput(method, params, sessionId);
       if (isMcpMode())
-        unconfirmed.set(
+        trackCommand(
           id,
           released
             ? "release"
@@ -1038,12 +997,15 @@ function rawCdp(
               ? "probe"
               : "command",
         );
-      runtime.sendCDPMessage(payload);
+      // Download cleanup can outlive its gate lease. Authorize it against
+      // the space that armed the Page, without changing the current space.
+      if (spaceId === undefined) runtime.sendCDPMessage(payload);
+      else runtime.sendCDPMessage(spaceId, payload);
       // A release can submit a form. Once dispatched, only its original
       // receipt can settle it. Never send a cleanup release on timeout.
       if (released) released();
     } catch (error) {
-      unconfirmed.delete(id);
+      confirmCommand(id, false);
       clearTimeout(timer);
       cancelSignal?.removeEventListener("abort", onCancel);
       pending.delete(id);
@@ -1057,6 +1019,7 @@ export async function browserCdp(
   params: any = {},
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
+  spaceId?: number,
 ) {
   if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
   // Once a cancelled plugin's held input was released by its cleanup, its own
@@ -1068,7 +1031,7 @@ export async function browserCdp(
     // cancelled operation's finally block must not release it a second time.
     if (isMcpMode() && releaseKey(method, params, sessionId)) return {};
   }
-  return sendBrowserCdp(method, params, sessionId, timeoutMs);
+  return sendBrowserCdp(method, params, sessionId, timeoutMs, spaceId);
 }
 
 async function sendBrowserCdp(
@@ -1076,6 +1039,7 @@ async function sendBrowserCdp(
   params: any = {},
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
+  spaceId?: number,
 ) {
   // Test mock: cdpOverride bypasses everything including session injection.
   // Include the effective timeout so tests can verify timing contracts without
@@ -1116,7 +1080,14 @@ async function sendBrowserCdp(
       : undefined;
   const previousDialog = handling?.pendingDialog;
   try {
-    const response = await rawCdp(method, params, effective, timeoutMs);
+    const response = await rawCdp(
+      method,
+      params,
+      effective,
+      timeoutMs,
+      false,
+      spaceId,
+    );
     if (isMcpMode() && handling && handling.pendingDialog === previousDialog)
       handling.pendingDialog = null;
     recordCommandState(method, params, effective, response);
@@ -1139,7 +1110,14 @@ async function sendBrowserCdp(
       // cleanup would try to release it on the dead one.
       forgetHeldPress(method, params, effective);
       const releasedFresh = trackHeldInput(method, params, fresh);
-      const response = await rawCdp(method, params, fresh, timeoutMs);
+      const response = await rawCdp(
+        method,
+        params,
+        fresh,
+        timeoutMs,
+        false,
+        spaceId,
+      );
       recordCommandState(method, params, fresh, response);
       released?.();
       releasedFresh?.();
@@ -2159,8 +2137,7 @@ function handleSendError(message, error_code) {
   if (error_code === "EGO_TASK_SPACE_USER_IN_CONTROL") mcpLostControl();
   // NodeCdpBridge refuses a send before forwarding it. It supplies no id,
   // so only a single outstanding wire command can be identified safely.
-  if (isMcpMode() && !ambiguousSends && unconfirmed.size === 1)
-    confirmCommand(unconfirmed.keys().next().value, true);
+  if (isMcpMode()) confirmSendFailure();
   if (pending.size === 0) return;
 
   if (error_code !== "EGO_TASK_SPACE_USER_IN_CONTROL") {

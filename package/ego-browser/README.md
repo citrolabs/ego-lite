@@ -83,8 +83,9 @@ The MCP SDK requires an unused destination for downloads, fetch saves and
 screenshots. It uses an exclusive temporary file and a same-directory hard
 link. Unsupported destinations fail without overwriting existing files. A
 failed save cannot undo a website request. Check its stage before proceeding.
-The matching server and SDK use `managed_files_v4` to verify managed
-directories, imported bytes and save receipts. A save can reach disk without
+The matching server and SDK check internal protocol version 2 before running
+a script. The server verifies each managed file using the version in its
+save receipt. External originals have no managed version. A save can reach disk without
 a file reference. Only a returned `file` can be used with `files.read` or
 `files.export`. If the save is unconfirmed, inspect the destination first.
 `cleanup_failed=true` refers to temporary cleanup. `DEVICE_STORAGE_UNAVAILABLE`
@@ -96,7 +97,9 @@ repeat a dispatched selection after a lost reply. Keep the file unchanged
 until the site has read it. Check the site's records if the result is unclear.
 
 Await any downloads you need before finishing or handing off. Both operations
-stop outstanding download waits before relinquishing control. Unexpected
+stop outstanding download waits before relinquishing control. Once a wait
+times out, a new wait on that page can start after cleanup. A warning means
+the SDK could not confirm the default download location was restored. Unexpected
 takeover or another process using the same browser profile can still change
 where the next download lands. Check its actual location before proceeding.
 
@@ -109,7 +112,10 @@ Treat pages of unknown ownership as user pages. Close them
 only on explicit request.
 
 The SDK shares the script budget across waits and cleanup. After a verified
-timeout, inspect the page before continuing. Stop on `outcome_unknown` to
+timeout, inspect the page before continuing. If only the final tab read fails
+twice in an existing task and all actions and cleanup are confirmed, the server
+returns `SESSION_RESET` with `executed=true`. Call `js_repl_reset({session})`
+and check the original task before proceeding. Stop on `outcome_unknown` to
 avoid repeating actions that may already have taken effect.
 
 ## Skill workspace

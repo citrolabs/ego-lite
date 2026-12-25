@@ -17,7 +17,6 @@ import {
   prepareFetchSave,
   reserveScreenshot,
   resetRoundFiles,
-  roundArtifacts,
   roundFileSaves,
   saveDownload,
 } from "../dist/src/mcp-artifacts.js";
@@ -51,6 +50,8 @@ function fixture(t) {
       max_space_files: 32,
       used_files: 0,
       used_bytes: 0,
+      capture_files_left: 24,
+      capture_bytes_left: 768,
     },
   };
   setMcpMode(true);
@@ -106,14 +107,23 @@ test("fetch and screenshot response bytes never enter a substituted directory", 
     assert.deepEqual(fs.readdirSync(path), []);
     assert.deepEqual(fs.readdirSync(path + "-approved"), []);
   }
-  assert.deepEqual(roundArtifacts(), []);
   assert.deepEqual(
-    roundFileSaves().map((s) => [s.stage, s.saved, s.sha256]),
+    roundFileSaves().map((s) => [s.stage, s.saved, s.artifact]),
     [
       ["response_received", false, undefined],
       ["captured", false, undefined],
     ],
   );
+});
+
+test("a missing private capture allowance cannot spend the download reserve", (t) => {
+  const files = fixture(t);
+  delete files.file_limits.capture_files_left;
+  delete files.file_limits.capture_bytes_left;
+  assert.throws(() => reserveScreenshot("p1", undefined), {
+    code: "FILE_SAVE_FAILED",
+  });
+  assert.deepEqual(fs.readdirSync(files.screenshot_dir), []);
 });
 
 test("a full write budget leaves existing uploads readable", async (t) => {
@@ -175,7 +185,7 @@ test("unmeasurable storage rejects managed writes before dispatch but permits re
   );
   assert.deepEqual(fs.readdirSync(files.download_dir), []);
   assert.deepEqual(fs.readdirSync(files.screenshot_dir), []);
-  assert.deepEqual(roundArtifacts(), []);
+  assert.ok(roundFileSaves().every((fact) => !fact.artifact));
 });
 
 test("directory substitution before a fetch fails before dispatch", (t) => {
@@ -321,7 +331,9 @@ test("temporary cleanup protects a displaced name and queues no asynchronous unl
   assert.equal(fs.readFileSync(replaced, "utf8"), "unrelated");
   assert.equal(fs.readFileSync(replaced + "-moved", "utf8"), "second");
   assert.deepEqual(
-    roundArtifacts().map((a) => a.name),
+    roundFileSaves()
+      .filter((f) => f.artifact)
+      .map((f) => f.name),
     ["first"],
   );
 });
@@ -346,7 +358,6 @@ test("a directory moved after link leaves the destination unconfirmed even if cl
     fs.readFileSync(join(download_dir + "-approved", "order"), "utf8"),
     "reply",
   );
-  assert.deepEqual(roundArtifacts(), []);
   assert.deepEqual(roundFileSaves(), [
     {
       operation: "fetch",
@@ -380,18 +391,12 @@ test("a verified single-link destination is recorded separately from uncertain t
   assert.equal(fact.cleanup_failed, true);
   assert.equal(fact.saved, true);
   assert.equal(fact.code, undefined);
-  assert.equal(fact.size_bytes, 5);
-  assert.match(fact.sha256, /^[a-f0-9]{64}$/);
-  assert.deepEqual(roundArtifacts(), [
-    {
-      kind: "download",
-      source: "downloads",
-      run_id: files.run_id,
-      name: "order",
-      sha256: fact.sha256,
-      size_bytes: 5,
-    },
-  ]);
+  assert.equal(fact.name, "order");
+  assert.deepEqual(fact.artifact, {
+    run_id: files.run_id,
+    sha256: createHash("sha256").update("reply").digest("hex"),
+    size_bytes: 5,
+  });
   assert.throws(() => prepareFetchSave(join(files.download_dir, "next")), {
     code: "FILE_SAVE_FAILED",
   });
@@ -412,7 +417,6 @@ test("a late link never inserts an explicit save into a later round", async (t) 
   const path = mcpFileHelpers.downloadPath("explicit.png");
   await reserveScreenshot("p1", path).record(Buffer.from("saved"));
   assert.equal(fs.readFileSync(path, "utf8"), "saved");
-  assert.deepEqual(roundArtifacts(), []);
   assert.deepEqual(roundFileSaves(), []);
 });
 
@@ -439,7 +443,7 @@ test("an external alias changed after publication cannot confirm the requested d
   );
   assert.equal(fs.existsSync(out), false);
   assert.equal(fs.readFileSync(join(dir, "requested.png"), "utf8"), "explicit");
-  assert.deepEqual(roundArtifacts(), []);
+  assert.equal(roundFileSaves()[0].artifact, undefined);
   assert.equal(roundFileSaves()[0].saved, null);
   assert.equal(roundFileSaves()[0].cleanup_failed, undefined);
 });
@@ -454,7 +458,14 @@ test("an external screenshot can use a directory alias outside managed storage",
     Buffer.from("explicit"),
   );
   assert.equal(fs.readFileSync(join(dir, "requested.png"), "utf8"), "explicit");
-  assert.deepEqual(roundArtifacts(), []);
+  assert.deepEqual(roundFileSaves(), [
+    {
+      operation: "screenshot",
+      target: "external",
+      stage: "captured",
+      saved: true,
+    },
+  ]);
 });
 
 for (const phase of ["open", "publish"]) {
@@ -483,7 +494,7 @@ for (const phase of ["open", "publish"]) {
       code: "FILE_SAVE_UNCONFIRMED",
       saved: false,
     });
-    assert.deepEqual(roundArtifacts(), []);
+    assert.equal(roundFileSaves()[0].artifact, undefined);
     assert.equal(fs.existsSync(target), false);
     const [temp] = fs.readdirSync(download_dir);
     assert.equal(
@@ -518,10 +529,9 @@ test("failed branches collect only unpublished private captures and their receip
   syncBuiltinESMExports();
   await pending.record(Buffer.from("unpublished"));
   await closeRoundWrites();
-  const manifest = roundArtifacts();
-  assert.equal(manifest.length, 2);
+  assert.equal(roundFileSaves().at(-1).artifact, undefined);
   assert.equal(fs.existsSync(pending.path), true);
-  await discardPrivateCaptures(Date.now() + 1000, manifest);
+  await discardPrivateCaptures(Date.now() + 1000, false);
   assert.deepEqual(fs.readdirSync(files.screenshot_dir), [
     basename(first.path),
   ]);
@@ -529,14 +539,17 @@ test("failed branches collect only unpublished private captures and their receip
   assert.equal(fs.readFileSync(external, "utf8"), "external");
   const facts = roundFileSaves();
   assert.equal(facts.length, 3);
-  for (const item of manifest) {
-    const saved = facts.find((s) => s.name === item.name);
-    assert.equal(saved.sha256, item.sha256);
-    assert.equal(saved.size_bytes, item.size_bytes);
-  }
+  for (const [index, data] of ["first", "explicit"].entries())
+    assert.deepEqual(facts[index].artifact, {
+      run_id: files.run_id,
+      sha256: createHash("sha256").update(data).digest("hex"),
+      size_bytes: data.length,
+      sequence: index + 1,
+      page: "p1",
+      emit: false,
+    });
   assert.equal(facts[2].target, "external");
-  assert.equal(facts[2].sha256, undefined);
-  assert.equal(facts[2].size_bytes, undefined);
+  assert.equal(facts[2].artifact, undefined);
 });
 
 test("private cleanup protects a same-byte replacement made during the digest read", async (t) => {
@@ -554,7 +567,7 @@ test("private cleanup protects a same-byte replacement made during the digest re
     return stream;
   });
   syncBuiltinESMExports();
-  await discardPrivateCaptures(Date.now() + 1000, []);
+  await discardPrivateCaptures(Date.now() + 1000, true);
   assert.equal(fs.readFileSync(capture.path, "utf8"), "private");
   assert.equal(fs.readFileSync(capture.path + ".original", "utf8"), "private");
 });

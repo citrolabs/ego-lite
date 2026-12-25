@@ -2,7 +2,7 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { inspect } from "node:util";
+import { reportDetachedTerminalErrors } from "./terminal-errors.js";
 
 import { appendPageMethodHint } from "./page-method-hint.js";
 import { isMcpMode } from "./mcp-context.js";
@@ -21,7 +21,6 @@ import {
   bufferOutput,
   createRoundConsole,
   installLifecycleFlush,
-  flushSink,
   hardStop,
   resetSink,
 } from "./output-sink.js";
@@ -187,14 +186,17 @@ export function installEgoSdk(
   return target;
 }
 
+// process.exit() skips asynchronous cleanup. Mark any unconfirmed download
+// reset before either CLI path flushes its final diagnostics.
+process.prependOnceListener("exit", disposeDownloadArtifacts);
+
 if (isDirectCli()) {
+  installLifecycleFlush(process.stdout, process, process.stderr);
   try {
     process.exitCode = await runMain();
   } catch (error) {
     console.error(error?.stack || error?.message || String(error));
     process.exitCode = 1;
-  } finally {
-    await drainDownloadArtifacts();
   }
 } else {
   installEgoSdk();
@@ -218,53 +220,6 @@ if (isDirectCli()) {
       reportDetachedTerminalErrors();
     });
   }
-  // Ordinary heredocs may exit without disposeEgoSdk(). Final cleanup is
-  // synchronous and idempotent, which `exit` requires.
-  process.once("exit", disposeDownloadArtifacts);
-}
-
-// The embedded host treats displayPrompt() as evaluation completion. Use
-// its Node auxiliary callback for detached failures in the interactive REPL
-// only. A timer throwing during an await must not advance queued input.
-function reportDetachedTerminalErrors() {
-  const terminal = process.getBuiltinModule("node:repl");
-  if (
-    !("repl" in terminal) ||
-    !(terminal.repl instanceof terminal.REPLServer) ||
-    terminal.repl.context !== globalThis ||
-    !("addUncaughtExceptionCaptureCallback" in process) ||
-    typeof process.addUncaughtExceptionCaptureCallback !== "function"
-  )
-    return;
-  const server = terminal.repl;
-  process.addUncaughtExceptionCaptureCallback((reason: unknown) => {
-    // Only surface the owned stop message, once, without redrawing the prompt.
-    if (hardStop()) {
-      flushSink(process.stdout, false, process.stderr);
-      return true;
-    }
-    if (
-      "lastError" in server &&
-      "underscoreErrAssigned" in server &&
-      !server.underscoreErrAssigned
-    )
-      Reflect.set(server, "lastError", reason);
-    // Like the standalone REPL, let registered listeners own the error.
-    // Redrawing its prompt here would prematurely advance the host queue.
-    const display = () =>
-      process.stdout.write(
-        "Uncaught " + inspect(reason, { customInspect: false }) + "\n",
-      );
-    if (process.listenerCount("uncaughtException")) {
-      process.nextTick(() => {
-        if (!hardStop() && !process.emit("uncaughtException", reason as Error))
-          display();
-      });
-    } else {
-      display();
-    }
-    return true;
-  });
 }
 
 function createCliLog() {

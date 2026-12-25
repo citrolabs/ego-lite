@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 test("disposeEgoSdk releases native callbacks and rejects pending CDP work", () => {
   const sdkUrl = new URL("../dist/src/index.js", import.meta.url).href;
@@ -180,6 +181,68 @@ test("the embedded SDK removes owned download files when the process exits witho
     rmSync(outputDir, { recursive: true, force: true });
   }
 });
+
+for (const mode of [
+  "embedded exit",
+  "direct exit",
+  "restored",
+  "refused",
+  "thrown",
+]) {
+  test(`CLI flushes the download warning once when cleanup is unconfirmed (${mode})`, (t) => {
+    const root = mkdtempSync(join(tmpdir(), "ego-sdk-exit-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const modules = new URL("../dist/src/", import.meta.url);
+    const entry = new URL("index.js", modules);
+    const embedded = mode === "embedded exit";
+    const forced = mode.endsWith("exit");
+    const script = `
+      ${embedded ? `await import(${JSON.stringify(entry.href)});` : ""}
+      const { preparePageDownload } = await import(${JSON.stringify(new URL("driver/downloads.js", modules).href)});
+      const { markHardStop } = await import(${JSON.stringify(new URL("output-sink.js", modules).href)});
+      const downloadWait = preparePageDownload({
+        async verifyOwner() {},
+        async cdp(_method, { behavior }) {
+          if (behavior !== "default") return;
+          await new Promise(setImmediate);
+          process.stderr.write("reset attempted\\n");
+          if (${mode !== "restored"}) throw new Error("reset refused");
+        },
+        subscribePageEvents() { return () => {}; },
+      }, "exit", { timeoutMs: 10000 });
+      await downloadWait.ready("session");
+      console.log("script output");
+      if (${forced}) {
+        markHardStop("user control", "EGO_TASK_SPACE_USER_IN_CONTROL");
+        process.exit(0);
+      }
+      if (${mode === "thrown"}) throw new Error("original error");
+    `;
+    const result = spawnSync(
+      process.execPath,
+      embedded ? ["--input-type=module"] : [fileURLToPath(entry)],
+      {
+        input: script,
+        encoding: "utf8",
+        timeout: 5000,
+        env: {
+          ...process.env,
+          EGO_BROWSER_STATE_DIR: root,
+          EGO_BROWSER_PLUGIN_AUTO_UPDATE: "0",
+        },
+      },
+    );
+    assert.equal(result.status, mode === "thrown" ? 1 : 0, result.stderr);
+    assert.equal(result.stdout, forced ? "" : "script output\n");
+    assert.equal(result.stderr.includes("reset attempted"), !forced);
+    if (mode === "thrown") assert.match(result.stderr, /original error/);
+    assert.equal(
+      result.stderr.match(/next download may go to the wrong folder/g)
+        ?.length ?? 0,
+      mode === "restored" ? 0 : 1,
+    );
+  });
+}
 
 test("the embedded SDK provides require() alongside top-level await", () => {
   const sdkUrl = new URL("../dist/src/index.js", import.meta.url).href;

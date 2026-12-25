@@ -40,7 +40,7 @@ async function embedded(scenario, modules, option) {
   const { createHash } = await import("node:crypto");
   const root = process.env.EGO_BROWSER_STATE_DIR;
   const dir = (name) => fs.mkdirSync(join(root, name), { recursive: true });
-  const opts = { version: 1, generation: "g_test" };
+  const opts = { version: 2, generation: "g_test" };
   const paths = {
     upload_dir: dir("upload"),
     download_dir: dir("download"),
@@ -111,8 +111,10 @@ async function embedded(scenario, modules, option) {
       spaces.at(-1).ownership = "user";
       return {};
     },
-    sendCDPMessage(payload) {
+    sendCDPMessage(...args) {
+      const payload = args.pop();
       const { id, method, params, sessionId } = JSON.parse(payload);
+      if (args.length) assert.deepEqual(args, [12]);
       calls.push([method, params, sessionId]);
       let result = {};
       if (method === "Target.attachToTarget") {
@@ -209,6 +211,8 @@ async function embedded(scenario, modules, option) {
         directory_ids,
         file_limits: {
           max_artifacts: 128,
+          capture_files_left: 384,
+          capture_bytes_left: 1024 ** 3,
           max_file_bytes: 1024 ** 3,
           max_space_bytes: 1024 ** 3,
           max_space_files: 512,
@@ -235,7 +239,16 @@ async function embedded(scenario, modules, option) {
         current === 1 ? "init" : current === 2 ? "probe" : current + ".ended",
       );
       if (result.task) task = result.task;
-      return { out, err, error, ...result };
+      // Test view of published files. The raw wire record has one list of saves.
+      const files = result.file_saves
+        ?.filter((save) => save.artifact)
+        .map(({ artifact, name, operation, target }) => ({
+          ...artifact,
+          name,
+          source: target,
+          kind: operation === "fetch" ? "download" : operation,
+        }));
+      return { out, err, error, ...result, files };
     } finally {
       process.stdout.write = stdout;
       process.stderr.write = stderr;
@@ -247,24 +260,13 @@ async function embedded(scenario, modules, option) {
         JSON.stringify({ ...opts, control_dir }) +
         ")",
     );
-    const probe = await run("void __egoMcp.probe({version:1,generation})");
+    const probe = await run("void __egoMcp.probe({version:2,generation})");
     assert.equal(init.phase, "init");
     assert.equal(probe.phase, "probe");
     assert.equal(init.browser_instance, probe.browser_instance);
-    assert.deepEqual(probe.capabilities, [
-      "session",
-      "events",
-      "reset",
-      "session_task_api",
-      "files",
-      "screenshot_emit",
-      "round_cancel",
-      "round_deadline",
-      "managed_file_limits",
-      "managed_file_paths",
-      "managed_files_v4",
-      "control_wait",
-    ]);
+    assert.equal(init.version, 2);
+    assert.equal(probe.version, __egoMcp.version);
+    assert.ok(!("capabilities" in probe));
     assert.equal(init.out + probe.out, "");
     await scenario(
       {
@@ -372,7 +374,7 @@ for (const replies of [true, false]) {
         );
       } else {
         assert.equal(interrupted.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
-        assert.deepEqual(interrupted.artifacts, []);
+        assert.deepEqual(interrupted.files, []);
       }
     };
     check(scenario, replies);
@@ -459,7 +461,7 @@ test("host cancellation still waits for a command that timed out locally", () =>
       "EGO_MCP_OUTCOME_UNKNOWN",
       interrupted.error.message,
     );
-    assert.deepEqual(interrupted.artifacts, []);
+    assert.deepEqual(interrupted.files, []);
   }));
 
 test("a failed directory preflight does not enter JS or change the bound task", () =>
@@ -652,8 +654,8 @@ for (const exit of [
       );
       assert.equal(result.execution.status, "stopped");
       assert.equal(result.error?.code, "EGO_MCP_OUTCOME_UNKNOWN");
-      assert.equal(result.out, "[ego-mcp-v1]\n");
-      for (const key of ["pages", "artifacts", "file_saves", "notices"])
+      assert.equal(result.out, "[ego-mcp-v2]\n");
+      for (const key of ["pages", "file_saves", "notices"])
         assert.deepEqual(result[key], []);
       const later = await run(() => useTaskSpace());
       assert.equal(later.execution.entered, false);
@@ -818,9 +820,80 @@ test("a finalizer cannot hide an unconfirmed command or publish its own output",
       });
     });
     assert.equal(result.error?.code, "EGO_MCP_OUTCOME_UNKNOWN");
-    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.equal(result.out, "[ego-mcp-v2]\n");
     assert.deepEqual(result.notices, []);
   }));
+
+for (const failure of [
+  "transient",
+  "persistent",
+  "takeover",
+  "profile",
+  "first",
+  "pending",
+]) {
+  test("final inventory failure: " + failure, () =>
+    check(async ({ assert, run, spaces, modules }, mode) => {
+      let count = 0;
+      const original = ego.listTabs;
+      const initial =
+        mode === "first" ? null : await run(() => createTaskSpace("inventory"));
+      const result = await run(async () => {
+        if (!initial) await createTaskSpace("inventory");
+        if (mode === "pending") {
+          ego.createTab = () => new Promise(() => {});
+          const { invokeEgo } = await import(modules + "ego-errors.js");
+          void invokeEgo("task.newPage", () => ego.createTab());
+        }
+        console.log("private inventory");
+        cliLog("private CLI log");
+        ego.listTabs = () => {
+          count++;
+          if (mode === "transient" && count > 1) return original();
+          if (mode === "takeover")
+            spaces.at(-1).ownership = "agentDelegatedToUser";
+          if (mode === "profile") spaces.at(-1).profileId = "other";
+          throw Error("tab inventory failed");
+        };
+      });
+      if (mode === "transient") {
+        assert.equal(count, 2);
+        assert.equal(result.execution.status, "completed");
+        assert.equal(result.pages[0].title, "Home");
+        assert.match(result.out, /private inventory/);
+        return;
+      }
+      assert.equal(result.out, "[ego-mcp-v2]\n");
+      assert.doesNotMatch(result.err, /private/);
+      assert.deepEqual(result.pages, []);
+      assert.deepEqual(result.file_saves, []);
+      if (mode === "persistent") {
+        assert.equal(count, 2);
+        assert.deepEqual(result.execution, {
+          entered: true,
+          status: "reset_required",
+        });
+        assert.equal(result.error, null);
+        assert.deepEqual(result.task, initial.task);
+        assert.equal(
+          (await run(() => useTaskSpace())).execution.entered,
+          false,
+        );
+      } else {
+        assert.ok(count <= 1);
+        assert.equal(result.execution.status, "stopped");
+        assert.equal(
+          result.error.code,
+          mode === "takeover"
+            ? "EGO_TASK_SPACE_USER_IN_CONTROL"
+            : mode === "profile"
+              ? "EGO_TASK_SPACE_INACTIVE"
+              : "EGO_MCP_OUTCOME_UNKNOWN",
+        );
+      }
+    }, failure),
+  );
+}
 
 test("MCP handshake, lexical reuse, script errors and isolation of detached output", () =>
   check(async ({ assert, run, read, fs, join, control_dir }) => {
@@ -832,11 +905,11 @@ test("MCP handshake, lexical reuse, script errors and isolation of detached outp
     const a = await run(
       "const x=41; console.log(x); console.warn('look');cliLog('ok')",
     );
-    assert.equal(a.out, "[ego-mcp-v1]\n41\nok\n");
+    assert.equal(a.out, "[ego-mcp-v2]\n41\nok\n");
     assert.equal(a.err, "[warn] look\n");
     assert.equal(a.task, null);
     assert.deepEqual(read("4.entered"), {
-      version: 1,
+      version: 2,
       phase: "entered",
       round_id: 4,
       generation: "g_test",
@@ -845,7 +918,7 @@ test("MCP handshake, lexical reuse, script errors and isolation of detached outp
     const b = await run(
       "console.info(x+1); throw new SyntaxError('during execution')",
     );
-    assert.equal(b.out, "[ego-mcp-v1]\n42\n");
+    assert.equal(b.out, "[ego-mcp-v2]\n42\n");
     assert.equal(b.execution.entered, true);
     assert.equal(b.execution.status, "failed");
     assert.equal(b.error.code, "SyntaxError");
@@ -862,9 +935,9 @@ test("MCP handshake, lexical reuse, script errors and isolation of detached outp
       await old;
       console.log('{"success":false}');
     });
-    assert.equal(c.out, '[ego-mcp-v1]\n{"success":false}\n');
+    assert.equal(c.out, '[ego-mcp-v2]\n{"success":false}\n');
     for (let i = 0; i < 100; i++)
-      assert.equal((await run("console.log(x+1)")).out, "[ego-mcp-v1]\n42\n");
+      assert.equal((await run("console.log(x+1)")).out, "[ego-mcp-v2]\n42\n");
     const wrong = await run(
       () => {
         throw new Error("must not run");
@@ -1039,7 +1112,7 @@ test("one task, duplicate names, CLI guards and cross-round page inventory", () 
     assert.equal(first.pages[0].label, "p1");
     assert.equal(calls.filter(([method]) => method === "create").length, 2);
     assert.equal(spaces[0].ownership, "agent");
-    assert.equal(first.out, "[ego-mcp-v1]\n12\n");
+    assert.equal(first.out, "[ego-mcp-v2]\n12\n");
     tabs.splice(0, 1, { targetId: "C", title: "Later", active: true });
     const later = await run(async () => {
       await assert.rejects(page.info(), /p1/);
@@ -1144,8 +1217,8 @@ test("cancelling a handoff wait preserves the paused binding until a verified re
         assert.deepEqual(paused.task, handed.task);
         assert.deepEqual(paused.control, { kind: "user_control" });
         assert.deepEqual(paused.pages, []);
-        assert.deepEqual(paused.artifacts, []);
-        assert.equal(paused.out, "[ego-mcp-v1]\n");
+        assert.deepEqual(paused.files, []);
+        assert.equal(paused.out, "[ego-mcp-v2]\n");
       }
       assert.deepEqual(calls.slice(before), []);
       assert.deepEqual((await verify()).control, { kind: "user_control" });
@@ -1209,7 +1282,7 @@ test("an ownership read started before handoff cannot restore the current round"
     });
     assert.equal(result.execution.status, "completed", result.error?.message);
     assert.deepEqual(result.control, { kind: "handed_off" });
-    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.equal(result.out, "[ego-mcp-v2]\n");
     assert.deepEqual((await verify()).control, { kind: "returned" });
     assert.equal((await run(() => task.tabs())).execution.status, "completed");
   }));
@@ -1231,7 +1304,7 @@ test("a caught takeover discards business output, control probes wait without re
     assert.equal(stopped.task.state, "user_control");
     assert.deepEqual(stopped.control, { kind: "user_control" });
     assert.equal(stopped.execution.status, "stopped");
-    assert.equal(stopped.out, "[ego-mcp-v1]\n");
+    assert.equal(stopped.out, "[ego-mcp-v2]\n");
     assert.doesNotMatch(stopped.err, /secret|hidden|takeOverTaskSpace/);
     assert.equal(stopped.error.code, "EGO_TASK_SPACE_USER_IN_CONTROL");
     const before = calls.length;
@@ -1250,7 +1323,7 @@ test("a caught takeover discards business output, control probes wait without re
     );
     assert.equal(returned.task.state, "active");
     assert.deepEqual(returned.control, { kind: "returned" });
-    assert.equal(returned.out, "[ego-mcp-v1]\n");
+    assert.equal(returned.out, "[ego-mcp-v2]\n");
     const ended = await run(() => task.finish({ keep: "all" }));
     assert.equal(ended.task.state, "finished");
     assert.equal(ended.control, undefined);
@@ -1274,9 +1347,9 @@ test("only a successful explicit handoff completes, without releasing any output
     assert.deepEqual(handoff.control, { kind: "handed_off" });
     assert.equal(handoff.task.state, "user_control");
     assert.equal(handoff.error, null);
-    assert.equal(handoff.out, "[ego-mcp-v1]\n");
+    assert.equal(handoff.out, "[ego-mcp-v2]\n");
     assert.equal(handoff.err, "");
-    for (const key of ["artifacts", "file_saves", "pages", "notices"])
+    for (const key of ["file_saves", "pages", "notices"])
       assert.deepEqual(handoff[key], []);
     const before = calls.length;
     const blocked = await verify();
@@ -1306,7 +1379,7 @@ test("takeover reclaims only this round's private copies and preserves explicit 
       page = task.page("p1");
       await page.screenshot();
     });
-    const previous = published.artifacts[0].name;
+    const previous = published.files[0].name;
     const unrelated = "ego-image-1-0123456789abcdef.png";
     fs.writeFileSync(join(paths.screenshot_dir, unrelated), "other");
     const external = join(paths.download_dir, "..", "external.png");
@@ -1329,10 +1402,10 @@ test("takeover reclaims only this round's private copies and preserves explicit 
       await task.tabs();
     });
     assert.equal(result.control?.kind, "taken_over", result.error?.message);
-    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.equal(result.out, "[ego-mcp-v2]\n");
     assert.equal(result.err, "");
     assert.deepEqual(result.file_saves, []);
-    assert.deepEqual(result.artifacts, []);
+    assert.deepEqual(result.files, []);
     assert.deepEqual(
       fs.readdirSync(paths.screenshot_dir).sort(),
       [previous, unrelated].sort(),
@@ -1363,7 +1436,7 @@ test("handoff preserves replaced, edited or hard-linked screenshots under the or
       await task.handOff();
     });
     assert.equal(result.control?.kind, "handed_off", result.error?.message);
-    assert.deepEqual(result.artifacts, []);
+    assert.deepEqual(result.files, []);
     assert.deepEqual(result.file_saves, []);
     assert.equal(fs.existsSync(ours), false);
     assert.equal(fs.readFileSync(replaced).readUInt32BE(16), 1);
@@ -1389,7 +1462,7 @@ test("private capture cleanup respects the round deadline even if a read stalls"
         task = await createTaskSpace("test");
         await task.page("p1").screenshot();
       });
-      assert.equal(live.artifacts.length, 1);
+      assert.equal(live.files.length, 1);
       assert.equal(signal, undefined);
       const result = await run(
         async () => {
@@ -1399,7 +1472,7 @@ test("private capture cleanup respects the round deadline even if a read stalls"
         { deadline_ms: Date.now() + 400 },
       );
       assert.equal(result.control?.kind, "handed_off", result.error?.message);
-      assert.deepEqual(result.artifacts, []);
+      assert.deepEqual(result.files, []);
       assert.ok(signal.aborted);
       assert.equal(pending.writableEnded, false);
       pending.end(fs.readFileSync(path));
@@ -1455,10 +1528,10 @@ test("a same-round handback cannot resume actions or publish output", () =>
       console.log("verified");
     });
     assert.deepEqual(result.control, { kind: "handed_off" });
-    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.equal(result.out, "[ego-mcp-v2]\n");
     assert.equal(result.err, "");
     assert.deepEqual(result.notices, []);
-    assert.deepEqual(result.artifacts, []);
+    assert.deepEqual(result.files, []);
   }));
 
 test("a return first seen by the round-end check drops raw unverified writes", () =>
@@ -1473,10 +1546,10 @@ test("a return first seen by the round-end check drops raw unverified writes", (
       spaces.at(-1).ownership = "agent";
     });
     assert.deepEqual(result.control, { kind: "returned" });
-    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.equal(result.out, "[ego-mcp-v2]\n");
     assert.equal(result.err, "");
     const next = await run(() => process.stdout.write("normal"));
-    assert.equal(next.out, "[ego-mcp-v1]\nnormal");
+    assert.equal(next.out, "[ego-mcp-v2]\nnormal");
   }));
 
 test("a later error cannot be hidden by an earlier handoff", () =>
@@ -1773,7 +1846,7 @@ test("external closure is not a successful finish", () =>
     const stopped = await run(() => console.log("hidden"));
     assert.equal(stopped.task.state, "invalid");
     assert.equal(stopped.execution.status, "stopped");
-    assert.equal(stopped.out, "[ego-mcp-v1]\n");
+    assert.equal(stopped.out, "[ego-mcp-v2]\n");
   }));
 
 test("failed creation verification retains the id and refuses a second opening", () =>
@@ -1895,14 +1968,20 @@ test("SDK saves cannot overwrite uploads, including through an alias, before any
           expected,
         );
         await assert.rejects(saveDownload(path, Buffer.from("new")), expected);
-        await assert.rejects(saveDownload(path, input), expected);
+        await assert.rejects(
+          saveDownload(path, {
+            path: input,
+            identity: fs.lstatSync(input, { bigint: true }),
+          }),
+          expected,
+        );
       }
       assert.equal(calls.length, n);
       assert.equal(fs.readFileSync(input, "utf-8"), "original");
       assert.deepEqual(fs.readdirSync(paths.upload_dir), ["input.txt"]);
     });
     assert.equal(result.execution.status, "completed", result.error?.message);
-    assert.deepEqual(result.artifacts, []);
+    assert.deepEqual(result.files, []);
   }));
 
 // Set EGO_MCP_SDK_FIXTURE to a fresh JSON path for the Rust contract tests.
@@ -1917,7 +1996,8 @@ test("SDK protocol fixture covers file publication, a late save failure and with
           ? read(id + ".entered")
           : null;
         const ended = read(id + ".ended");
-        const files = ended.artifacts.map(({ source, name }) => {
+        assert.ok(!("artifacts" in ended));
+        const files = result.files.map(({ source, name }) => {
           const dir =
             source === "screenshots"
               ? paths.screenshot_dir
@@ -1936,7 +2016,7 @@ test("SDK protocol fixture covers file publication, a late save failure and with
           stderr: result.err,
           files,
         });
-        return ended;
+        return result;
       };
       const invalid = await capture("not_entered", "const invalid = ;");
       assert.equal(invalid.execution.entered, false);
@@ -1951,7 +2031,7 @@ test("SDK protocol fixture covers file publication, a late save failure and with
         });
       });
       assert.deepEqual(
-        saved.artifacts.map((a) => a.kind),
+        saved.files.map((a) => a.kind),
         ["screenshot", "download"],
       );
       const send = ego.sendCDPMessage.bind(ego);
@@ -1988,12 +2068,15 @@ test("SDK protocol fixture covers file publication, a late save failure and with
         await task.tabs();
       });
       assert.equal(stopped.control.kind, "taken_over");
-      assert.deepEqual(stopped.artifacts, []);
+      assert.deepEqual(stopped.files, []);
       assert.deepEqual(stopped.file_saves, []);
       const fixture = JSON.stringify(
         { init: read("init"), probe: read("probe"), rounds },
-        (key, value) =>
-          key === "browser_instance" ? "browser-host:1234" : value,
+        (key, value) => {
+          if (key !== "browser_instance") return value;
+          assert.equal(value, "browser-host:" + process.ppid);
+          return "browser-host:1234";
+        },
       );
       assert.ok(!fixture.includes(process.env.EGO_BROWSER_STATE_DIR));
       assert.doesNotMatch(fixture, /withheld output|ego-mcp-session-/);
@@ -2039,8 +2122,8 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
       });
     });
     assert.equal(record.execution.status, "completed", record.error?.message);
-    const [one, two, three, download] = record.artifacts;
-    assert.equal(record.artifacts.length, 4);
+    const [one, two, three, download] = record.files;
+    assert.equal(record.files.length, 4);
     assert.deepEqual(
       [one, two, three].map((a) => a.sequence),
       [1, 2, 3],
@@ -2050,13 +2133,24 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
       [true, false, false],
     );
     assert.deepEqual(
-      [one, two, three].map((a) => a.width),
+      [one, two, three].map((a) =>
+        fs
+          .readFileSync(
+            join(
+              a.source === "screenshots"
+                ? paths.screenshot_dir
+                : paths.download_dir,
+              a.name,
+            ),
+          )
+          .readUInt32BE(16),
+      ),
       [1, 2, 3],
     );
     assert.equal(one.name, "report.png");
     assert.equal(two.name, "second.png");
     assert.deepEqual(
-      record.artifacts.map((a) => a.source),
+      record.files.map((a) => a.source),
       ["downloads", "downloads", "screenshots", "downloads"],
     );
     assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [three.name]);
@@ -2067,7 +2161,7 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
     assert.equal(one.page, "p1");
     assert.equal(download.kind, "download");
     assert.equal(download.name, "reply.txt");
-    for (const a of record.artifacts) {
+    for (const a of record.files) {
       const path = join(
         a.source === "screenshots" ? paths.screenshot_dir : paths.download_dir,
         a.name,
@@ -2076,7 +2170,7 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
       assert.equal(createHash("sha256").update(bytes).digest("hex"), a.sha256);
       assert.equal(bytes.length, a.size_bytes);
     }
-    assert.deepEqual((await run(() => {})).artifacts, []);
+    assert.deepEqual((await run(() => {})).files, []);
   }));
 
 test("MCP checks existing files before a POST and preserves a late winner even when the script catches the error", () =>
@@ -2135,7 +2229,7 @@ test("MCP checks existing files before a POST and preserves a late winner even w
       );
       assert.equal(requests().length, index + 1);
       assert.equal(fs.readFileSync(file, "utf8"), "winner");
-      assert.deepEqual(result.artifacts, []);
+      assert.deepEqual(result.files, []);
       assert.deepEqual(result.file_saves, [
         {
           operation: "fetch",
@@ -2155,7 +2249,7 @@ test("MCP checks existing files before a POST and preserves a late winner even w
       assert.equal(response.body, undefined);
     });
     assert.equal(saved.execution.status, "completed", saved.error?.message);
-    assert.deepEqual(saved.artifacts, []);
+    assert.deepEqual(saved.files, []);
     assert.deepEqual(saved.file_saves, [
       {
         operation: "fetch",
@@ -2202,14 +2296,14 @@ test("external screenshots only create a separate managed original when emitted 
       saved: false,
       code: "PATH_ESCAPE_BLOCKED",
     });
-    assert.equal(first.artifacts.length, 1);
-    assert.equal(first.artifacts[0].source, "screenshots");
+    assert.equal(first.files.length, 1);
+    assert.equal(first.files[0].source, "screenshots");
     assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [
-      first.artifacts[0].name,
+      first.files[0].name,
     ]);
     assert.deepEqual(
       fs.readFileSync(external("second.png")),
-      fs.readFileSync(join(paths.screenshot_dir, first.artifacts[0].name)),
+      fs.readFileSync(join(paths.screenshot_dir, first.files[0].name)),
     );
     const partial = await run(
       async () => {
@@ -2222,6 +2316,8 @@ test("external screenshots only create a separate managed original when emitted 
       {
         file_limits: {
           max_artifacts: 128,
+          capture_files_left: 384,
+          capture_bytes_left: 1024 ** 3,
           max_file_bytes: 1,
           max_space_bytes: 1024,
           max_space_files: 512,
@@ -2231,7 +2327,7 @@ test("external screenshots only create a separate managed original when emitted 
       },
     );
     assert.equal(partial.execution.status, "completed", partial.error?.message);
-    assert.deepEqual(partial.artifacts, []);
+    assert.deepEqual(partial.files, []);
     assert.equal(fs.statSync(external("third.png")).size, 24);
     assert.deepEqual(
       partial.file_saves.map((f) => [f.target, f.saved, f.code]),
@@ -2309,9 +2405,9 @@ test("a partial disk-full write and a competing process preserve originals and r
     assert.deepEqual(fs.readFileSync(external), data);
     assert.equal(fs.readFileSync(winner, "utf8"), "winner");
     assert.deepEqual(fs.readdirSync(paths.download_dir), ["report.txt"]);
-    assert.equal(result.artifacts.length, 1);
+    assert.equal(result.files.length, 1);
     assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [
-      result.artifacts[0].name,
+      result.files[0].name,
     ]);
   }));
 
@@ -2323,6 +2419,8 @@ test("exclusive publication uses one complete winner, rolls back failed reservat
     const options = {
       file_limits: {
         max_artifacts: 128,
+        capture_files_left: 384,
+        capture_bytes_left: 1024 ** 3,
         max_file_bytes: 64,
         max_space_bytes: 64,
         max_space_files: 1,
@@ -2380,7 +2478,7 @@ test("exclusive publication uses one complete winner, rolls back failed reservat
         assert.equal(fs.statSync(shared).nlink, 1);
       }, options);
       assert.equal(race.execution.status, "completed", race.error?.message);
-      assert.equal(race.artifacts.length, 1);
+      assert.equal(race.files.length, 1);
       assert.equal(race.file_saves.filter((f) => f.saved).length, 1);
       assert.deepEqual(fs.readdirSync(paths.download_dir), ["full.bin"]);
       for (const file of [replaced, ambiguous]) {
@@ -2395,7 +2493,7 @@ test("exclusive publication uses one complete winner, rolls back failed reservat
           );
         }, options);
         assert.equal(lost.execution.status, "completed", lost.error?.message);
-        assert.deepEqual(lost.artifacts, []);
+        assert.deepEqual(lost.files, []);
         assert.equal(lost.file_saves[0].saved, null);
         assert.equal(
           fs.readFileSync(file, "utf8"),
@@ -2429,6 +2527,8 @@ for (const fault of ["stat", "unlink"]) {
         max_file_bytes: 128,
         max_space_bytes: 512,
         max_space_files: 2,
+        capture_files_left: 1,
+        capture_bytes_left: 128,
         used_bytes: 0,
         used_files: 0,
       };
@@ -2469,7 +2569,7 @@ for (const fault of ["stat", "unlink"]) {
         { file_limits: limits },
       );
       assert.equal(result.execution.status, "completed", result.error?.message);
-      assert.deepEqual(result.artifacts, []);
+      assert.deepEqual(result.files, []);
       assert.deepEqual(
         result.file_saves.map(({ stage, saved, code }) => [stage, saved, code]),
         [
@@ -2514,7 +2614,7 @@ for (const fault of ["stat", "unlink"]) {
         },
       });
       assert.equal(next.execution.status, "completed", next.error?.message);
-      assert.equal(next.artifacts.length, 1);
+      assert.equal(next.files.length, 1);
     }, fault));
 }
 
@@ -2545,7 +2645,7 @@ test("restricted Node cannot write an external file and can still save to an all
           result.file_saves.map((f) => f.saved),
           [false, true],
         );
-        assert.equal(result.artifacts.length, 1);
+        assert.equal(result.files.length, 1);
       },
       denied,
       (root) => [
@@ -2578,8 +2678,8 @@ test("save failures cannot overflow the receipt or suppress prior outputs", () =
     });
     assert.equal(result.execution.status, "completed", result.error?.message);
     assert.equal(result.file_saves.length, 256);
-    assert.equal(result.artifacts.length, 1);
-    assert.equal(result.artifacts[0].name, "x");
+    assert.equal(result.files.length, 1);
+    assert.equal(result.files[0].name, "x");
   }));
 
 test("MCP rejects relative paths with mode-specific upload and output guidance", () =>
@@ -2612,7 +2712,10 @@ test("ordinary CLI download and fetch saves retain their overwrite behavior", as
     const input = join(root, "input");
     fs.writeFileSync(output, "old");
     fs.writeFileSync(input, "download");
-    await saveDownload(output, input);
+    await saveDownload(output, {
+      path: input,
+      identity: fs.lstatSync(input, { bigint: true }),
+    });
     assert.equal(fs.readFileSync(output, "utf8"), "download");
     await saveDownload(output, Buffer.from("fetch"));
     assert.equal(fs.readFileSync(output, "utf8"), "fetch");
@@ -2651,10 +2754,10 @@ test("a rejected managed file name cannot suppress an earlier screenshot", () =>
     });
     assert.equal(result.error.code, "INVALID_FILE_NAME");
     assert.deepEqual(fs.readdirSync(paths.download_dir), []);
-    assert.equal(result.artifacts.length, 1);
-    assert.equal(result.artifacts[0].kind, "screenshot");
+    assert.equal(result.files.length, 1);
+    assert.equal(result.files[0].kind, "screenshot");
     assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [
-      result.artifacts[0].name,
+      result.files[0].name,
     ]);
   }));
 
@@ -2668,10 +2771,16 @@ test("managed saves count a screenshot once, reject overwrites and serialize par
       async () => {
         const page = (await createTaskSpace("test")).page("p1");
         await page.fetch("https://example.test/a", { saveAs: file });
-        await assert.rejects(saveDownload(file, source), {
-          code: "FILE_ALREADY_EXISTS",
-          saved: false,
-        });
+        await assert.rejects(
+          saveDownload(file, {
+            path: source,
+            identity: fs.lstatSync(source, { bigint: true }),
+          }),
+          {
+            code: "FILE_ALREADY_EXISTS",
+            saved: false,
+          },
+        );
         await assert.rejects(
           saveDownload(downloadPath("large.bin"), Buffer.alloc(33)),
           {
@@ -2700,6 +2809,8 @@ test("managed saves count a screenshot once, reject overwrites and serialize par
       {
         file_limits: {
           max_artifacts: 128,
+          capture_files_left: 384,
+          capture_bytes_left: 1024 ** 3,
           max_file_bytes: 32,
           max_space_bytes: 33,
           max_space_files: 3,
@@ -2709,7 +2820,7 @@ test("managed saves count a screenshot once, reject overwrites and serialize par
       },
     );
     assert.equal(result.execution.status, "completed", result.error?.message);
-    assert.equal(result.artifacts.length, 2);
+    assert.equal(result.files.length, 2);
     assert.equal(fs.readFileSync(file, "utf8"), "reply");
     const output = [
       ...fs.readdirSync(paths.download_dir),
@@ -2763,7 +2874,7 @@ test("520 capture attempts preserve download slots and reject before writing", (
         },
       );
       assert.equal(result.execution.status, "completed", result.error?.message);
-      assert.equal(result.artifacts.length, round < 3 ? 128 : 0);
+      assert.equal(result.files.length, round < 3 ? 128 : 0);
       if (round < 3)
         assert.equal(
           result.file_saves.filter(
@@ -2806,7 +2917,7 @@ test("520 capture attempts preserve download slots and reject before writing", (
       explicit.error?.message,
     );
     assert.deepEqual(
-      explicit.artifacts.map((a) => a.source),
+      explicit.files.map((a) => a.source),
       ["downloads", "downloads"],
     );
     assert.equal(fs.readdirSync(paths.screenshot_dir).length, 384);
@@ -2844,7 +2955,7 @@ test("private capture bytes are charged once at write time and never block exter
     );
     assert.equal(result.execution.status, "completed", result.error?.message);
     assert.deepEqual(
-      result.artifacts.map((a) => a.source),
+      result.files.map((a) => a.source),
       ["screenshots", "downloads"],
     );
     const partial = await run(
@@ -2866,7 +2977,7 @@ test("private capture bytes are charged once at write time and never block exter
     );
     assert.deepEqual(fs.readFileSync(external), bytes);
     assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [
-      result.artifacts[0].name,
+      result.files[0].name,
     ]);
     for (const capture_bytes_left of [undefined, -1, "4"]) {
       const invalid = await run(() => reserveScreenshot("p1", undefined), {
@@ -3234,9 +3345,9 @@ test("downloads register saved bytes, discard temporary files and isolate same-p
       assert.equal(calls.at(-1), "default");
     });
     assert.equal(report.execution.status, "completed", report.error?.message);
-    assert.equal(report.artifacts.length, 1);
-    assert.equal(report.artifacts[0].name, "report.pdf");
-    assert.equal(report.artifacts[0].size_bytes, 3);
+    assert.equal(report.files.length, 1);
+    assert.equal(report.files[0].name, "report.pdf");
+    assert.equal(report.files[0].size_bytes, 3);
     assert.deepEqual(
       report.file_saves.map((f) => [
         f.target,
@@ -3279,9 +3390,9 @@ test("an expired ownership read cannot claim the file or freeze a verified reset
       const list = ego.listTaskSpaces;
       const release = Promise.withResolvers();
       const send = ego.sendCDPMessage;
-      ego.sendCDPMessage = function (payload) {
-        send.call(this, payload);
-        const { method, params, sessionId } = JSON.parse(payload);
+      ego.sendCDPMessage = function (...args) {
+        send.apply(this, args);
+        const { method, params, sessionId } = JSON.parse(args.at(-1));
         if (
           method !== "Page.setDownloadBehavior" ||
           params.behavior !== "allowAndName"
@@ -3331,14 +3442,35 @@ for (const action of ["keep", "close", "handOff"]) {
     check(async ({ assert, run, calls }, mode) => {
       const armed = Promise.withResolvers();
       const send = ego.sendCDPMessage;
-      ego.sendCDPMessage = function (payload) {
-        const { method, params } = JSON.parse(payload);
-        send.call(this, payload);
-        if (
-          method === "Page.setDownloadBehavior" &&
-          params.behavior === "allowAndName"
-        )
+      const exit = {
+        keep: "completeTaskSpace",
+        close: "closeTaskSpace",
+        handOff: "handOffTaskSpace",
+      }[mode];
+      const original = ego[exit];
+      let acknowledged = false;
+      let exited = false;
+      ego[exit] = function (...args) {
+        assert.ok(acknowledged, exit + " ran before the reset reply");
+        exited = true;
+        return original.apply(this, args);
+      };
+      ego.sendCDPMessage = function (...args) {
+        const { method, params, id, sessionId } = JSON.parse(args.at(-1));
+        if (method === "Page.setDownloadBehavior") {
+          if (params.behavior === "default") {
+            assert.equal(args[0], 12);
+            calls.push([method, params, sessionId]);
+            // Let a missing await reach the actual native exit hook.
+            setTimeout(() => {
+              this.onCDPMessage(JSON.stringify({ id, result: {}, sessionId }));
+              acknowledged = true;
+            }, 50);
+            return;
+          }
           armed.resolve();
+        }
+        send.apply(this, args);
       };
       const result = await run(async () => {
         const task = await createTaskSpace("test");
@@ -3347,7 +3479,9 @@ for (const action of ["keep", "close", "handOff"]) {
         if (mode === "handOff") await task.handOff();
         else await task.finish({ keep: mode === "keep" ? ["p1"] : [] });
       });
+      assert.equal(exited, true, exit + " must run after the reset reply");
       assert.equal(result.execution.status, "completed", result.error?.message);
+      assert.equal(result.download_restore_unconfirmed, undefined);
       assert.equal(
         result.task.state,
         mode === "handOff" ? "user_control" : "finished",
@@ -3361,6 +3495,98 @@ for (const action of ["keep", "close", "handOff"]) {
         ["allowAndName", "default"],
       );
     }, action));
+}
+
+test("MCP can wait again after a timeout without arming two downloads on one Page", () =>
+  check(async ({ assert, run, calls }) => {
+    const result = await run(async () => {
+      const task = await createTaskSpace("test");
+      const wait = () =>
+        task.page("p1").waitForEvent("download", { timeout: 100 });
+      await assert.rejects(wait(), /timed out after 100ms/);
+      const next = wait();
+      assert.throws(wait, /already has an active download wait/);
+      await assert.rejects(next, /timed out after 100ms/);
+    });
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.equal(result.download_restore_unconfirmed, undefined);
+    assert.deepEqual(
+      calls
+        .filter(([method]) => method === "Page.setDownloadBehavior")
+        .map(([, params]) => params.behavior),
+      ["allowAndName", "default", "allowAndName", "default"],
+    );
+  }));
+
+for (const failure of ["refused", "takeover", "missing reset reply"]) {
+  test(`MCP reports the download warning alongside the actual control change (${failure})`, () =>
+    check(async ({ assert, run, spaces, verify }, mode) => {
+      const send = ego.sendCDPMessage;
+      const armed = Promise.withResolvers();
+      let resets = 0;
+      ego.sendCDPMessage = function (...args) {
+        const { method, id, params } = JSON.parse(args.at(-1));
+        if (method === "Page.setDownloadBehavior") {
+          if (params.behavior === "default") {
+            resets++;
+            if (mode === "missing reset reply") return;
+            return this.onCDPMessage(
+              JSON.stringify({
+                id,
+                error: { code: -32000, message: "reset refused" },
+              }),
+            );
+          }
+          armed.resolve();
+        }
+        send.apply(this, args);
+      };
+      const result = await run(async () => {
+        const task = await createTaskSpace("test");
+        console.log("private");
+        console.error("private diagnostic");
+        void task.page("p1").waitForEvent("download");
+        await armed.promise;
+        if (mode === "takeover")
+          spaces.at(-1).ownership = "agentDelegatedToUser";
+        await task.handOff();
+      });
+      assert.equal(result.download_restore_unconfirmed, true);
+      assert.equal(result.task.state, "user_control");
+      assert.equal(result.out, "[ego-mcp-v2]\n");
+      assert.doesNotMatch(result.err, /private/);
+      assert.deepEqual(result.pages, []);
+      assert.deepEqual(result.file_saves, []);
+      assert.deepEqual(result.notices, []);
+      if (mode === "missing reset reply") {
+        // The native handoff succeeded. Its receipt cannot settle a separate
+        // command whose outcome the browser never reported.
+        assert.equal(resets, 1);
+        assert.equal(spaces.at(-1).ownership, "agentDelegatedToUser");
+        assert.deepEqual(result.control, { kind: "handed_off" });
+        assert.equal(result.execution.status, "stopped");
+        assert.equal(result.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
+        return;
+      }
+      if (mode === "refused") {
+        assert.equal(resets, 1);
+        assert.equal(
+          result.execution.status,
+          "completed",
+          result.error?.message,
+        );
+        assert.equal(result.error, null);
+        assert.deepEqual(result.control, { kind: "handed_off" });
+      } else {
+        assert.equal(resets, 0);
+        assert.equal(result.execution.status, "stopped");
+        assert.equal(result.error.code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+      }
+      spaces.at(-1).ownership = "agent";
+      const next = await verify();
+      assert.deepEqual(next.control, { kind: "returned" });
+      assert.equal(next.download_restore_unconfirmed, undefined);
+    }, failure));
 }
 
 test("different Profiles restore download behavior independently across Runtimes", () =>
@@ -3450,8 +3676,8 @@ test("a takeover cannot mask unconfirmed cleanup", () =>
     });
     assert.equal(record.execution.status, "stopped");
     assert.equal(record.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
-    assert.equal(record.out, "[ego-mcp-v1]\n");
-    assert.deepEqual(record.artifacts, []);
+    assert.equal(record.out, "[ego-mcp-v2]\n");
+    assert.deepEqual(record.files, []);
   }));
 
 test("failed cleanup stops publication and blocks the next script", () =>
@@ -3465,7 +3691,7 @@ test("failed cleanup stops publication and blocks the next script", () =>
     });
     assert.equal(first.execution.status, "stopped");
     assert.equal(first.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
-    assert.equal(first.out, "[ego-mcp-v1]\n");
+    assert.equal(first.out, "[ego-mcp-v2]\n");
     let ran = false;
     const second = await run(() => {
       ran = true;
@@ -3482,7 +3708,7 @@ test("plugin finalizers share a deadline and do not write into later output", ()
       registerRoundFinalizer(async () => new Promise(() => {}));
     });
     assert.equal(first.execution.status, "completed");
-    assert.equal(first.out, "[ego-mcp-v1]\n");
+    assert.equal(first.out, "[ego-mcp-v2]\n");
     assert.deepEqual(first.notices, ["hint"]);
     assert.deepEqual((await run(() => {})).notices, []);
   }));
@@ -3663,8 +3889,8 @@ test("a takeover after partial finish freezes the original operation", () =>
     assert.equal(result.execution.status, "stopped");
     assert.equal(result.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
     assert.equal(result.control, undefined);
-    assert.equal(result.out, "[ego-mcp-v1]\n");
-    assert.deepEqual(result.artifacts, []);
+    assert.equal(result.out, "[ego-mcp-v2]\n");
+    assert.deepEqual(result.files, []);
   }));
 
 test("an inconclusive finish cannot be repeated even if the script catches errors", () =>
@@ -3803,7 +4029,10 @@ for (const mode of [
                 await started.promise;
               } else if (mode === "copy") {
                 await Promise.all([
-                  saveDownload(file, source),
+                  saveDownload(file, {
+                    path: source,
+                    identity: fs.lstatSync(source, { bigint: true }),
+                  }),
                   started.promise.then(() => {
                     throw new Error("sibling failed");
                   }),
@@ -3831,9 +4060,9 @@ for (const mode of [
           const result = await first;
           assert.equal(attempts, 1);
           if (mode === "copy" || mode === "screenshot") {
-            assert.equal(result.artifacts.length, 1);
+            assert.equal(result.files.length, 1);
             assert.equal(result.file_saves.length, 1);
-            const [item] = result.artifacts;
+            const [item] = result.files;
             const [fact] = result.file_saves;
             assert.equal(
               item.kind,
@@ -3845,9 +4074,9 @@ for (const mode of [
             assert.equal(fact.saved, true);
             assert.equal(fact.code, undefined);
             assert.equal(fact.name, item.name);
-            assert.equal(fact.sha256, item.sha256);
-            assert.equal(fact.size_bytes, item.size_bytes);
-          } else assert.deepEqual(result.artifacts, []);
+            assert.equal(fact.artifact.sha256, item.sha256);
+            assert.equal(fact.artifact.size_bytes, item.size_bytes);
+          } else assert.deepEqual(result.files, []);
           if (mode.endsWith("-handoff") || mode === "private-error") {
             if (mode === "private-error")
               assert.equal(result.error.message, "sibling failed");
@@ -3861,7 +4090,7 @@ for (const mode of [
           if (mode === "timeout") {
             assert.equal(result.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
             assert.equal(fs.readdirSync(paths.screenshot_dir).length, 1);
-            assert.equal(result.out, "[ego-mcp-v1]\n");
+            assert.equal(result.out, "[ego-mcp-v2]\n");
             assert.equal(
               (await run(() => saveDownload(file, Buffer.from("new"))))
                 .execution.entered,
@@ -3897,7 +4126,7 @@ for (const mode of [
         );
         assert.equal(next.execution.status, "completed", next.error?.message);
         assert.equal(fs.readFileSync(nextFile, "utf8"), "new");
-        assert.equal(next.artifacts.length, 1);
+        assert.equal(next.files.length, 1);
       },
       mode,
     ));

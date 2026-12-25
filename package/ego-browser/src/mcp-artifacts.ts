@@ -51,25 +51,9 @@ export type RoundFiles = {
     used_bytes: number;
     used_files: number;
     usage_unavailable?: boolean;
-    // Older MCP servers send only the aggregate limits.
-    capture_files_left?: number;
-    capture_bytes_left?: number;
+    capture_files_left: number;
+    capture_bytes_left: number;
   };
-};
-
-type Artifact = {
-  kind: "screenshot" | "download";
-  run_id: string;
-  name: string;
-  source: "downloads" | "screenshots";
-  sha256: string;
-  size_bytes: number;
-  sequence?: number;
-  emit?: boolean;
-  page?: string;
-  mime_type?: string;
-  width?: number;
-  height?: number;
 };
 
 type ActiveFiles = RoundFiles & { directories: Map<string, BigIntStats> };
@@ -80,7 +64,7 @@ let saves = Promise.resolve();
 // storage error after a POST, and a screenshot can have two different outcomes.
 type FileSave = {
   operation: "fetch" | "download" | "screenshot";
-  target: Artifact["source"] | "external" | "rejected";
+  target: "downloads" | "screenshots" | "external" | "rejected";
   stage:
     | "before_request"
     | "request_started"
@@ -90,15 +74,20 @@ type FileSave = {
     | "download_received";
   saved: boolean | null;
   cleanup_failed?: true;
-  sha256?: string;
-  size_bytes?: number;
   name?: string;
   code?: string;
+  artifact?: {
+    run_id: string;
+    sha256: string;
+    size_bytes: number;
+    sequence?: number;
+    emit?: boolean;
+    page?: string;
+  };
 };
 let fileSaves: FileSave[] = [];
 const ended = new Error("This SDK round has ended.");
 let writeStop: Error | undefined;
-let artifacts: Artifact[] = [];
 type PrivateCapture = {
   fact: FileSave;
   path: string;
@@ -113,7 +102,6 @@ export function resetRoundFiles(files?: RoundFiles): void {
   saves = Promise.resolve();
   fileSaves = [];
   writeStop = files ? undefined : ended;
-  artifacts = [];
   privateCaptures = [];
   sequence = 0;
   if (!files) return;
@@ -148,12 +136,6 @@ export function roundFiles(): ActiveFiles {
 
 export function roundFileSaves(): FileSave[] {
   return fileSaves;
-}
-
-export function roundArtifacts(): Artifact[] {
-  return [...artifacts].sort(
-    (a, b) => (a.sequence ?? Infinity) - (b.sequence ?? Infinity),
-  );
 }
 
 // Keep in sync with SafeBasename and SessionFiles::portable_name.
@@ -418,10 +400,6 @@ function checkQuota(
       "DEVICE_STORAGE_UNAVAILABLE",
       "Managed storage usage could not be measured. Check storage before saving.",
     );
-  const captureBudget =
-    target === "screenshots" &&
-    (limits?.capture_files_left !== undefined ||
-      limits?.capture_bytes_left !== undefined);
   if (
     !limits ||
     ![
@@ -431,9 +409,8 @@ function checkQuota(
       limits.max_space_files,
       limits.used_bytes,
       limits.used_files,
-      ...(captureBudget
-        ? [limits.capture_files_left, limits.capture_bytes_left]
-        : []),
+      limits.capture_files_left,
+      limits.capture_bytes_left,
       size,
     ].every((n) => Number.isSafeInteger(n) && n >= 0)
   ) {
@@ -442,7 +419,7 @@ function checkQuota(
       "Managed file limits are unavailable. Update ego-browser MCP.",
     );
   }
-  if (artifacts.length >= limits.max_artifacts)
+  if (fileSaves.filter((save) => save.artifact).length >= limits.max_artifacts)
     throw new SaveError(
       "ARTIFACT_LIMIT_EXCEEDED",
       "The artifact count limit for this round was reached.",
@@ -453,7 +430,7 @@ function checkQuota(
       "The file exceeds the managed file size limit.",
     );
   if (
-    captureBudget &&
+    target === "screenshots" &&
     (limits.capture_files_left === 0 ||
       limits.capture_bytes_left === 0 ||
       size > limits.capture_bytes_left)
@@ -642,22 +619,18 @@ async function discardCapture(
   }
 }
 
-// Only after closeRoundWrites settles. A sibling can fail between publication
-// on disk and recording the artifact. Never collect an explicit save or a
-// private capture in the outgoing manifest, even on a failed script.
+// Only after closeRoundWrites settles. A sibling can fail between linking the
+// file and recording the artifact. Keep any copy the round can still publish.
 export async function discardPrivateCaptures(
   deadline: number,
-  published: Artifact[],
+  withholdOutput: boolean,
 ): Promise<void> {
   const files = current;
   const remaining = deadline - Date.now();
   if (!files || !writeStop || !privateCaptures.length || remaining <= 0) return;
-  const keep = new Set(
-    published
-      .filter((a) => a.source === "screenshots" && a.run_id === files.run_id)
-      .map((a) => a.name),
+  const pending = privateCaptures.filter(
+    (c) => withholdOutput || !c.fact.artifact,
   );
-  const pending = privateCaptures.filter((c) => !keep.has(c.fact.name));
   if (!pending.length) return;
   const signal = AbortSignal.timeout(remaining);
   // Aborting a stream cannot interrupt a read already in the OS.
@@ -701,17 +674,14 @@ async function writeNew(
   path: string,
   source: Buffer | { handle: FileHandle; verify: () => void; size: number },
   fact: FileSave,
-  screenshot?: Pick<
-    Artifact,
-    "sequence" | "page" | "emit" | "mime_type" | "width" | "height"
-  >,
+  screenshot?: { sequence: number; page: string; emit: boolean },
 ): Promise<void> {
   const target = fact.target;
   if (target === "rejected") blockedPath();
   const managed = target !== "external";
   const requestedPath = path;
   let temp: string;
-  const hash = createHash("sha256");
+  const hash = managed ? createHash("sha256") : undefined;
   let created = false;
   let owned: BigIntStats | undefined;
   let directory: BigIntStats | undefined;
@@ -748,7 +718,7 @@ async function writeNew(
         if (!written) verifyDirectory(dirname(path), directory);
         written += chunk.length;
         if (written > size) throw new DownloadChanged();
-        hash.update(chunk);
+        hash?.update(chunk);
         await handle.writeFile(chunk);
       }
       if (written !== size) throw new DownloadChanged();
@@ -815,10 +785,7 @@ async function writeNew(
     if (managed && fact.saved !== false) {
       files.file_limits.used_files++;
       files.file_limits.used_bytes += size;
-      if (
-        target === "screenshots" &&
-        files.file_limits.capture_files_left !== undefined
-      ) {
+      if (target === "screenshots") {
         files.file_limits.capture_files_left--;
         files.file_limits.capture_bytes_left -= size;
       }
@@ -850,10 +817,8 @@ async function writeNew(
   }
   fact.saved = true;
   delete fact.code;
-  if (!managed || current !== files) return;
+  if (!hash || current !== files) return;
   const sha256 = hash.digest("hex");
-  fact.sha256 = sha256;
-  fact.size_bytes = size;
   // Record explicit saves in the same turn as verification, even if shutdown
   // began during link(). The session still withholds all output on takeover.
   // In-flight private copies instead remain eligible for round-end cleanup.
@@ -861,15 +826,12 @@ async function writeNew(
     privateCaptures.push({ path, directory, file: result, sha256, fact });
     checkWrite();
   }
-  artifacts.push({
-    kind: screenshot ? "screenshot" : "download",
-    source: target,
+  fact.artifact = {
     run_id: files.run_id,
-    name: fact.name,
     sha256,
     size_bytes: size,
     ...screenshot,
-  });
+  };
 }
 
 /** Reserve order before the Page resolves. Capture the bytes exactly once. */
@@ -911,23 +873,12 @@ export function reserveScreenshot(
         if (external) await writeNew(files, path, bytes, external);
         if (!original) return;
         checkWrite();
-        const png =
-          bytes.length >= 24 &&
-          bytes.toString("ascii", 1, 4) === "PNG" &&
-          bytes.toString("ascii", 12, 16) === "IHDR";
         await writeNew(
           files,
           original === explicit ? path : privatePath,
           bytes,
           original,
-          {
-            sequence: order,
-            page,
-            emit,
-            mime_type: "image/png",
-            width: png ? bytes.readUInt32BE(16) : undefined,
-            height: png ? bytes.readUInt32BE(20) : undefined,
-          },
+          { sequence: order, page, emit },
         ).catch((error) => {
           if (!external?.saved || !(error instanceof SaveError)) throw error;
           throw new SaveError(
@@ -946,15 +897,9 @@ export function reserveScreenshot(
 
 export async function saveDownload(
   destination: string,
-  source: Buffer | DownloadSource | string,
+  input: Buffer | DownloadSource,
   request?: FileSave,
 ): Promise<void> {
-  // A Download carries the identity captured at completion. Internal callers
-  // with a path must also pin its version before joining the write queue.
-  const input =
-    typeof source === "string"
-      ? { path: source, identity: lstatSync(source, { bigint: true }) }
-      : source;
   if (!isMcpMode()) {
     await mkdir(dirname(destination), { recursive: true });
     return Buffer.isBuffer(input)

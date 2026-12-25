@@ -16,6 +16,7 @@
  */
 
 import { MCP_TASK_HELP } from "./mcp-api.js";
+import { beginNativeCommand } from "./round-commands.js";
 import { isMcpMode } from "./mcp-context.js";
 import { markHardStop } from "./output-sink.js";
 import { throwIfAmbientAborted } from "./plugin-hooks.js";
@@ -330,10 +331,13 @@ export async function invokeEgo<T>(
 ): Promise<T> {
   throwIfAmbientAborted();
   let result: T;
+  const settled = isMcpMode() ? beginNativeCommand() : undefined;
   try {
     result = await invoke();
   } catch (error) {
     throw buildEgoError(error, op);
+  } finally {
+    settled?.();
   }
   if (isResolvedEgoError(result)) {
     throw buildEgoError(result, op);

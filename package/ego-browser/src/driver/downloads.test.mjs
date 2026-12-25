@@ -25,6 +25,7 @@ process.env.EGO_BROWSER_STATE_DIR = stateDir;
 const {
   disposeDownloadArtifacts,
   downloadDirectory,
+  downloadRestoreUnconfirmed,
   drainDownloadArtifacts,
   preparePageDownload,
 } = await import("../../dist/src/driver/downloads.js");
@@ -184,6 +185,55 @@ test("download attachment spends only the budget left after selecting the space"
   assert.deepEqual(budgets, [250]);
 });
 
+test("a Page can wait again after timeout while the previous reset is pending", async (t) => {
+  const { NativeOperationGate } = await import("../../dist/src/native-gate.js");
+  const gate = new NativeOperationGate({
+    selectSpace() {},
+    async ensureSession() {
+      return "session-7";
+    },
+  });
+  const services = recordingServices();
+  const release = Promise.withResolvers();
+  const restoring = Promise.withResolvers();
+  const rearmed = Promise.withResolvers();
+  t.after(async () => {
+    release.resolve();
+    await drainDownloadArtifacts();
+  });
+  const cdp = services.cdp;
+  services.cdp = async (...args) => {
+    await cdp(...args);
+    if (args[1].behavior === "default") {
+      restoring.resolve();
+      await release.promise;
+    } else if (services.calls.length > 1) rearmed.resolve();
+  };
+  const task = await taskWithWaiter(7, gate, services);
+  const wait = (timeout) =>
+    task.page("p1").waitForEvent("download", { timeout });
+  await assert.rejects(wait(50), /timed out after 50ms/);
+  await restoring.promise;
+  // A second timeout cannot shorten or steal the first wait's cleanup.
+  await assert.rejects(wait(30), /timed out after 30ms/);
+  const next = wait(1000);
+  assert.throws(() => wait(1000), /already has an active download wait/);
+  await new Promise(setImmediate);
+  assert.equal(services.calls.length, 2);
+  release.resolve();
+  await Promise.race([rearmed.promise, next]);
+  beginDownload(services, "page-7", "next", "next.txt");
+  const file = await next;
+  assert.throws(() => wait(1000), /already has an active download wait/);
+  await writeFile(join(sharedDirectory, "next"), "received");
+  completeDownload(services, "page-7", "next");
+  assert.equal(await file.failure(), null);
+  assert.deepEqual(
+    behaviorCalls(services.calls).map((call) => call.behavior),
+    ["allowAndName", "default", "allowAndName", "default"],
+  );
+});
+
 test("handOff detaches only its own in-flight download and leaves other tasks and files intact", async () => {
   const { NativeOperationGate } = await import("../../dist/src/native-gate.js");
   const services = recordingServices();
@@ -227,6 +277,93 @@ test("handOff detaches only its own in-flight download and leaves other tasks an
     { behavior: "default", sessionId: "page-12" },
   ]);
   disposeDownloadArtifacts();
+});
+
+for (const outcome of ["reset", "refused", "takeover"]) {
+  test(`CLI separates download restoration from task handoff (${outcome})`, async (t) => {
+    const { NativeOperationGate } =
+      await import("../../dist/src/native-gate.js");
+    const { bufferOutput, flushSink, resetSink } =
+      await import("../../dist/src/output-sink.js");
+    const { buildEgoError } = await import("../../dist/src/ego-errors.js");
+    resetSink();
+    t.after(async () => {
+      await drainDownloadArtifacts();
+      resetSink();
+    });
+    const services = recordingServices();
+    const gate = new NativeOperationGate({
+      selectSpace() {},
+      async ensureSession() {
+        return "session-7";
+      },
+    });
+    const armed = Promise.withResolvers();
+    const cdp = services.cdp;
+    services.cdp = async (...args) => {
+      await cdp(...args);
+      if (args[1].behavior === "allowAndName") armed.resolve();
+      else if (outcome === "refused") throw new Error("reset refused");
+    };
+    services.verifyOwner = async () => {
+      if (outcome === "takeover")
+        throw buildEgoError({ error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" });
+    };
+    let handedOff = false;
+    const task = await taskWithWaiter(7, gate, services, {
+      async handOffTaskSpace() {
+        handedOff = true;
+      },
+    });
+    bufferOutput("business output\n");
+    void task.page("p1").waitForEvent("download");
+    await armed.promise;
+    if (outcome === "takeover")
+      await assert.rejects(task.handOff(), {
+        error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+      });
+    else await task.handOff();
+    assert.equal(handedOff, outcome !== "takeover");
+    assert.equal(services.calls.length, outcome === "takeover" ? 1 : 2);
+    const stdout = [];
+    const stderr = [];
+    flushSink({ write: (s) => stdout.push(s) }, false, {
+      write: (s) => stderr.push(s),
+    });
+    assert.equal(stdout.includes("business output\n"), handedOff);
+    assert.doesNotMatch(stdout.join(""), /next download/i);
+    assert.equal(
+      stderr.filter((s) => /next download.*folder/i.test(s)).length,
+      outcome === "reset" ? 0 : 1,
+    );
+    assert.equal(downloadRestoreUnconfirmed(), false);
+  });
+}
+
+test("a rejected MCP download reset is recorded once without changing the verified result", async (t) => {
+  const context = await import("../../dist/src/mcp-context.js");
+  context.setMcpMode(true);
+  context.enterMcpRound(1);
+  t.after(() => {
+    disposeDownloadArtifacts();
+    context.leaveMcpRound();
+    context.setMcpMode(false);
+  });
+  const services = recordingServices();
+  services.cdp = async (_method, { behavior }) => {
+    if (behavior === "default") throw new Error("reset refused");
+  };
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  beginDownload(services, "A", "refused-reset", "ok.txt");
+  const file = await waiter.event;
+  await writeFile(join(sharedDirectory, "refused-reset"), "ok");
+  completeDownload(services, "A", "refused-reset");
+  assert.equal(await file.failure(), null);
+  assert.equal(await readFile(await file.path(), "utf8"), "ok");
+  assert.equal(context.mcpCleanupFailed(), false);
+  assert.equal(downloadRestoreUnconfirmed(), true);
+  assert.equal(downloadRestoreUnconfirmed(), false);
 });
 
 test("starting the first waiter leaves old downloads with unknown owners alone", async () => {
@@ -388,6 +525,32 @@ test("a takeover after the event but before completion protects the original", a
     behaviorCalls(services.calls).map((call) => call.behavior),
     ["allowAndName"],
   );
+});
+
+test("a CLI takeover reported by the reset itself protects the completed file", async (t) => {
+  const { buildEgoError } = await import("../../dist/src/ego-errors.js");
+  const { resetSink } = await import("../../dist/src/output-sink.js");
+  resetSink();
+  t.after(() => {
+    disposeDownloadArtifacts();
+    resetSink();
+  });
+  const services = recordingServices();
+  services.cdp = async (_method, { behavior }) => {
+    if (behavior === "default")
+      throw buildEgoError({ error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" });
+  };
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  const path = join(sharedDirectory, "taken-at-reset");
+  beginDownload(services, "A", "taken-at-reset", "personal.txt");
+  const download = await waiter.event;
+  await writeFile(path, "private");
+  completeDownload(services, "A", "taken-at-reset");
+  await assert.rejects(download.path(), /ownership/);
+  await download.delete();
+  disposeDownloadArtifacts();
+  assert.equal(await readFile(path, "utf8"), "private");
 });
 
 test("download redirection requires an explicit ownership verifier", () => {
@@ -753,6 +916,30 @@ test("cancel scopes the download guid to its browser context", async () => {
   disposeDownloadArtifacts();
 });
 
+test("only a confirmed configuration is reused and a new session is armed again", async () => {
+  const services = recordingServices();
+  const cdp = services.cdp;
+  services.cdp = async (...args) => {
+    await cdp(...args);
+    if (services.calls.length === 1) throw new Error("not configured");
+  };
+  const waiter = preparePageDownload(services, "reconnect", {
+    timeoutMs: 1000,
+  });
+  await assert.rejects(waiter.ready("old"), /not configured/);
+  await waiter.ready("old");
+  await waiter.ready("old");
+  await waiter.ready("new");
+  await waiter.ready("new");
+  await waiter.dispose();
+  assert.deepEqual(
+    behaviorCalls(services.calls)
+      .filter(({ behavior }) => behavior === "allowAndName")
+      .map(({ sessionId }) => sessionId),
+    ["old", "old", "new"],
+  );
+});
+
 test("a rejected ready still restores the session it may have configured", async () => {
   const services = recordingServices();
   services.cdp = async (method, params, sessionId) => {
@@ -838,9 +1025,48 @@ test("one target cannot arm two download waits at the same time", async () => {
   disposeDownloadArtifacts();
 });
 
+test("reset and cross-process repair use the arming space after another task is selected", async (t) => {
+  const runtime = await import("../../dist/src/browser-runtime.js");
+  const services = recordingServices();
+  const foreign = waiterMarker(process.ppid);
+  const original = globalThis.ego;
+  const calls = [];
+  let selected = 7;
+  globalThis.ego = {
+    sendCDPMessage(...args) {
+      const { id, params } = JSON.parse(args.pop());
+      calls.push([params.behavior, args[0] ?? selected]);
+      if (params.behavior === "default") fs.writeFileSync(foreign, "{}");
+      this.onCDPMessage(JSON.stringify({ id, result: {} }));
+    },
+  };
+  t.after(async () => {
+    disposeDownloadArtifacts();
+    runtime.disposeBrowserRuntime();
+    globalThis.ego = original;
+    await rm(foreign, { force: true });
+  });
+  services.cdp = runtime.browserCdp;
+  const waiter = preparePageDownload(services, "A", {
+    timeoutMs: 1000,
+    spaceId: selected,
+  });
+  await waiter.ready("session-A");
+  selected = 12;
+  await waiter.dispose();
+  assert.deepEqual(calls, [
+    ["allowAndName", 7],
+    ["default", 7],
+    ["allowAndName", 7],
+  ]);
+  assert.equal(selected, 12);
+});
+
 test("a reset receipt cannot confirm the original timed-out configuration command", async (t) => {
   const context = await import("../../dist/src/mcp-context.js");
   const runtime = await import("../../dist/src/browser-runtime.js");
+  const { roundCommandsConfirmed } =
+    await import("../../dist/src/round-commands.js");
   const services = recordingServices();
   const original = globalThis.ego;
   let configured;
@@ -866,9 +1092,9 @@ test("a reset receipt cannot confirm the original timed-out configuration comman
   await assert.rejects(waiter.ready("session-slow"), /timed out/);
   await waiter.dispose();
   assert.equal(context.mcpCleanupFailed(), false);
-  assert.equal(runtime.roundCommandsConfirmed(), false);
+  assert.equal(roundCommandsConfirmed(), false);
   ego.onCDPMessage(JSON.stringify({ id: configured, result: {} }));
-  assert.equal(runtime.roundCommandsConfirmed(), true);
+  assert.equal(roundCommandsConfirmed(), true);
 });
 
 test("different targets download concurrently into the shared directory under their own guids", async () => {
@@ -936,7 +1162,7 @@ test("a download wait times out and restores the Page default", async () => {
   disposeDownloadArtifacts();
 });
 
-for (const owner of ["agent", "user", "both-taken"]) {
+for (const owner of ["agent", "user"]) {
   test(`SDK shutdown joins an ongoing reset and checks the last waiter (${owner})`, async () => {
     const services = recordingServices();
     const checking = Promise.withResolvers();
@@ -958,8 +1184,7 @@ for (const owner of ["agent", "user", "both-taken"]) {
       {
         ...services,
         async verifyOwner() {
-          if (++checks > 1 && owner === "both-taken")
-            throw new Error("User took control");
+          checks++;
         },
       },
       "other",
@@ -981,11 +1206,9 @@ for (const owner of ["agent", "user", "both-taken"]) {
       behaviorCalls(services.calls).slice(2),
       owner === "agent"
         ? [{ behavior: "default", sessionId: "session-ending" }]
-        : owner === "user"
-          ? [{ behavior: "default", sessionId: "session-other" }]
-          : [],
+        : [],
     );
-    assert.equal(checks, owner === "agent" ? 1 : 2);
+    assert.equal(checks, 1, "a previous task cannot authorize this reset");
   });
 }
 
@@ -1010,7 +1233,7 @@ test("a lost first waiter leaves the final reset to the authorized Page", async 
   ]);
 });
 
-test("forced disposal stops a pending fallback and protects a later wait on the same Page", async () => {
+test("forced disposal stops a pending reset and protects a later wait on the same Page", async () => {
   const services = recordingServices();
   const check = Promise.withResolvers();
   const first = preparePageDownload(
@@ -1312,6 +1535,8 @@ for (const mode of ["cli", "mcp"]) {
             max_space_files: 10,
             used_files: 0,
             used_bytes: 0,
+            capture_files_left: 0,
+            capture_bytes_left: 0,
           },
         });
       }
@@ -1375,20 +1600,20 @@ for (const mode of ["cli", "mcp"]) {
       await assert.rejects(saving, /changed/);
       if (phase === "expired") {
         assert.deepEqual(artifacts.roundFileSaves(), []);
-        assert.deepEqual(artifacts.roundArtifacts(), []);
         return;
       }
       if (mode === "cli")
         assert.equal(fs.readFileSync(target, "utf8"), "previous");
       else {
         assert.equal(fs.existsSync(target), false);
-        const fact = artifacts.roundFileSaves().at(-1);
+        const saves = artifacts.roundFileSaves();
+        const fact = saves.at(-1);
         assert.equal(fact.stage, "download_received");
         assert.equal(fact.saved, false);
-        assert.equal(fact.sha256, undefined);
-        assert.equal(
-          artifacts.roundArtifacts().length,
-          phase === "queued" ? 1 : 0,
+        assert.equal(fact.artifact, undefined);
+        assert.deepEqual(
+          saves.filter((save) => save.artifact).map((save) => save.name),
+          phase === "queued" ? ["first"] : [],
         );
       }
       assert.ok(!fs.readdirSync(out).some((name) => name.startsWith(".tmp-")));

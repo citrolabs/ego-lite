@@ -41,7 +41,12 @@ export function assertCurrentRound(): void {
   if (!isCurrentRound()) throw new Error("This SDK round has ended.");
 }
 
+export function canRetryTabRead(): boolean {
+  return enabled && !!guard?.canRetryTabRead() && !mcpUserInControl();
+}
+
 type TaskGuard = {
+  canRetryTabRead(): boolean;
   userInControl(): boolean;
   lostControl(): void;
   select(spaceId: number): Promise<void>;

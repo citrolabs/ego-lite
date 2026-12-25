@@ -14,19 +14,23 @@ import {
 import { isAbsolute, join, resolve } from "node:path";
 import {
   clearRoundCommands,
-  drainRoundCommands,
-  roundCommandsConfirmed,
   heldInputEntries,
   resetUserControlProbe,
   setMcpEventCapture,
   runDialogRecovery,
 } from "./browser-runtime.js";
-import { disposeDownloadArtifacts } from "./driver/downloads.js";
+import {
+  drainRoundCommands,
+  roundCommandsConfirmed,
+} from "./round-commands.js";
+import {
+  disposeDownloadArtifacts,
+  downloadRestoreUnconfirmed,
+} from "./driver/downloads.js";
 import {
   closeRoundWrites,
   discardPrivateCaptures,
   resetRoundFiles,
-  roundArtifacts,
   roundFileSaves,
   mcpFileHelpers,
   type RoundFiles,
@@ -69,7 +73,8 @@ import { resetHints } from "./plugins/hints.js";
 import { releaseHeldInput } from "./plugins/runtime.js";
 import { refreshRoundStatus } from "./round-status.js";
 
-type Protocol = { version: 1; generation: string };
+const VERSION = 2;
+type Protocol = { version: typeof VERSION; generation: string };
 type Init = Protocol & { control_dir: string };
 type Begin = Protocol &
   RoundFiles & {
@@ -89,20 +94,6 @@ type Round = {
   verification?: boolean;
 };
 
-const capabilities = [
-  "session",
-  "events",
-  "reset",
-  "session_task_api",
-  "files",
-  "screenshot_emit",
-  "round_cancel",
-  "round_deadline",
-  "managed_file_limits",
-  "managed_file_paths",
-  "managed_files_v4",
-  "control_wait",
-];
 let session: Init | undefined;
 let active: Round | undefined;
 let lastCompleted = 0;
@@ -110,7 +101,7 @@ let blocked = false;
 let idleTimer: NodeJS.Timeout | undefined;
 const IDLE_MS = 60 * 60 * 1000;
 const FINISHED_MS = 5_000;
-const OUTPUT_MARKER = "[ego-mcp-v1]\n";
+const OUTPUT_MARKER = "[ego-mcp-v2]\n";
 
 function armIdleTimer(finished: boolean): void {
   // In the embedded host exit(0) releases this Runtime only. Do not keep the
@@ -146,7 +137,7 @@ function checkRound(input: Protocol): Round {
     active.ending ||
     active.phase ||
     active.id !== lastCompleted + 1 ||
-    input?.version !== 1 ||
+    input?.version !== VERSION ||
     !nonEmpty(input.generation) ||
     (session && (input.generation !== session.generation || !isCurrentRound()))
   ) {
@@ -165,7 +156,7 @@ function publish(
   const file = join(session.control_dir, name + ".json");
   const temp = file + "." + randomUUID() + ".tmp";
   const record = {
-    version: 1,
+    version: VERSION,
     generation: session.generation,
     round_id: round.id,
     ...fields,
@@ -256,6 +247,7 @@ function watchCancellation(round: Round): void {
 }
 
 const control = Object.freeze({
+  version: VERSION,
   init(input: Init) {
     const round = checkRound(input);
     if (session || round.id !== 1)
@@ -271,7 +263,7 @@ const control = Object.freeze({
       });
       if (globalThis.ego?.helpers) globalThis.ego.helpers[name] = helper;
     }
-    session = { version: 1, generation: input.generation, control_dir };
+    session = { version: VERSION, generation: input.generation, control_dir };
     round.phase = "init";
     setMcpMode(true);
     enterMcpRound(round.id);
@@ -285,7 +277,7 @@ const control = Object.freeze({
       readFileSync(join(session.control_dir, "init.json"), "utf8"),
     );
     if (
-      init.version !== 1 ||
+      init.version !== VERSION ||
       init.generation !== session.generation ||
       init.phase !== "init" ||
       init.round_id !== 1 ||
@@ -398,8 +390,6 @@ function diagnostic(error: unknown, entered: boolean) {
     const code =
       [value?.error_code, value?.code, value?.name].find(nonEmpty) ?? "Error";
     const message = nonEmpty(value?.message) ? value.message : String(error);
-    const operation = nonEmpty(value?.operation) ? value.operation : undefined;
-    const details = JSON.stringify(value?.details);
     return {
       code: summaryText(code, 256),
       message: summaryText(message, 8192),
@@ -410,11 +400,6 @@ function diagnostic(error: unknown, entered: boolean) {
           message_bytes: Buffer.byteLength(message),
           message_sha256: createHash("sha256").update(message).digest("hex"),
         }),
-      operation: operation && summaryText(operation, 256),
-      details:
-        details && Buffer.byteLength(details) <= 16 * 1024
-          ? JSON.parse(details)
-          : undefined,
     };
   } catch {
     return {
@@ -463,15 +448,28 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
   const entered = round.phase === "entered";
   const result = entered
     ? taskResult(!!thrown)
-    : { task: null, pages: [], control: undefined, uncertain: false };
+    : {
+        task: null,
+        pages: [],
+        control: undefined,
+        uncertain: false,
+        needsReset: false,
+      };
   // A takeover can arrive after finish() has already closed some tabs.
   // The first control signal protects output, but cannot certify the action.
   if (result.uncertain) freezeUnconfirmedRound();
-  if (entered && !thrown && !hardStop()) await runRoundFinalizers(deadline);
+  if (entered && !thrown && !hardStop() && !result.needsReset)
+    await runRoundFinalizers(deadline);
   if (!isCurrentRound()) return;
   // A prior takeover still suppresses all output, but it cannot turn an
   // unconfirmed stop into a recoverable task by masking cleanup failure.
   if (!roundCommandsConfirmed() || mcpCleanupFailed()) freezeUnconfirmedRound();
+  const restoreUnconfirmed = downloadRestoreUnconfirmed();
+  if (
+    result.needsReset &&
+    (restoreUnconfirmed || round.verification || hardStop())
+  )
+    freezeUnconfirmedRound();
   const stop = blocked
     ? {
         code: "EGO_MCP_OUTCOME_UNKNOWN",
@@ -481,37 +479,44 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
   // A confirmed handoff is successful but still hits the output barrier.
   // Never forward logs, finalizers, files or page state after losing control.
   const handedOff = !blocked && result.control?.kind === "handed_off";
-  const status =
-    stop && !handedOff
+  const needsReset = result.needsReset && !stop;
+  const withheld = !!stop || needsReset;
+  const status = needsReset
+    ? "reset_required"
+    : stop && !handedOff
       ? "stopped"
       : thrown || !entered
         ? "failed"
         : "completed";
-  const notices = stop || thrown ? [] : roundNotices();
-  const published = stop ? [] : roundArtifacts();
-  if (clean) await discardPrivateCaptures(deadline, published);
+  const notices = withheld || thrown ? [] : roundNotices();
+  if (clean) await discardPrivateCaptures(deadline, withheld);
   if (!isCurrentRound()) return;
   if (stop) discardMcpStreams(OUTPUT_MARKER);
   flushSink(process.stdout, !!thrown || handedOff, process.stderr);
+  if (needsReset) discardMcpStreams(OUTPUT_MARKER);
   publish(round.id + ".ended", round, {
     phase: "ended",
     run_id: round.run_id ?? null,
     execution: { entered, status },
     task: result.task,
-    control: blocked ? undefined : result.control,
-    pages: stop
+    control:
+      blocked && !(restoreUnconfirmed && result.control?.kind === "handed_off")
+        ? undefined
+        : result.control,
+    pages: withheld
       ? []
       : result.pages.map((p) => ({
           ...p,
           title: p.title && summaryText(p.title, 128),
         })),
     notices: notices.slice(0, 8).map((note) => summaryText(note, 512)),
-    artifacts: published,
-    file_saves: stop ? [] : roundFileSaves(),
+    ...(restoreUnconfirmed && { download_restore_unconfirmed: true }),
+    file_saves: withheld ? [] : roundFileSaves(),
     error: handedOff
       ? null
       : (stop ?? (status === "failed" ? diagnostic(error, entered) : null)),
   });
+  if (needsReset) blocked = true;
   return !blocked && result.task?.state === "finished";
 }
 
@@ -531,7 +536,6 @@ async function end(event: ScriptEvent): Promise<void> {
       if (event.thrown) return;
       publish(round.phase, round, {
         phase: round.phase,
-        capabilities,
         browser_instance: runtimeInstanceId(),
       });
     } else if (round.id >= 3) {

@@ -38,6 +38,8 @@ export type RoundStatusPage = {
 
 export type RoundSpaceStatus = {
   state: RoundSpaceState;
+  /** Only the final read of the active task failed, including its one retry. */
+  tabsUnavailable?: true;
   /** `null`: the Page list was not read. */
   pages: RoundStatusPage[] | null;
   /**

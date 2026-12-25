@@ -111,7 +111,7 @@ function checkCliAndSession() {
   );
   assert.match(help, /await page.screenshot/);
   assert.match(help, /returns:string/);
-  assert.doesNotMatch(help, /emit\?|\[ego-mcp-v1\]/);
+  assert.doesNotMatch(help, /emit\?|\[ego-mcp-v2\]/);
   execute('throw new Error("cli-error")', undefined, 1);
   execute(
     'const task=await createTaskSpace("CLI hint");const page=task.page("p1");await page.locator("button")',
@@ -255,7 +255,16 @@ async function checkRepl() {
         'void process.once("uncaughtException",e=>seen.push(e.message))',
         'void setTimeout(()=>{ throw Error("routed") },10); await new Promise(resolve=>setTimeout(resolve,80))',
         'seen.join(",")',
-        "void Promise.resolve().then(()=>egoBrowser.snapshot)",
+        'const broken = e=>{seen.push(e.message); if(seen.length<5) throw new Error("listener-threw")}',
+        'void process.on("uncaughtException",broken)',
+        'void setTimeout(()=>{ throw Error("sync") },10); await new Promise(resolve=>setTimeout(resolve,80))',
+        'void process.off("uncaughtException",broken)',
+        'const rejected = async e=>{seen.push(e.message); if(seen.length<5) throw new Error("listener-rejected")}',
+        'void process.on("uncaughtException",rejected)',
+        'void setTimeout(()=>{ throw Error("async") },10); await new Promise(resolve=>setTimeout(resolve,80))',
+        'void process.off("uncaughtException",rejected)',
+        'seen.join(",")',
+        "egoBrowser.snapshot",
         "await new Promise(resolve=>setImmediate(resolve))",
         'void Promise.reject(Error("private-after-stop"))',
         "await new Promise(resolve=>setImmediate(resolve))",
@@ -274,16 +283,22 @@ async function checkRepl() {
   );
   // The REPL also inspects the rejected Promise as a value. Count only
   // uncaught diagnostics, and check that subsequent inputs still run.
-  assert.deepEqual(transcript.match(/Uncaught [^\r\n]+/g), [
-    "Uncaught Error: x",
-    "Uncaught TypeError: page URL must be a non-empty string",
-    "Uncaught Error: repl-await",
-    "Uncaught Error: same",
-    "Uncaught Error: prior",
-    "Uncaught Error: cell",
-    "Uncaught Error: timer",
-    "Uncaught Error: repl-error",
-  ]);
+  const diagnostics = transcript.match(/Uncaught [^\r\n]+/g);
+  assert.deepEqual(
+    diagnostics.filter((line) => !line.includes("skill-stale")),
+    [
+      "Uncaught Error: x",
+      "Uncaught TypeError: page URL must be a non-empty string",
+      "Uncaught Error: repl-await",
+      "Uncaught Error: same",
+      "Uncaught Error: prior",
+      "Uncaught Error: cell",
+      "Uncaught Error: timer",
+      "Uncaught Error: repl-error",
+      "Uncaught Error: listener-threw",
+      "Uncaught Error: listener-rejected",
+    ],
+  );
   assert.match(
     transcript,
     /'value-43'[\s\S]*'value-44'[\s\S]*'value-45'\s+repl> 'caught'/,
@@ -293,10 +308,10 @@ async function checkRepl() {
     /731\s+repl> 1731[\s\S]*732\s+repl> 1732[\s\S]*733\s+repl> 1733[\s\S]*734\s+repl> 1734\s+repl> 'timer'/,
   );
   assert.match(transcript, /Uncaught Error: repl-error\s+repl> 'value'/);
-  assert.doesNotMatch(transcript, /\[ego-mcp-v1\]/);
+  assert.doesNotMatch(transcript, /\[ego-mcp-v2\]/);
   assert.match(
     transcript,
-    /repl> 'routed'[\s\S]*skill-stale[\s\S]*'checked-stop'/,
+    /repl> 'routed'[\s\S]*'routed,sync,async'[\s\S]*skill-stale[\s\S]*'checked-stop'/,
   );
   assert.equal(transcript.match(/\[ego-browser:skill-stale\]/g)?.length, 1);
   assert.doesNotMatch(transcript, /private-after-stop/);
@@ -305,7 +320,7 @@ async function checkRepl() {
 
 async function checkMcpDialog() {
   const session = "dialog-" + randomUUID();
-  const generation = { version: 1, generation: randomUUID() };
+  const generation = { version: 2, generation: randomUUID() };
   const dir = (name) => mkdirSync(join(root, name), { recursive: true });
   const control_dir = dir("control");
   const paths = {
@@ -333,6 +348,8 @@ async function checkMcpDialog() {
   let task = null;
   const file_limits = {
     max_artifacts: 128,
+    capture_files_left: 384,
+    capture_bytes_left: 1024 ** 3,
     max_file_bytes: 1024 ** 3,
     max_space_bytes: 1024 ** 3,
     max_space_files: 512,
@@ -363,12 +380,12 @@ async function checkMcpDialog() {
     assert.equal(result.execution.status, status, JSON.stringify(result.error));
     assert.deepEqual(result.control, control);
     if (result.task?.state === "user_control") {
-      assert.equal(out, "[ego-mcp-v1]");
+      assert.equal(out, "[ego-mcp-v2]");
       assert.deepEqual(result.pages, []);
-      assert.deepEqual(result.artifacts, []);
+      assert.deepEqual(result.file_saves, []);
       if (status === "completed") assert.equal(result.error, null);
     }
-    assert.match(out, /^\[ego-mcp-v1\]/);
+    assert.match(out, /^\[ego-mcp-v2\]/);
     task = result.task;
     return out;
   }
@@ -477,7 +494,7 @@ async function checkMcpDialog() {
     { kind: "handed_off" },
     (stderr) => assert.equal(stderr.trim(), ""),
   );
-  assert.equal(output, "[ego-mcp-v1]");
+  assert.equal(output, "[ego-mcp-v2]");
   verifyReturn(10000);
   assert.equal((await fixtureExit)[0], 0);
   assert.match(

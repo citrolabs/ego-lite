@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { parse } from "acorn";
 
 import { formatCliLogValue } from "./format.js";
+import { drainDownloadArtifacts } from "./driver/downloads.js";
 import * as helpers from "./helpers.js";
 import {
   appendPageMethodHint,
@@ -123,19 +124,23 @@ async function execute(
     flushSink(stdout, true, stderr);
     throw userScriptSyntaxError(code, error);
   }
+  const finish = async (thrown: boolean) => {
+    await finalizeRoundStatus({ thrown });
+    // Cleanup may still report a takeover or an unconfirmed download reset.
+    await drainDownloadArtifacts();
+    flushSink(stdout, thrown, stderr);
+  };
   try {
     await fn(...values);
   } catch (error) {
     // The thrown Error surfaces the hard-stop message on its own, so flush as a thrown
     // completion (drop the buffer, stay silent) and let it propagate. A script that
     // failed for another reason still reports where its task spaces were left.
-    await finalizeRoundStatus({ thrown: true });
-    flushSink(stdout, true, stderr);
+    await finish(true);
     if (!hardStop()) appendPageMethodHint(error);
     throw addPageContextHint(error);
   }
-  await finalizeRoundStatus();
-  flushSink(stdout, false, stderr);
+  await finish(false);
 }
 
 function userScriptSyntaxError(code: string, original: unknown): SyntaxError {
