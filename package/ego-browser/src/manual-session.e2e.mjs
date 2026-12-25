@@ -64,13 +64,20 @@ const browser = spawn(
 );
 const exited = once(browser, "exit");
 
-function execute(code, session, expectedExit = 0, checkError) {
+function execute(
+  code,
+  session,
+  expectedExit = 0,
+  checkError,
+  source = "stdin",
+) {
   assert.equal(browser.exitCode, null);
   const flags = session ? ["--session", session, "--timeout-ms=15000"] : [];
+  if (source === "-e") flags.push("-e", code);
   const result = spawnSync(cli, [...args, ...flags], {
     env,
     cwd,
-    input: code,
+    input: source === "-e" ? undefined : code,
     encoding: "utf8",
     timeout: 25000,
   });
@@ -111,6 +118,14 @@ function checkCliAndSession() {
     1,
     checkLocatorHint,
   );
+  // Detached rejections in ordinary -e scripts still reach the fatal handler.
+  execute(
+    'const task=await useTaskSpace("CLI hint");const page=task.page("p1");void Promise.resolve().then(()=>page.locator("button"))',
+    undefined,
+    1,
+    checkLocatorHint,
+    "-e",
+  );
   execute(
     'const task=await useTaskSpace("CLI hint");await task.finish({keep:[]})',
   );
@@ -133,6 +148,7 @@ function checkCliAndSession() {
     ),
     "p1",
   );
+  execute('await page.locator("button")', session, 1, checkLocatorHint);
   assert.equal(
     run(
       'await page.goto("data:text/html,%3Ctitle%3Efixture-page%3C/title%3E");await page.title()',
@@ -198,6 +214,19 @@ async function checkRepl() {
         "typeof downloadPath",
         'typeof help("page.screenshot")',
         'help("page.screenshot").includes("emit?")',
+        'const task=await createTaskSpace("REPL fixture")',
+        'const page=task.page("p1")',
+        // Yield between failures so Node can report each detached rejection.
+        'Promise.reject(new Error("x"))',
+        "await new Promise(resolve => setImmediate(resolve))",
+        'label+"-"+(n+2)',
+        'void page.goto("")',
+        "await new Promise(resolve => setImmediate(resolve))",
+        'label+"-"+(n+3)',
+        'await Promise.reject(new Error("repl-await"))',
+        'label+"-"+(n+4)',
+        'await Promise.reject(new Error("caught")).catch(error => error.message)',
+        "void (await task.finish({keep:[]}))",
         'throw new Error("repl-error")',
         "label",
         ".exit",
@@ -211,6 +240,18 @@ async function checkRepl() {
   assert.match(
     transcript,
     /repl> 'undefined'\s+repl> 'undefined'\s+repl> 'string'\s+repl> false/,
+  );
+  // The REPL also inspects the rejected Promise as a value. Count only
+  // uncaught diagnostics, and check that subsequent inputs still run.
+  assert.deepEqual(transcript.match(/Uncaught [^\r\n]+/g), [
+    "Uncaught Error: x",
+    "Uncaught TypeError: page URL must be a non-empty string",
+    "Uncaught Error: repl-await",
+    "Uncaught Error: repl-error",
+  ]);
+  assert.match(
+    transcript,
+    /'value-43'[\s\S]*'value-44'[\s\S]*'value-45'\s+repl> 'caught'/,
   );
   assert.match(transcript, /Uncaught Error: repl-error\s+repl> 'value'/);
   assert.doesNotMatch(transcript, /\[ego-mcp-v1\]/);

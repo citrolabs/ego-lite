@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { createTaskSpaceHandle } from "../dist/src/page-model.js";
 import { runMain } from "../dist/src/run.js";
@@ -37,6 +38,40 @@ test("only an uncaught call on a Page gains one hint after its native stack", as
     appendPageMethodHint(error);
     assert.equal(error.stack.match(hint)?.length, 1);
   }
+});
+
+test("embedded diagnostics release detached rejections when the host switches to the REPL", () => {
+  const sdk = new URL("../dist/out/index.js", import.meta.url).href;
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--unhandled-rejections=throw",
+      "--input-type=module",
+      "--eval",
+      `
+    import assert from "node:assert/strict";
+    globalThis.__egoNodeOutputCapture = {};
+    const preload = () => assert.fail("preload still active");
+    process.prependListener("unhandledRejection", preload);
+    await import(${JSON.stringify(sdk)});
+    const other = () => {};
+    process.on("unhandledRejection", other);
+    process.off("unhandledRejection", preload);
+    assert.deepEqual(process.listeners("unhandledRejection"), [other]);
+    process.off("unhandledRejection", other);
+    const reported = [];
+    const report = (error, origin) => reported.push([error, origin]);
+    process.on("uncaughtException", report);
+    const failure = new Error("unawaited");
+    Promise.reject(failure);
+    await new Promise(resolve => setImmediate(resolve));
+    process.off("uncaughtException", report);
+    assert.deepEqual(reported, [[failure, "unhandledRejection"]]);
+  `,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test("caught errors and unsupported feature checks keep native behavior", () => {

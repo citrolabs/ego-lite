@@ -192,15 +192,23 @@ if (isDirectCli()) {
   installEgoSdk();
   // Only the embedded CLI owns fatal error handlers. Its handlers print the
   // stack and exit immediately, before lifecycle flush can see the error.
-  if (
+  const hostRejection =
     globalThis.__egoNodeOutputCapture &&
-    process.listenerCount("unhandledRejection")
-  ) {
+    process.listeners("unhandledRejection")[0];
+  if (hostRejection) {
     const onFatal = (reason: unknown) => {
       if (!isMcpMode() && !hardStop()) appendPageMethodHint(reason);
     };
     process.on("uncaughtExceptionMonitor", onFatal);
     process.prependListener("unhandledRejection", onFatal);
+    // The host removes its preload handlers before REPL or session input.
+    // A remaining rejection listener would suppress Node's REPL diagnostics.
+    process.on("removeListener", function detach(event, listener) {
+      if (event !== "unhandledRejection" || listener !== hostRejection) return;
+      process.off("removeListener", detach);
+      process.off("unhandledRejection", onFatal);
+      process.off("uncaughtExceptionMonitor", onFatal);
+    });
   }
   // Ordinary heredocs may exit without disposeEgoSdk(). Final cleanup is
   // synchronous and idempotent, which `exit` requires.
