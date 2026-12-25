@@ -387,6 +387,12 @@ test("MCP transfer and popup samples can be repeated without redeclaring top-lev
   }
   assert.match(help("download"), /var downloadPromise[\s\S]*15_000/);
   assert.match(help("download"), /inline.*exported.*device_only/);
+  for (const topic of ["page.fetch", "download", "network"]) {
+    assert.match(
+      help(topic),
+      /savedPath.*instead of .*body[\s\S]*file_download[\s\S]*Do not fetch it again/,
+    );
+  }
   assert.match(help("waiting"), /cleanup[\s\S]*timeout_ms/);
   assert.match(help("recovery"), /PREVIOUS_RUN/);
 });

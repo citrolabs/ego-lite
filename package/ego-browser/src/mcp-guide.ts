@@ -137,7 +137,7 @@ function detail(name: string): string | undefined {
     case "Page.evaluate":
       return 'See help("evaluate").';
     case "Page.fetch":
-      return 'See help("network").';
+      return 'With saveAs, the result has savedPath instead of body. Read saved text with the file_download tool using only session and file. Do not fetch it again. See help("network").';
     case "TaskSpace.cdp":
     case "Page.cdp":
       return 'See help("cdp"). Before clearing browser data, read help("clearing-state"). For permission requests see help("permissions").';

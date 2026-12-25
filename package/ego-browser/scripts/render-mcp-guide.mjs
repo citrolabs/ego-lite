@@ -153,12 +153,16 @@ export function renderMcpGuide(guide, supplements, clearing) {
         'egoRepl.downloadDir + "/report.pdf"',
       ),
       mcp("download"),
+      mcp("saved response"),
     ),
     evaluate: cli("JavaScript in the page"),
-    network: edit(
-      cli("Network requests"),
-      '"/absolute/path/image.png"',
-      'egoRepl.downloadDir + "/image.png"',
+    network: join(
+      edit(
+        cli("Network requests"),
+        '"/absolute/path/image.png"',
+        'egoRepl.downloadDir + "/image.png"',
+      ),
+      mcp("saved response"),
     ),
     cdp: join(cdp, mcp("cdp"), cli("CDP parameters and console events")),
     permissions: join(mcp("permissions"), permission),

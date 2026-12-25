@@ -212,8 +212,13 @@ Use `file_download` with the same `session` and the `file` returned for this sav
 Check delivery. `inline` includes the content, `exported` confirms a copy at the
 authorized destination, and `device_only` means the file is still on the browser device.
 A transfer confirmation id, browser path or filename cannot identify a saved version.
-For a direct link, use the actual file URL. `page.fetch` with `saveAs` also saves
-error pages. Check `ok` and `headers["content-type"]` before delivering the file.
+
+## saved response
+
+`page.fetch` with `saveAs` returns `savedPath` instead of `body` and can save error pages.
+Check `ok` and `headers["content-type"]`. Read saved text with the `file_download` tool
+using only `session` and `file`. Do not fetch it again. To export the same version,
+pass the same reference with `destination_path`.
 
 ## cdp
 
