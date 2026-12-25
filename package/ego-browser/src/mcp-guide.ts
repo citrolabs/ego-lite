@@ -141,7 +141,12 @@ function describe(entry: PublicApiEntry): string {
 
 function lookup(helpers: Record<string, unknown>, name: string): string {
   if (typeof name !== "string") return "Pass a name from help() as a string.";
-  const key = name
+  const normalized = name.trim();
+  if (normalized === "page" || normalized === "Page") return mcpTopics.pages;
+  if (/^files?$/i.test(normalized)) {
+    return `${mcpTopics.upload}\n\n${mcpTopics.download}`;
+  }
+  const key = normalized
     .replace(/^task\./, "TaskSpace.")
     .replace(/^page\./, "Page.")
     .replace(/^download\./, "Download.")

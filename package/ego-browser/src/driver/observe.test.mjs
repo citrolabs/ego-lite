@@ -241,6 +241,36 @@ test("captureScreenshot clips the currently visible scrolled viewport", async ()
   }
 });
 
+test("captureScreenshot enables captureBeyondViewport for an explicit clip", async () => {
+  const restore = setOverrides({
+    async writeFile() {},
+  });
+  try {
+    await withCdpRuntime(async ({ sent }) => {
+      await captureScreenshot("/tmp/ego-browser-explicit-clip-shot.png", {
+        clip: { x: 10, y: 900, width: 400, height: 800 },
+      });
+
+      const screenshot = sent.find(
+        (request) => request.method === "Page.captureScreenshot",
+      );
+      assert.deepEqual(screenshot.params, {
+        format: "png",
+        captureBeyondViewport: true,
+        clip: {
+          x: 10,
+          y: 900,
+          width: 400,
+          height: 800,
+          scale: 0.5,
+        },
+      });
+    });
+  } finally {
+    restore();
+  }
+});
+
 test("captureScreenshot keeps CSS-pixel sizing when scale is explicit", async () => {
   const restore = setOverrides({
     async writeFile() {},
