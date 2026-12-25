@@ -7141,6 +7141,37 @@ test("Page keyboard omits synthetic dispatch while file input stays target-scope
   });
 });
 
+test("Page.setInputFiles freezes the selection, retries lookup but never repeats a dispatched upload", async () => {
+  await withFixture(async (fixture) => {
+    let lookups = 0;
+    const submitted = [];
+    const task = taskForRound(fixture, "round-a", {
+      async cdp(method, ...args) {
+        const result = await fixture.services.cdp(method, ...args);
+        if (
+          method === "Runtime.callFunctionOn" &&
+          args[0].functionDeclaration?.includes("resolveFileInputForUpload") &&
+          ++lookups === 1
+        ) {
+          throw new Error("Execution context was destroyed.");
+        }
+        if (method === "DOM.setFileInputFiles") {
+          submitted.push(args[0].files);
+          throw new Error("Execution context was destroyed.");
+        }
+        return result;
+      },
+    });
+    const page = await openTestPage(task, "https://example.test/upload");
+    const paths = ["/tmp/approved.txt"];
+    const selecting = page.setInputFiles("#upload", paths);
+    paths[0] = "/tmp/other.txt";
+    await assert.rejects(selecting, /Execution context was destroyed/);
+    assert.equal(lookups, 2);
+    assert.deepEqual(submitted, [["/tmp/approved.txt"]]);
+  });
+});
+
 test("Page.setInputFiles resolves labels without opening a system chooser", async () => {
   await withFixture(async (fixture) => {
     const task = taskForRound(fixture, "round-a");
@@ -7847,8 +7878,14 @@ test("Page.waitForEvent exposes a Playwright-style download object", async () =>
     assert.equal(await readFile(outputPath, "utf8"), "download body");
     await download.cancel();
     await download.delete();
+    const { waitBy } = calls[0][2];
+    assert.ok(Number.isFinite(waitBy));
     assert.deepEqual(calls.slice(0, 2), [
-      ["prepare", source.targetId, { timeoutMs: 1_000, spaceId: task.id }],
+      [
+        "prepare",
+        source.targetId,
+        { timeoutMs: 1_000, spaceId: task.id, waitBy },
+      ],
       ["ready", `session:${source.targetId}`],
     ]);
     assert.deepEqual(calls.slice(-3), [

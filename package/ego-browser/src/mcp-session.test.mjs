@@ -262,7 +262,7 @@ async function embedded(scenario, modules, option) {
       "round_deadline",
       "managed_file_limits",
       "managed_file_paths",
-      "managed_files_v3",
+      "managed_files_v4",
       "control_wait",
     ]);
     assert.equal(init.out + probe.out, "");
@@ -2452,7 +2452,7 @@ for (const fault of ["stat", "unlink"]) {
           try {
             await assert.rejects(post("first"), {
               code: "FILE_SAVE_UNCONFIRMED",
-              saved: published,
+              saved: published ? null : false,
             });
           } finally {
             fs.promises.open = open;
@@ -2473,12 +2473,17 @@ for (const fault of ["stat", "unlink"]) {
       assert.deepEqual(
         result.file_saves.map(({ stage, saved, code }) => [stage, saved, code]),
         [
-          ["response_received", published, "FILE_SAVE_UNCONFIRMED"],
+          [
+            "response_received",
+            published ? null : false,
+            "FILE_SAVE_UNCONFIRMED",
+          ],
           ["before_request", false, "FILE_SAVE_FAILED"],
           ["before_capture", false, "FILE_SAVE_FAILED"],
           ["captured", true, undefined],
         ],
       );
+      assert.equal(result.file_saves[0].cleanup_failed, true);
       assert.equal(
         calls.filter(
           ([method, params]) =>
@@ -3321,6 +3326,43 @@ test("an expired ownership read cannot claim the file or freeze a verified reset
     assert.equal((await run(() => page.info())).execution.status, "completed");
   }));
 
+for (const action of ["keep", "close", "handOff"]) {
+  test(`a pending download is drained before task exits via ${action}`, () =>
+    check(async ({ assert, run, calls }, mode) => {
+      const armed = Promise.withResolvers();
+      const send = ego.sendCDPMessage;
+      ego.sendCDPMessage = function (payload) {
+        const { method, params } = JSON.parse(payload);
+        send.call(this, payload);
+        if (
+          method === "Page.setDownloadBehavior" &&
+          params.behavior === "allowAndName"
+        )
+          armed.resolve();
+      };
+      const result = await run(async () => {
+        const task = await createTaskSpace("test");
+        void task.page("p1").waitForEvent("download", { timeout: 2000 });
+        await armed.promise;
+        if (mode === "handOff") await task.handOff();
+        else await task.finish({ keep: mode === "keep" ? ["p1"] : [] });
+      });
+      assert.equal(result.execution.status, "completed", result.error?.message);
+      assert.equal(
+        result.task.state,
+        mode === "handOff" ? "user_control" : "finished",
+      );
+      if (mode === "handOff")
+        assert.deepEqual(result.control, { kind: "handed_off" });
+      assert.deepEqual(
+        calls
+          .filter(([method]) => method === "Page.setDownloadBehavior")
+          .map(([, params]) => params.behavior),
+        ["allowAndName", "default"],
+      );
+    }, action));
+}
+
 test("different Profiles restore download behavior independently across Runtimes", () =>
   check(async ({ assert, run, modules }) => {
     const same = await import(modules + "driver/downloads.js");
@@ -3705,6 +3747,7 @@ test("manual Session preserves the process sink without enabling the MCP timer o
 for (const mode of [
   "copy",
   "screenshot",
+  "explicit-handoff",
   "private-handoff",
   "private-error",
   "io-error",
@@ -3745,9 +3788,10 @@ for (const mode of [
             async () => {
               onAmbientCleanup(() => cleaning.resolve());
               console.log("private");
-              if (mode === "private-handoff" || mode === "private-error") {
+              if (mode.endsWith("-handoff") || mode === "private-error") {
                 const task = await createTaskSpace("test");
-                void reserveScreenshot("p1", undefined).record(
+                const path = mode === "explicit-handoff" ? file : undefined;
+                void reserveScreenshot("p1", path).record(
                   Buffer.from("pending"),
                 );
                 await started.promise;
@@ -3786,11 +3830,30 @@ for (const mode of [
           if (mode !== "timeout") release.resolve();
           const result = await first;
           assert.equal(attempts, 1);
-          assert.deepEqual(result.artifacts, []);
-          if (mode === "private-handoff" || mode === "private-error") {
+          if (mode === "copy" || mode === "screenshot") {
+            assert.equal(result.artifacts.length, 1);
+            assert.equal(result.file_saves.length, 1);
+            const [item] = result.artifacts;
+            const [fact] = result.file_saves;
+            assert.equal(
+              item.kind,
+              mode === "copy" ? "download" : "screenshot",
+            );
+            assert.equal(item.source, "downloads");
+            assert.equal(item.name, "same.png");
+            assert.equal(item.size_bytes, fs.statSync(file).size);
+            assert.equal(fact.saved, true);
+            assert.equal(fact.code, undefined);
+            assert.equal(fact.name, item.name);
+            assert.equal(fact.sha256, item.sha256);
+            assert.equal(fact.size_bytes, item.size_bytes);
+          } else assert.deepEqual(result.artifacts, []);
+          if (mode.endsWith("-handoff") || mode === "private-error") {
             if (mode === "private-error")
               assert.equal(result.error.message, "sibling failed");
             else assert.equal(result.control?.kind, "handed_off");
+            if (mode === "explicit-handoff")
+              assert.equal(fs.readFileSync(file, "utf8"), "pending");
             assert.deepEqual(result.file_saves, []);
             assert.deepEqual(fs.readdirSync(paths.screenshot_dir), []);
             return;

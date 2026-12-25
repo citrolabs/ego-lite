@@ -2,7 +2,7 @@ import {
   appendPageMethodHint,
   resetPageMethodHint,
 } from "./page-method-hint.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -100,7 +100,7 @@ const capabilities = [
   "round_deadline",
   "managed_file_limits",
   "managed_file_paths",
-  "managed_files_v3",
+  "managed_files_v4",
   "control_wait",
 ];
 let session: Init | undefined;
@@ -391,7 +391,7 @@ function summaryText(value: string, limit: number): string {
     : value.toWellFormed();
 }
 
-function diagnostic(error: unknown) {
+function diagnostic(error: unknown, entered: boolean) {
   appendPageMethodHint(error);
   try {
     const value = error as Record<string, unknown>;
@@ -403,6 +403,13 @@ function diagnostic(error: unknown) {
     return {
       code: summaryText(code, 256),
       message: summaryText(message, 8192),
+      // The Node parser can quote a long input line in its error. Verify
+      // that diagnostic against stderr without duplicating it in the receipt.
+      ...(!entered &&
+        message.length > 8192 && {
+          message_bytes: Buffer.byteLength(message),
+          message_sha256: createHash("sha256").update(message).digest("hex"),
+        }),
       operation: operation && summaryText(operation, 256),
       details:
         details && Buffer.byteLength(details) <= 16 * 1024
@@ -503,7 +510,7 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
     file_saves: stop ? [] : roundFileSaves(),
     error: handedOff
       ? null
-      : (stop ?? (status === "failed" ? diagnostic(error) : null)),
+      : (stop ?? (status === "failed" ? diagnostic(error, entered) : null)),
   });
   return !blocked && result.task?.state === "finished";
 }

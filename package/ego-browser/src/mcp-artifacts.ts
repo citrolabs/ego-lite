@@ -16,6 +16,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { ambientAbortSignal } from "./plugin-hooks.js";
 import { assertDownloadPath } from "./driver/file-path.js";
 import {
   type DownloadSource,
@@ -41,12 +42,15 @@ export type RoundFiles = {
   directory_ids?: [string, string][];
   usageUncertain?: boolean;
   file_limits?: {
+    // Live imports from this session only, as [name, byte count, SHA-256].
+    upload_versions?: [string, number, string][];
     max_artifacts: number;
     max_file_bytes: number;
     max_space_bytes: number;
     max_space_files: number;
     used_bytes: number;
     used_files: number;
+    usage_unavailable?: boolean;
     // Older MCP servers send only the aggregate limits.
     capture_files_left?: number;
     capture_bytes_left?: number;
@@ -85,6 +89,7 @@ type FileSave = {
     | "captured"
     | "download_received";
   saved: boolean | null;
+  cleanup_failed?: true;
   sha256?: string;
   size_bytes?: number;
   name?: string;
@@ -195,15 +200,95 @@ function contains(dir: string, path: string): boolean {
   return !isAbsolute(name) && name !== ".." && !name.startsWith(".." + sep);
 }
 
-// Both direct file inputs and intercepted choosers can await a page after
-// uploadPath() resolved. Check again in the turn that sends the selection.
-export function verifyManagedFileInputs(paths: string[]): void {
-  if (!isMcpMode() || !paths.length) return;
+function unavailableInput(): never {
+  throw Object.assign(
+    new Error(
+      "The selected file changed, expired or is unavailable. Check the original file before uploading.",
+    ),
+    { code: "FILE_VERSION_UNAVAILABLE" },
+  );
+}
+
+async function digestFile(
+  path: string,
+  handle: FileHandle,
+  signal?: AbortSignal,
+) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path, {
+    fd: handle,
+    autoClose: false,
+    signal,
+  }))
+    hash.update(chunk);
+  return hash.digest("hex");
+}
+
+// A chooser and a direct input both send paths to Chromium. Validate only
+// selected imports, then recheck the whole selection after the last await.
+export async function withVerifiedFileInputs(
+  paths: string[],
+  send: () => Promise<void>,
+): Promise<void> {
+  if (!isMcpMode() || !paths.length) return send();
   assertMcpOperation();
-  for (const [dir, identity] of roundFiles().directories) {
-    if (paths.some((path) => contains(dir, path)))
-      verifyDirectory(dir, identity);
+  const files = roundFiles();
+  const checked = new Map<string, BigIntStats>();
+  for (const path of paths) {
+    if (checked.has(path)) continue;
+    const dir = [...files.directories.keys()].find((d) => contains(d, path));
+    if (!dir) continue;
+    verifyDirectory(dir, files.directories.get(dir));
+    if (dirname(path) !== dir) blockedPath();
+    const identity = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!identity?.isFile() || !identity.ino || identity.nlink !== 1n)
+      unavailableInput();
+    checked.set(path, identity);
+    if (dir !== files.upload_dir) continue;
+    const version = files.file_limits?.upload_versions?.find(
+      ([name]) => name === basename(path),
+    );
+    if (!version || identity.size !== BigInt(version[1])) unavailableInput();
+    const input = await open(path, readFlags).catch(unavailableInput);
+    try {
+      assertMcpOperation();
+      if (
+        !sameFileVersion(await input.stat({ bigint: true }), identity) ||
+        (await digestFile(path, input, ambientAbortSignal())) !== version[2]
+      )
+        unavailableInput();
+    } finally {
+      await input.close();
+    }
   }
+  assertMcpOperation();
+  // A spelling outside the managed roots may still resolve to a selected
+  // import. Reject aliases at dispatch so they cannot skip the version check.
+  for (const path of paths) {
+    if (checked.has(path)) continue;
+    let actual: string;
+    try {
+      actual = realpathSync.native(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      unavailableInput();
+    }
+    for (const dir of files.directories.keys()) {
+      if (contains(realpathSync.native(dir), actual)) blockedPath();
+    }
+  }
+  for (const [path, identity] of checked) {
+    const dir = dirname(path);
+    verifyDirectory(dir, files.directories.get(dir));
+    if (
+      !sameFileVersion(
+        lstatSync(path, { bigint: true, throwIfNoEntry: false }),
+        identity,
+      )
+    )
+      unavailableInput();
+  }
+  return send();
 }
 
 class SaveError extends Error {
@@ -328,6 +413,11 @@ function checkQuota(
       "Managed storage usage is uncertain until the next round. Check saved files before continuing.",
     );
   const limits = files.file_limits;
+  if (limits?.usage_unavailable)
+    throw new SaveError(
+      "DEVICE_STORAGE_UNAVAILABLE",
+      "Managed storage usage could not be measured. Check storage before saving.",
+    );
   const captureBudget =
     target === "screenshots" &&
     (limits?.capture_files_left !== undefined ||
@@ -534,15 +624,8 @@ async function discardCapture(
   const handle = await open(path, readFlags);
   try {
     if (!sameFileVersion(fstatSync(handle.fd, { bigint: true }), file)) return;
-    const hash = createHash("sha256");
-    for await (const chunk of createReadStream(path, {
-      fd: handle,
-      autoClose: false,
-      signal,
-    }))
-      hash.update(chunk);
     if (
-      hash.digest("hex") !== sha256 ||
+      (await digestFile(path, handle, signal)) !== sha256 ||
       signal.aborted ||
       files !== current ||
       Date.now() >= deadline
@@ -618,8 +701,15 @@ async function writeNew(
   path: string,
   source: Buffer | { handle: FileHandle; verify: () => void; size: number },
   fact: FileSave,
-): Promise<{ size_bytes: number; sha256: string }> {
-  const managed = fact.target !== "external";
+  screenshot?: Pick<
+    Artifact,
+    "sequence" | "page" | "emit" | "mime_type" | "width" | "height"
+  >,
+): Promise<void> {
+  const target = fact.target;
+  if (target === "rejected") blockedPath();
+  const managed = target !== "external";
+  const requestedPath = path;
   let temp: string;
   const hash = createHash("sha256");
   let created = false;
@@ -629,7 +719,7 @@ async function writeNew(
   try {
     size = Buffer.isBuffer(source) ? source.length : source.size;
     if (managed) {
-      checkQuota(files, size, fact.target);
+      checkQuota(files, size, target);
       directory = files.directories.get(dirname(path));
     } else {
       await mkdir(dirname(path), { recursive: true });
@@ -674,7 +764,9 @@ async function writeNew(
       blockedPath();
     try {
       await link(temp, path);
-      fact.saved = true;
+      // The directory can move before link returns. Confirm the final name
+      // and its version after dropping the temporary name.
+      fact.saved = null;
     } catch (error) {
       // A failed link on a remote volume can still leave a destination.
       // Only a proven conflict can advise reusing the same Download.
@@ -710,18 +802,21 @@ async function writeNew(
         ))
     ) {
       if (managed) files.usageUncertain = true;
-      fact.code = "FILE_SAVE_UNCONFIRMED";
-      throw new SaveError(
-        fact.code,
-        "Could not verify temporary file cleanup. Check the destination and do not repeat the browser action.",
-        fact.saved,
-      );
+      fact.cleanup_failed = true;
+      if (fact.saved === false) {
+        fact.code = "FILE_SAVE_UNCONFIRMED";
+        throw new SaveError(
+          fact.code,
+          "Could not verify temporary file cleanup. Check the destination and do not repeat the browser action.",
+          false,
+        );
+      }
     }
     if (managed && fact.saved !== false) {
       files.file_limits.used_files++;
       files.file_limits.used_bytes += size;
       if (
-        fact.target === "screenshots" &&
+        target === "screenshots" &&
         files.file_limits.capture_files_left !== undefined
       ) {
         files.file_limits.capture_files_left--;
@@ -732,7 +827,8 @@ async function writeNew(
   let result: BigIntStats;
   try {
     verifyDirectory(dirname(path), directory);
-    result = lstatSync(path, { bigint: true });
+    // An external alias can move independently of its pinned directory.
+    result = lstatSync(requestedPath, { bigint: true });
   } catch {
     // A link may already have succeeded in a directory we can no longer verify.
   }
@@ -740,6 +836,7 @@ async function writeNew(
     !result ||
     !sameFile(result, owned) ||
     result.nlink !== 1n ||
+    result.birthtimeNs !== owned.birthtimeNs ||
     result.size !== BigInt(size) ||
     result.mtimeNs !== owned.mtimeNs
   ) {
@@ -751,16 +848,28 @@ async function writeNew(
       null,
     );
   }
+  fact.saved = true;
   delete fact.code;
+  if (!managed || current !== files) return;
   const sha256 = hash.digest("hex");
-  if (managed) {
-    fact.sha256 = sha256;
-    fact.size_bytes = size;
-  }
-  // A handoff or a failed sibling can stop record() after link succeeds.
-  if (fact.target === "screenshots" && current === files)
+  fact.sha256 = sha256;
+  fact.size_bytes = size;
+  // Record explicit saves in the same turn as verification, even if shutdown
+  // began during link(). The session still withholds all output on takeover.
+  // In-flight private copies instead remain eligible for round-end cleanup.
+  if (target === "screenshots") {
     privateCaptures.push({ path, directory, file: result, sha256, fact });
-  return { size_bytes: size, sha256 };
+    checkWrite();
+  }
+  artifacts.push({
+    kind: screenshot ? "screenshot" : "download",
+    source: target,
+    run_id: files.run_id,
+    name: fact.name,
+    sha256,
+    size_bytes: size,
+    ...screenshot,
+  });
 }
 
 /** Reserve order before the Page resolves. Capture the bytes exactly once. */
@@ -802,37 +911,34 @@ export function reserveScreenshot(
         if (external) await writeNew(files, path, bytes, external);
         if (!original) return;
         checkWrite();
-        const result = await writeNew(
+        const png =
+          bytes.length >= 24 &&
+          bytes.toString("ascii", 1, 4) === "PNG" &&
+          bytes.toString("ascii", 12, 16) === "IHDR";
+        await writeNew(
           files,
           original === explicit ? path : privatePath,
           bytes,
           original,
+          {
+            sequence: order,
+            page,
+            emit,
+            mime_type: "image/png",
+            width: png ? bytes.readUInt32BE(16) : undefined,
+            height: png ? bytes.readUInt32BE(20) : undefined,
+          },
         ).catch((error) => {
           if (!external?.saved || !(error instanceof SaveError)) throw error;
           throw new SaveError(
-            "FILE_SAVE_FAILED",
+            error.code === "DEVICE_STORAGE_UNAVAILABLE"
+              ? error.code
+              : "FILE_SAVE_FAILED",
             "The external screenshot was saved. The managed copy could not be confirmed. Check the external file.",
             true,
           );
         });
         checkWrite();
-        const png =
-          bytes.length >= 24 &&
-          bytes.toString("ascii", 1, 4) === "PNG" &&
-          bytes.toString("ascii", 12, 16) === "IHDR";
-        artifacts.push({
-          kind: "screenshot",
-          source: original === explicit ? "downloads" : "screenshots",
-          run_id: files.run_id,
-          name: original.name,
-          sequence: order,
-          page,
-          emit,
-          mime_type: "image/png",
-          width: png ? bytes.readUInt32BE(16) : undefined,
-          height: png ? bytes.readUInt32BE(20) : undefined,
-          ...result,
-        });
       });
     },
   };
@@ -860,28 +966,20 @@ export async function saveDownload(
   const fact =
     request ?? prepare(files, destination, "download", "download_received");
   await save(files, async () => {
-    const result = Buffer.isBuffer(input)
-      ? await writeNew(files, destination, input, fact)
-      : await withDownloadSource(input, (handle, verify) =>
-          writeNew(
-            files,
-            destination,
-            { handle, verify, size: Number(input.identity.size) },
-            fact,
-          ),
-        ).catch((error) => {
-          // writeNew already records and formats failures after opening.
-          if (error instanceof DownloadChanged) failed(fact, error);
-          throw error;
-        });
-    if (fact.target !== "downloads") return;
-    checkWrite();
-    artifacts.push({
-      kind: "download",
-      source: "downloads",
-      run_id: files.run_id,
-      name: fact.name,
-      ...result,
-    });
+    if (Buffer.isBuffer(input)) await writeNew(files, destination, input, fact);
+    else
+      await withDownloadSource(input, (handle, verify) =>
+        writeNew(
+          files,
+          destination,
+          { handle, verify, size: Number(input.identity.size) },
+          fact,
+        ),
+      ).catch((error) => {
+        // writeNew already records and formats failures after opening.
+        if (error instanceof DownloadChanged) failed(fact, error);
+        throw error;
+      });
+    if (fact.target === "downloads") checkWrite();
   });
 }

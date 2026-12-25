@@ -21,6 +21,7 @@ import {
   bufferOutput,
   createRoundConsole,
   installLifecycleFlush,
+  flushSink,
   hardStop,
   resetSink,
 } from "./output-sink.js";
@@ -237,16 +238,31 @@ function reportDetachedTerminalErrors() {
     return;
   const server = terminal.repl;
   process.addUncaughtExceptionCaptureCallback((reason: unknown) => {
-    if (hardStop()) return true;
+    // Only surface the owned stop message, once, without redrawing the prompt.
+    if (hardStop()) {
+      flushSink(process.stdout, false, process.stderr);
+      return true;
+    }
     if (
       "lastError" in server &&
       "underscoreErrAssigned" in server &&
       !server.underscoreErrAssigned
     )
       Reflect.set(server, "lastError", reason);
-    process.stdout.write(
-      "Uncaught " + inspect(reason, { customInspect: false }) + "\n",
-    );
+    // Like the standalone REPL, let registered listeners own the error.
+    // Redrawing its prompt here would prematurely advance the host queue.
+    const display = () =>
+      process.stdout.write(
+        "Uncaught " + inspect(reason, { customInspect: false }) + "\n",
+      );
+    if (process.listenerCount("uncaughtException")) {
+      process.nextTick(() => {
+        if (!hardStop() && !process.emit("uncaughtException", reason as Error))
+          display();
+      });
+    } else {
+      display();
+    }
     return true;
   });
 }

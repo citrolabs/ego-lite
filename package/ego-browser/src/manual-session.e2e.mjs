@@ -199,7 +199,7 @@ async function checkRepl() {
     transcript += chunk;
     if (
       sent &&
-      transcript.includes("repl> 'value'") &&
+      transcript.includes("repl> 'checked-stop'") &&
       !terminal.stdin.writableEnded
     )
       terminal.stdin.end();
@@ -251,6 +251,15 @@ async function checkRepl() {
         "_error.message",
         'throw new Error("repl-error")',
         "label",
+        "const seen=[]",
+        'void process.once("uncaughtException",e=>seen.push(e.message))',
+        'void setTimeout(()=>{ throw Error("routed") },10); await new Promise(resolve=>setTimeout(resolve,80))',
+        'seen.join(",")',
+        "void Promise.resolve().then(()=>egoBrowser.snapshot)",
+        "await new Promise(resolve=>setImmediate(resolve))",
+        'void Promise.reject(Error("private-after-stop"))',
+        "await new Promise(resolve=>setImmediate(resolve))",
+        '"checked-stop"',
         ".exit",
         "",
       ].join("\n"),
@@ -285,6 +294,12 @@ async function checkRepl() {
   );
   assert.match(transcript, /Uncaught Error: repl-error\s+repl> 'value'/);
   assert.doesNotMatch(transcript, /\[ego-mcp-v1\]/);
+  assert.match(
+    transcript,
+    /repl> 'routed'[\s\S]*skill-stale[\s\S]*'checked-stop'/,
+  );
+  assert.equal(transcript.match(/\[ego-browser:skill-stale\]/g)?.length, 1);
+  assert.doesNotMatch(transcript, /private-after-stop/);
   console.log("Interactive REPL passed");
 }
 

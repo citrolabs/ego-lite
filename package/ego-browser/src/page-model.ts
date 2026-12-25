@@ -151,7 +151,7 @@ import {
   subscribeUnhandledPageNotices,
   type UnhandledPageNotice,
 } from "./page-discovery.js";
-import { bufferOutput } from "./output-sink.js";
+import { bufferOutput, hardStop } from "./output-sink.js";
 import {
   addRoundStatusPage,
   forgetRoundSpaceStatus,
@@ -625,7 +625,7 @@ type PageModelServices = {
   ): () => void;
   prepareDownload(
     targetId: string,
-    options: { timeoutMs: number; spaceId: number },
+    options: { timeoutMs: number; waitBy: number; spaceId: number },
   ): DownloadInterception;
   now(): number;
   /** Absolute `now()` time at which the running element action gives up. */
@@ -1130,10 +1130,12 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
             options.spaceId,
           );
         },
-        async browserContextId() {
+        async browserContextId(timeoutMs) {
           const { targetInfo } = await baseDefaultServices.cdp(
             "Target.getTargetInfo",
             { targetId },
+            undefined,
+            timeoutMs,
           );
           return targetInfo?.browserContextId || "default";
         },
@@ -1518,10 +1520,31 @@ class TaskSpace {
     }
   }
 
+  // The Page sessions must still belong to this task when we reset their
+  // download behavior. Never drain another task's waits or completed files.
+  async #endDownloadWaits(): Promise<void> {
+    const prefix = `${this.spaceId}\0`;
+    const reason = new Error("The task ended its download wait.");
+    const cleanups: Promise<void>[] = [];
+    for (const [key, waits] of this.#services.pageWaiters) {
+      if (!key.startsWith(prefix)) continue;
+      const waiter = waits.download ?? waits.activeDownload;
+      if (waiter) cleanups.push(waiter.dispose(reason));
+    }
+    if (!cleanups.length) return;
+    await Promise.all(cleanups);
+    const stop = hardStop();
+    if (stop)
+      throw Object.assign(new Error(stop.message), { error_code: stop.code });
+    assertMcpOperation();
+    await checkMcpSpace(this.spaceId);
+  }
+
   /** Give control of this task space to the user while keeping Page state. */
   async handOff(): Promise<void> {
     this[touchRoundToken]();
     await this.#services.gate.withSpace(this.spaceId, async () => {
+      await this.#endDownloadWaits();
       await this.#reconcilePages();
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
@@ -1598,6 +1621,7 @@ class TaskSpace {
 
       const nothingLeft =
         keepsNothing || Object.keys(ledger.pages).length === 0;
+      await this.#endDownloadWaits();
       if (isMcpMode() && nothingLeft && protectedTabCount === 0) {
         // Closing the window implicitly closes every tab. A late arrival
         // must be inventoried before any destructive call is started.
@@ -2218,13 +2242,14 @@ type ArmedDownload = {
 
 type PendingDownload = {
   arm: Promise<ArmedDownload>;
+  dispose(reason: Error): Promise<void>;
 };
 
 /** The file chooser and download waits of one Page. */
 type PageWaiters = {
   fileChooser?: PendingFileChooser;
   download?: PendingDownload;
-  activeDownload?: Promise<void>;
+  activeDownload?: PendingDownload;
 };
 
 /** A file chooser intercepted before Chromium can open a native dialog. */
@@ -2821,48 +2846,79 @@ class Page {
   }
 
   #waitForDownload(timeoutMs: number): Promise<Download> {
-    if (this.#waiters.download || this.#waiters.activeDownload) {
+    const waits = this.#waiters;
+    if (waits.download || waits.activeDownload) {
       throw new Error("this Page already has an active download wait");
     }
-    const pending: PendingDownload = {
-      arm: (async () => {
-        const page = await this.#resolve();
-        return this.#services.gate.withPage(page, async ({ sessionId }) => {
-          const interception = this.#services.prepareDownload(page.targetId, {
+    // Include Page resolution, the gate queue and session attachment in the
+    // same deadline. A late read must never create a new interception.
+    const waitBy = Date.now() + timeoutMs;
+    const controller = new AbortController();
+    const stopped = Promise.withResolvers<never>();
+    const timeout = () =>
+      new Error(`page.waitForEvent("download") timed out after ${timeoutMs}ms`);
+    const cancelArm = (reason: Error) => {
+      controller.abort(reason);
+      stopped.reject(reason);
+    };
+    const timer = setTimeout(() => cancelArm(timeout()), timeoutMs);
+    const unregister = onAmbientCleanup((reason) =>
+      cancelArm(reason ?? new Error("the site plugin was cancelled")),
+    );
+    let interception: DownloadInterception | undefined;
+    const remaining = () => {
+      controller.signal.throwIfAborted();
+      const ms = waitBy - Date.now();
+      if (ms <= 0) throw timeout();
+      return ms;
+    };
+    const arm = async () => {
+      const page = await this.#resolve();
+      remaining();
+      return this.#services.gate.withPage(
+        page,
+        async ({ sessionId }) => {
+          remaining();
+          interception = this.#services.prepareDownload(page.targetId, {
             timeoutMs,
+            waitBy,
             spaceId: page.spaceId,
           });
-          try {
-            await interception.ready(sessionId);
-            return { page, interception };
-          } catch (error) {
-            await interception.dispose(asError(error));
-            throw error;
-          }
-        });
-      })(),
+          await interception.ready(sessionId);
+          return { page, interception };
+        },
+        { signal: controller.signal, sessionTimeoutMs: remaining },
+      );
     };
-    this.#waiters.download = pending;
+    const pending: PendingDownload = {
+      arm: Promise.race([arm(), stopped.promise]).finally(() => {
+        clearTimeout(timer);
+        unregister();
+      }),
+      dispose(reason) {
+        cancelArm(reason);
+        return interception?.dispose(reason) ?? Promise.resolve();
+      },
+    };
+    waits.download = pending;
+    const track = (completion: Promise<void>) => {
+      waits.activeDownload = pending;
+      const release = () => {
+        if (waits.activeDownload === pending) waits.activeDownload = undefined;
+      };
+      void completion.then(release, release);
+    };
     return (async () => {
-      let armed: ArmedDownload | undefined;
       try {
-        armed = await pending.arm;
+        const armed = await pending.arm;
         const artifact = await armed.interception.event;
-        const active = artifact.finished.finally(() => {
-          if (this.#waiters.activeDownload === active) {
-            this.#waiters.activeDownload = undefined;
-          }
-        });
-        this.#waiters.activeDownload = active;
-        void active.catch(() => {});
+        track(artifact.finished);
         return new Download(this, artifact);
       } catch (error) {
-        if (armed) await armed.interception.dispose(asError(error));
+        if (interception) track(interception.dispose(asError(error)));
         throw error;
       } finally {
-        if (this.#waiters.download === pending) {
-          this.#waiters.download = undefined;
-        }
+        if (waits.download === pending) waits.download = undefined;
       }
     })();
   }
@@ -3408,6 +3464,8 @@ class Page {
     selector: string,
     path: string | string[],
   ): Promise<PageActionReceipt> {
+    // Freeze the selection before any asynchronous lookup or retry.
+    const files = normalizeFilePaths(path, "page.setInputFiles");
     return this.#runAction(
       selector,
       (sessionId, refMap, iframeSessions, services) =>
@@ -3416,7 +3474,7 @@ class Page {
           sessionId,
           refMap,
           selector,
-          path,
+          files,
           iframeSessions,
         ),
       { actionName: "page.setInputFiles" },
@@ -3766,27 +3824,28 @@ class Page {
   }
 
   /**
-   * Services whose CDP transport reports the first `Input.*` command and
+   * Services whose CDP transport reports dispatched input and
    * which carry the action deadline into the driver's scroll loops.
    */
   #inputTrackingServices(
     deadline: number,
-    onInput: () => void,
+    onInput: (method: string) => void,
   ): PageModelServices {
     const services = this.#services;
     return {
       ...services,
       actionDeadline: deadline,
       cdp(method, params, sessionId, timeoutMs) {
-        if (method.startsWith("Input.")) onInput();
+        if (method.startsWith("Input.") || method === "DOM.setFileInputFiles")
+          onInput(method);
         return services.cdp(method, params, sessionId, timeoutMs);
       },
     };
   }
 
   /**
-   * Retry an element action until its deadline. Until the first `Input.*`
-   * command reaches the page, failures may include a vanished frame or a lost
+   * Retry an element action until its deadline. Until the first input or file
+   * selection reaches the page, failures may include a vanished frame or a lost
    * iframe session and are retried after rediscovering frames. Once input was
    * dispatched only element-state transients are retried, so a gesture that
    * already reached the page is never dispatched twice.
@@ -3805,15 +3864,17 @@ class Page {
     const deadline = startedAt + timeoutMs;
     let lastBlocker: Error | undefined;
     while (true) {
-      let inputDispatched = false;
-      const services = this.#inputTrackingServices(deadline, () => {
-        inputDispatched = true;
+      let inputDispatched: string | undefined;
+      const services = this.#inputTrackingServices(deadline, (method) => {
+        inputDispatched = method;
       });
       try {
         const prepared = await prepare(deadline - this.#services.now());
         return await perform(prepared, services);
       } catch (error) {
         const remainingMs = deadline - this.#services.now();
+        // A file input can submit on change, before we see the reply.
+        if (inputDispatched === "DOM.setFileInputFiles") throw error;
         // Frame discovery runs on the remaining budget; a transport timeout at
         // the deadline is this action's timeout, reported with the last real
         // blocker rather than as a CDP failure.

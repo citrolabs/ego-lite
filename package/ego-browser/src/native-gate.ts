@@ -45,8 +45,8 @@ export type WithSpaceOptions = {
 };
 
 export type WithPageOptions = WithSpaceOptions & {
-  /** Budget for attaching and preparing the Page session. */
-  sessionTimeoutMs?: number;
+  /** A shared deadline is checked after queuing and selection, just before attachment. */
+  sessionTimeoutMs?: number | (() => number);
 };
 
 type PageTarget = {
@@ -141,10 +141,11 @@ export class NativeOperationGate {
 
     const inPage = async () => {
       let sessionId: string;
+      const budget = options.sessionTimeoutMs;
       try {
         sessionId = await this.#services.ensureSession(
           page.targetId,
-          options.sessionTimeoutMs,
+          typeof budget === "function" ? budget() : budget,
         );
       } catch (error) {
         // A cancelled plugin stops waiting for the session, but the shared

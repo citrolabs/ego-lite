@@ -4,6 +4,7 @@ import {
   copyFileSync,
   fstatSync,
   lstatSync,
+  statSync,
   unlinkSync,
 } from "node:fs";
 import { type FileHandle, copyFile, open } from "node:fs/promises";
@@ -79,6 +80,14 @@ export async function copyDownload(
   destination: string,
 ): Promise<void> {
   await withDownloadSource(source, async (input, verify) => {
+    // Staging would turn copyFile(source, source) into an overwrite. Follow
+    // aliases just as copyFile does, but only after verifying the open source.
+    const sameDestination = () =>
+      sameFileVersion(
+        statSync(destination, { bigint: true, throwIfNoEntry: false }),
+        source.identity,
+      );
+    if (sameDestination()) return;
     const temp = join(
       dirname(source.path),
       ".tmp-" + randomBytes(16).toString("hex"),
@@ -95,6 +104,7 @@ export async function copyDownload(
       )
         throw new Error("The staged download changed.");
       verify();
+      if (sameDestination()) return;
       // Keep using the verified descriptor when the OS exposes one as a
       // file path. Else keep the path check and copy in the same JS turn.
       if (process.platform === "darwin")

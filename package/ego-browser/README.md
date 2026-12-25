@@ -35,14 +35,21 @@ JS
 
 Use `-h` or `--help` to print the local CLI usage.
 
+In ordinary CLI scripts, saving a download to the same file leaves the
+source and download handle intact. In the interactive REPL, a background
+error does not advance queued input. A hard stop displays its reason once
+and withholds the task's output.
+
 ## MCP sessions
 
 Call `js_repl({})` before writing your first script to read the browser API
 guide. This static lookup does not start a session or open a browser.
-For a new goal, pass your script as `code` without a session handle.
-If the user specified a
-browser profile, call `profiles()` first and pass its matching id as the
-`profileId` option to `createTaskSpace`. Otherwise use the default profile.
+Use one session per workspace. Omit `session` on the first script or import.
+Keep separate handles when a goal spans multiple workspaces or profiles.
+For a specific profile, run `profiles()` first and pass its matching id as
+`profileId` to `createTaskSpace`. Otherwise use the default profile. If a
+profile lookup, `help()` call or file import already returned a session for
+this workspace, use that handle for the first navigation.
 
 ```js
 var task = await createTaskSpace("Inspect example page");
@@ -60,7 +67,9 @@ the available methods and topics.
 
 Wait for a running script or handoff by calling `js_repl` with the session alone.
 After an interruption, check the last operation before continuing. Read more output
-with the returned cursor. A prior success cannot confirm a later submission.
+with the returned cursor. If `output_expired=true`, use the retained status
+to check what happened. The original output is gone. Do not repeat an action
+to recover its output. A prior success cannot confirm a later submission.
 
 For a shared file, use an authorized absolute path on the browser device.
 For managed files, use `search({query:"files"})` to check available transfers and
@@ -74,11 +83,29 @@ The MCP SDK requires an unused destination for downloads, fetch saves and
 screenshots. It uses an exclusive temporary file and a same-directory hard
 link. Unsupported destinations fail without overwriting existing files. A
 failed save cannot undo a website request. Check its stage before proceeding.
-The server requires the matching SDK capability `managed_files_v2`.
+The matching server and SDK use `managed_files_v4` to verify managed
+directories, imported bytes and save receipts. A save can reach disk without
+a file reference. Only a returned `file` can be used with `files.read` or
+`files.export`. If the save is unconfirmed, inspect the destination first.
+`cleanup_failed=true` refers to temporary cleanup. `DEVICE_STORAGE_UNAVAILABLE`
+means usage could not be verified.
+
+Selecting a file can submit it immediately. The SDK copies the selection
+before asynchronous work, checks managed imports at dispatch and does not
+repeat a dispatched selection after a lost reply. Keep the file unchanged
+until the site has read it. Check the site's records if the result is unclear.
+
+Await any downloads you need before finishing or handing off. Both operations
+stop outstanding download waits before relinquishing control. Unexpected
+takeover or another process using the same browser profile can still change
+where the next download lands. Check its actual location before proceeding.
 
 End the round with `await task.handOff()` when the user needs to act. Once
 the browser confirms the return of control, inspect the tabs and page state
-before continuing. Treat pages of unknown ownership as user pages. Close them
+before continuing. If the user takes control directly, stop. After receiving
+the takeover result and hearing that control has been returned, call
+`js_repl({ session })` without code to check. A cursor only reads output.
+Treat pages of unknown ownership as user pages. Close them
 only on explicit request.
 
 The SDK shares the script budget across waits and cleanup. After a verified

@@ -1,5 +1,5 @@
 import { assertDevicePath } from "./file-path.js";
-import { verifyManagedFileInputs } from "../mcp-artifacts.js";
+import { withVerifiedFileInputs } from "../mcp-artifacts.js";
 
 import { resolveElementObjectId } from "../element-resolver.js";
 import { type RefMap } from "../ref-map.js";
@@ -40,10 +40,9 @@ export async function setInputFilesInPage(
   sessionId: string,
   refMap: RefMap,
   selector: string,
-  path: string | string[],
+  files: string[],
   iframeSessions = new Map<string, string>(),
 ): Promise<void> {
-  const files = normalizeFilePaths(path, "page.setInputFiles");
   const resolved = await resolveElementObjectId(
     cdpAdapter(services),
     sessionId,
@@ -114,16 +113,17 @@ export async function setFilesOnBackendNode(
   backendNodeId?: number,
   objectId?: string,
 ): Promise<void> {
-  verifyManagedFileInputs(files);
-  await services.cdp(
-    "DOM.setFileInputFiles",
-    {
-      files,
-      ...(backendNodeId === undefined ? {} : { backendNodeId }),
-      ...(objectId === undefined ? {} : { objectId }),
-    },
-    sessionId,
-  );
+  await withVerifiedFileInputs(files, async () => {
+    await services.cdp(
+      "DOM.setFileInputFiles",
+      {
+        files,
+        ...(backendNodeId === undefined ? {} : { backendNodeId }),
+        ...(objectId === undefined ? {} : { objectId }),
+      },
+      sessionId,
+    );
+  });
 }
 
 function cdpAdapter(services: PageInputServices) {
