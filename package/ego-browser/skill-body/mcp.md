@@ -56,7 +56,8 @@ var task = await egoRepl.task();
 var page = task.page("p1");
 try {
   await page.goto("https://example.com");
-} catch {
+} catch (err) {
+  if (err?.method !== "Target.attachToTarget") throw err;
   page = await task.newPage();
   await page.goto("https://example.com");
 }
