@@ -17,7 +17,16 @@ The ego-browser Skill has two layers:
 
 The SDK build combines sections from the usage guide with
 `package/ego-browser/skill-body/mcp.md` and the clearing-state reference.
-The resulting topics ship inside `index.js`. In an initialized MCP session,
+The first-use template in `skill-body/js-repl.md` also uses these passages.
+The build writes the guide to `dist/quick-start.md`, outside the client payload.
+When updating the guide, run `npm run build` in `package/ego-browser`, then
+copy this file to the platform checkout at
+`services/ego-cloud/crates/ego-browser-mcp/src/quick-start.md`.
+The server embeds that revision. The short tool description points to
+`js_repl({})`, which returns the guide without starting a JS session or looking
+up an installed SDK. Scripts can still run directly.
+
+The reference topics ship inside `index.js`. In an initialized MCP session,
 `help()` prints one compact index and returns `undefined`. Named queries use the
 target SDK schema and these topics. Regular CLI scripts, manual sessions and
 the interactive REPL keep the CLI help contract. No separate MCP Skill or

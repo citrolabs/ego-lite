@@ -37,7 +37,10 @@ Use `-h` or `--help` to print the local CLI usage.
 
 ## MCP sessions
 
-Start a new goal in `js_repl` without a session handle. If the user specified a
+Call `js_repl({})` before writing your first script to read the browser API
+guide. This static lookup does not start a session or open a browser.
+For a new goal, pass your script as `code` without a session handle.
+If the user specified a
 browser profile, call `profiles()` first and pass its matching id as the
 `profileId` option to `createTaskSpace`. Otherwise use the default profile.
 
@@ -70,7 +73,7 @@ avoid repeating actions that may already have taken effect.
 
 ## Skill workspace
 
-The build renders `skill-body/SKILL.md` for the CLI and combines shared sections with `skill-body/mcp.md` for the SDK's built-in MCP help. The entry Skill prefers the current session's ego-browser MCP `js_repl` tool. If unavailable, new local tasks use the guide printed by `ego-browser skill`. See [Skill distribution](../../docs/ego-browser-skill-command.md) for the release layout.
+The build renders `skill-body/SKILL.md` for the CLI. Shared passages and `skill-body/mcp.md` supply both the SDK's built-in topic help and the `skill-body/js-repl.md` template for the server's first-use guide. The entry Skill prefers the current session's ego-browser MCP `js_repl` tool. If unavailable, new local tasks use the guide printed by `ego-browser skill`. See [Skill distribution](../../docs/ego-browser-skill-command.md) for the release layout.
 
 The build copies the entry Skill at `../../skills/ego-browser/` to `dist/out/agent-skills/ego-browser`. By default the runtime uses that bundled entry Skill as the agent workspace:
 

@@ -90,14 +90,17 @@ try {
 
   const guideMarkdown = await readFile(guideSource, "utf8");
   const allPlatforms = renderGuide(guideMarkdown, { name: guideSource });
-  const topics = renderMcpGuide(
+  const { guide, topics } = renderMcpGuide(
     allPlatforms,
     await readFile(join(root, "skill-body", "mcp.md"), "utf8"),
+    await readFile(join(root, "skill-body", "js-repl.md"), "utf8"),
     await readFile(
       join(entrySkillSourceDir, "references", "clearing-state.md"),
       "utf8",
     ),
   );
+  // The server embeds this at compile time. Keep it out of the CLI payload.
+  await writeFile(join(distDir, "quick-start.md"), guide + "\n");
   // Both the per-file test build and the single-file SDK import this module.
   const topicModule = join(distDir, "src", "mcp-topics.js");
   await writeFile(

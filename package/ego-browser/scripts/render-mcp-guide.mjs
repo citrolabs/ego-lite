@@ -25,46 +25,60 @@ function edit(text, from, to) {
   return result.trim();
 }
 
+function paragraph(text, start) {
+  const found = text.split("\n\n").find((part) => part.startsWith(start));
+  if (!found) throw new Error(`Missing guide paragraph: ${start}`);
+  return found;
+}
+
 const join = (...parts) => parts.join("\n\n");
 
-export function renderMcpGuide(guide, supplements, clearing) {
+export function renderMcpGuide(guide, supplements, quickStart, clearing) {
   const cli = sections(guide.replace(/^\[ego-browser:skill\].*$/gm, ""));
   const mcp = sections(supplements);
   const pointer = cli("Screenshots, mouse, and keyboard");
   const dialogs = cli("Popups and dialogs");
-  const wait = cli("Popups and files");
+  const events = mcp("events");
   const waiting = edit(
     cli("Waiting for the result"),
     '"An action did not produce the expected result"',
     '`help("recovery")`',
   );
-  // Named method help uses only its own cautions from the shared topic.
-  const paragraphs = waiting.split("\n\n");
-  function caution(start) {
-    const line = paragraphs.find((section) => section.startsWith(start));
-    if (!line) throw new Error(`Missing waiting guidance: ${start}`);
-    return line;
-  }
-  const navigation = caution("`goto()`");
-  const condition = caution("Do not use `waitForTimeout()`");
-  const scroll = caution("`click()`, `fill()`");
+  // Share individual paragraphs between first use and named method help.
+  const navigation = paragraph(waiting, "`goto()`");
+  const condition = paragraph(waiting, "Do not use `waitForTimeout()`");
+  const scroll = paragraph(waiting, "`click()`, `fill()`");
+  const selectors = cli("Choosing elements from a snapshot");
+  const retry = cli("An action did not produce the expected result");
   const pages = edit(
     cli("Using several Pages"),
-    "The last line of output lists the open Pages. ",
+    /^[\s\S]*?(?=Keep at most five Pages)/,
     "",
   );
-  const concepts = edit(cli("Core concepts"), /- \*\*Round\*\*:[\s\S]*/, "");
   const rules = edit(cli("Rules"), /- \*\*Every time a goal[\s\S]*/, "")
+    .replace("listed in this guide", "listed by `help()`")
     .replace(
       'hand off control (see "When the user must act")',
       'explain what to do before handing off control (see `help("handoff")`)',
     )
     .replace(" Use more than one only when the user explicitly asks.", "");
-  const later = edit(
-    cli("Later rounds"),
-    /^[\s\S]*?(?=In each round, act)/,
-    "",
-  ).replace('"Finishing when done"', '`help("task.finish")`');
+  const passages = {
+    rules,
+    scope: paragraph(selectors, "`page.snapshot()` covers"),
+    scroll,
+    navigation,
+    condition,
+    retry,
+    events,
+  };
+  const firstUse = unwrapProse(quickStart.trim()).replace(
+    /{{(\w+)}}/g,
+    (_, key) => {
+      if (!Object.hasOwn(passages, key))
+        throw new Error(`Unknown js_repl passage: ${key}`);
+      return passages[key];
+    },
+  );
   const mouse = join(
     mcp("mouse"),
     edit(pointer, /^[\s\S]*?(?=```js\nawait page\.mouse\.click)/, ""),
@@ -82,26 +96,23 @@ export function renderMcpGuide(guide, supplements, clearing) {
   const shared = {
     createTaskSpace: mcp("createTaskSpace"),
     profiles: mcp("profiles"),
-    workflow: join(concepts, rules, later, mcp("workflow")),
-    selectors: join(
-      cli("Choosing elements from a snapshot"),
-      cli("Selectors and page scope"),
-    ),
+    selectors: join(selectors, cli("Selectors and page scope")),
     waiting: join(waiting, mcp("budget")),
     "Page.goto": navigation,
     "Page.waitForURL": condition,
     "Page.waitForSelector": condition,
     "Page.waitForTimeout": condition,
-    "Page.waitForFunction": caution("`waitForFunction()` takes"),
+    "Page.waitForFunction": paragraph(waiting, "`waitForFunction()` takes"),
     "Page.hover": scroll,
     "Page.fill": scroll,
     "Page.dragAndDrop": scroll,
-    "Page.selectOption": caution("Select a dropdown"),
+    "Page.selectOption": paragraph(waiting, "Select a dropdown"),
     mouse,
     keyboard: mcp("keyboard"),
     "Page.click": mcp("Page.click"),
     "Page.screenshot": mcp("Page.screenshot"),
     pages: join(
+      mcp("pages"),
       pages,
       cli("Easily confused APIs and options"),
       edit(
@@ -120,7 +131,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
       ),
     ),
     popups: join(
-      wait,
+      events,
       edit(dialogs, /Synchronous JavaScript dialogs[\s\S]*/, ""),
     ),
     dialogs: edit(dialogs, /^[\s\S]*?(?=Synchronous JavaScript dialogs)/, ""),
@@ -136,7 +147,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
       ),
     ),
     download: join(
-      wait,
+      events,
       edit(
         edit(cli("Downloading files"), "timeout: 30_000", "timeout: 15_000"),
         '"/absolute/path/report.pdf"',
@@ -159,7 +170,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
     recovery: join(
       mcp("recovery"),
       "If the task is still active and a completed action did not have the expected result, check the page.",
-      cli("An action did not produce the expected result"),
+      retry,
     ),
     "clearing-state": join(
       edit(
@@ -185,5 +196,5 @@ export function renderMcpGuide(guide, supplements, clearing) {
       throw new Error(`CLI-only instructions in MCP help for ${name}`);
     }
   }
-  return shared;
+  return { guide: firstUse, topics: shared };
 }

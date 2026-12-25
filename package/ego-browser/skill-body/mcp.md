@@ -24,58 +24,15 @@ Display names may repeat. Ask if the choice is ambiguous.
 Use the returned `id` in the same session, e.g. `await createTaskSpace("Check orders", { profileId: "Profile 2" })`.
 Sessions on the same profile can share sign-ins, cookies and site permissions.
 
-## workflow
+## pages
 
-One goal, one session. Each `js_repl` call runs in a persistent Node.js session with top-level
-await and built-in ego-browser APIs. Omit `session` for a new goal. Pass the original `session`
-for follow-ups to reuse variables and browser state. If the handle is missing, recover it
-from the original tool result.
+Use `await task.newPage()` for your first navigation and leave the initial tab alone.
+Reuse that Page for later URLs. Open additional Pages only for parallel work.
 
-Sessions run on the local browser. If the user requests another device, check its availability
-with `device_list`. An online device may still be unavailable for execution. If execution is
-unavailable, stop and tell the user. Do not switch devices or replay the script.
+## events
 
-Before clearing cookies, cache or storage, read `help("clearing-state")`.
-
-For a session that has never opened a task, see `help("profiles")` first if the user
-specified a profile. Otherwise use this example with the user's target URL.
-
-```js
-var task = await createTaskSpace("Inspect example page");
-var page = await task.newPage();
-await page.goto("https://example.com");
-console.log(await page.snapshot());
-```
-
-Run tool calls on the same session in sequence. A busy session declines new scripts.
-Keep one-off `const` or `let` declarations inside `{ ... }`. Top-level names can stay
-reserved even if an `await` fails.
-
-Reuse bindings in later rounds. Do not replay the opening script. If the Page is already
-at the target URL, calling `goto` again can discard work in progress.
-
-Suppose you need the heading inside a collapsed section. The latest snapshot shows
-its expand button `@21` and you already know the heading selector `#details h2`.
-Expand the section, wait for the heading and return only its text in one call.
-
-```js
-await page.click("@21");
-await page.waitForSelector("#details h2", { state: "visible" });
-console.log(
-  await page.evaluate(() => document.querySelector("#details h2").innerText),
-);
-```
-
-If you need to choose a target from the expanded section, return a fresh snapshot
-instead of guessing a ref. If nothing seems to change, check for a dialog, a new
-tab or a validation error before retrying. Never repeat a submission whose outcome
-is unclear.
-
-Before sending or submitting, check the destination and actual content in the
-updated page state. Continue in a later call only if they match the user's request.
-
-Only once an open task's goal is confirmed complete, finish it in a separate
-round. See `help("task.finish")`. A help, profile or upload call alone needs no finish.
+For an expected popup, file chooser or download, create the wait promise first,
+await the triggering action, then await the promise in the same script.
 
 ## Page.click
 
@@ -230,6 +187,8 @@ A profile-wide cookie clear can sign the user out of every site. This cannot be 
 
 ## recovery
 
+After context loss, find the original `session` and last run in the earlier tool results.
+Reuse that session. Never replay the opening script or identify the task by name.
 If the user has control or the original task is unavailable, stop browser actions.
 If a call reports `PREVIOUS_RUN`, the new script did not run. Read the interrupted
 result with `code_poll` and inspect the page before deciding what remains.

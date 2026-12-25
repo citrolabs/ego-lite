@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,10 @@ import {
   validatePublicApiOptions,
 } from "../dist/src/public-api-schema.js";
 
+const guide = await readFile(
+  new URL("../dist/quick-start.md", import.meta.url),
+  "utf8",
+);
 const hidden =
   /\b(?!createTaskSpace\(|useTaskSpace\(\))\w*TaskSpaces?\(|\b(?:taskSpace|waitForAgentControl|waitForControl|task\.open)\(|\begoRepl\b|ego-browser (?:nodejs|skill)|ego-browser:skill|references\/|\bheredoc\b|last line of output|\/absolute\/path\//;
 const unavailable = [
@@ -52,6 +56,7 @@ test("MCP help prints one compact index and uses the active SDK schema for detai
   assert.doesNotMatch(index, /useTaskSpace|waitForControl|nameOrId/);
   assert.match(help("task.waitForControl"), /MCP waits.*help\("handoff"\)/);
   for (const oldName of [
+    "workflow",
     "egoRepl",
     "egoRepl.task",
     "task.open",
@@ -223,16 +228,16 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
     .split("\n")
     .filter((line) => line.startsWith("Topics"));
   assert.equal(topics.length, 1);
+  assert.doesNotMatch(topics[0], /workflow/);
   const cases = {
-    workflow:
-      /original `session`[\s\S]+Do not replay[\s\S]+waitForSelector[\s\S]+separate round/,
     recovery:
       /unknown[\s\S]+useTaskSpace\(\)\)\.tabs\(\)[\s\S]+failed top-level[\s\S]+occupied/,
     selectors: /subtree[\s\S]*nth=N[\s\S]*iframe/,
     waiting: /undefined, \{ timeout: 5000 \}[\s\S]*selectOption/,
     mouse: /CSS pixels[\s\S]+mouse\.click[\s\S]+label/,
     keyboard: /ControlOrMeta[\s\S]+clipboard[\s\S]+verify one small edit/,
-    pages: /five Pages[\s\S]+task\.tabs\(\)[\s\S]+always truthy/,
+    pages:
+      /first navigation[\s\S]+Reuse that Page[\s\S]+five Pages[\s\S]+task\.tabs\(\)[\s\S]+always truthy/,
     handoff:
       /tell the user[\s\S]*return control[\s\S]*last statement[\s\S]*task\.handOff\(\)[\s\S]*waiting_for_user[\s\S]*code_poll[\s\S]*run_id[\s\S]*stop browser actions[\s\S]*confirms control returned[\s\S]*task\.tabs\(\)/,
     popups: /waitForEvent[\s\S]*click\([\s\S]*receipt\.popups/,
@@ -279,47 +284,58 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
   assert.match(help("task.userPage"), /undefined.*task\.tabs/);
 });
 
-test("MCP workflow batches known steps and pauses at decisions", (t) => {
+test("js_repl covers the first decision before any help call", (t) => {
   const help = capture(t);
-  const workflow = help("workflow");
-  assert.match(
-    workflow,
-    /var task = await createTaskSpace\("Inspect example page"\);\nvar page = await task\.newPage\(\);\nawait page\.goto\("https:\/\/example.com"\)/,
+  assert.doesNotMatch(guide, hidden);
+  assert.doesNotMatch(
+    guide,
+    /workflow|{{|extensionPageBlocked|parallel tool failure/,
   );
-  assert.doesNotMatch(workflow, /extensionPageBlocked|parallel tool failure/);
-  assert.match(workflow, /busy session declines new scripts/);
-  assert.match(workflow, /calling `goto` again can discard work/);
+  assert.match(guide, /created no session.*js_repl\(\{ code:/);
   assert.match(
-    workflow,
-    /await page\.click\("@21"\)[\s\S]+waitForSelector\("#details h2"[\s\S]+console\.log\(\s*await page\.evaluate/,
+    guide,
+    /If a profile lookup, SDK `help\(\)` query or upload came first/,
   );
-  assert.match(workflow, /fresh snapshot instead of guessing a ref/);
-  assert.match(workflow, /Never repeat a submission whose outcome is unclear/);
-  assert.match(workflow, /Before sending or submitting.*later call/);
+  assert.match(guide, /busy session declines new scripts/);
+  assert.match(guide, /Calling `goto` again can discard work/);
+  assert.match(guide, /Before sending, publishing.*updated page.*later call/);
+  assert.match(guide, /Never repeat a submission whose outcome is unclear/);
+  assert.match(guide, /current viewport.*full_page.*subtree/);
+  assert.match(guide, /inspect the current tabs.*fresh snapshot/);
+  assert.match(guide, /recover the original session.*last run/);
+  assert.match(guide, /outcome_unknown.*final.*frozen/);
+  assert.match(guide, /finish the open task in a separate call/);
+  // Every pointer in the static guide must resolve in the bundled SDK,
+  // including the second name in a combined help query.
+  for (const [, args] of guide.matchAll(/\bhelp\(([^)]*)\)/g)) {
+    for (const name of JSON.parse(`[${args}]`)) {
+      assert.doesNotMatch(
+        help(name),
+        /Unknown method|unavailable in this session/,
+        name,
+      );
+    }
+  }
   assert.equal(
     help("page.screenshot", "download"),
     [help("page.screenshot"), help("download")].join("\n\n"),
   );
 });
 
-test("MCP workflow describes local execution and protects Pages with unknown ownership", (t) => {
+test("js_repl describes local execution and protects Pages with unknown ownership", (t) => {
   const help = capture(t);
-  const workflow = help("workflow");
+  assert.match(guide, /persistent Node\.js session with top-level await/);
   assert.match(
-    workflow,
-    /Each `js_repl` call runs in a persistent Node\.js session with top-level await/,
+    guide,
+    /Only the local browser.*device_list.*Do not switch devices/,
   );
+  assert.doesNotMatch(guide, /device_id/);
   assert.match(
-    workflow,
-    /Sessions run on the local browser.*device_list.*Do not switch devices/,
-  );
-  assert.doesNotMatch(workflow, /device_id/);
-  assert.match(
-    workflow,
+    guide,
     /This is not Playwright\.[\s\S]*do not assume `locator\(\)`/,
   );
   assert.match(
-    workflow,
+    guide,
     /unknown ownership as user Pages.*only when the user explicitly asks/,
   );
   assert.match(help("pages"), /\(user\)` marks a Page of unknown origin/);
@@ -352,7 +368,7 @@ test("MCP workflow describes local execution and protects Pages with unknown own
     /wait_timeout[\s\S]*executed=false[\s\S]*fresh snapshot/,
   );
   assert.match(
-    workflow,
+    guide,
     /explain what to do before handing off control.*help\("handoff"\)/,
   );
 });
@@ -491,7 +507,9 @@ test("MCP transfer and popup samples can be repeated without redeclaring top-lev
 test("MCP first round, recovery and file examples run against their advertised helpers", async (t) => {
   const help = capture(t);
   const samples = (topic) =>
-    [...help(topic).matchAll(/```js\n([\s\S]*?)```/g)].map((match) => match[1]);
+    [...(topic ? help(topic) : guide).matchAll(/```js\n([\s\S]*?)```/g)].map(
+      (match) => match[1],
+    );
   const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
   const actions = [];
   const page = {
@@ -504,8 +522,18 @@ test("MCP first round, recovery and file examples run against their advertised h
     async screenshot({ path, emit }) {
       actions.push([path, emit]);
     },
+    async fill(ref, value) {
+      actions.push([ref, value]);
+    },
     async click(selector) {
       actions.push(selector);
+    },
+    async waitForSelector(selector, { state }) {
+      actions.push([selector, state]);
+    },
+    async evaluate(fn) {
+      assert.equal(typeof fn, "function");
+      return "heading";
     },
     async waitForFileChooser() {
       return {
@@ -516,6 +544,7 @@ test("MCP first round, recovery and file examples run against their advertised h
     },
     async waitForEvent(event) {
       assert.equal(event, "download");
+      actions.push(event);
       return {
         url: () => "url",
         suggestedFilename: () => "report.pdf",
@@ -560,12 +589,31 @@ test("MCP first round, recovery and file examples run against their advertised h
     await main(...Object.values(context));
     return actions.splice(0);
   }
-  assert.deepEqual(await run(samples("workflow")[0]), [
+  const [first, next, heading, download] = samples();
+  const calls = [];
+  context.js_repl = (args) => calls.push(args);
+  await run(first, next);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(Object.keys(calls[0]), ["code"]);
+  assert.equal(calls[1].session, "<returned session>");
+  assert.deepEqual(await run(calls[0].code), [
     ["Inspect example page", undefined],
     "newPage",
     "https://example.com",
     "snapshot",
   ]);
+  assert.deepEqual(await run(calls[1].code), [
+    ["@21", "Seattle"],
+    ["@22", "Portland"],
+    "@23",
+    "snapshot",
+  ]);
+  assert.deepEqual(await run(heading), [
+    "@24",
+    ["#details h2", "visible"],
+    "heading",
+  ]);
+  assert.deepEqual(await run(download), ["download", "@31", "out/report.pdf"]);
   assert.deepEqual(await run(...samples("createTaskSpace")), [
     ["Check orders", { profileId: "Profile 2" }],
     "newPage",
@@ -577,6 +625,7 @@ test("MCP first round, recovery and file examples run against their advertised h
     "in/report.pdf",
   ]);
   assert.deepEqual(await run(...samples("download")), [
+    "download",
     "button.download",
     { url: "url", suggestedFilename: "report.pdf" },
     "out/report.pdf",
