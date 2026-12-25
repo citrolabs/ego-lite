@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setMcpMode } from "../dist/src/mcp-context.js";
 
 import {
   PUBLIC_API_SCHEMA,
@@ -59,6 +60,42 @@ test("Page.waitForFunction documents what it resolves to", () => {
   );
   assert.match(summary, /resolves? to true, not (that|the predicate's) value/i);
   assert.match(summary, /page\.evaluate\(\)/);
+});
+
+test("screenshot help and validation distinguish clip origin from image resolution", (t) => {
+  const entry = PUBLIC_API_SCHEMA.find(
+    ({ name }) => name === "Page.screenshot",
+  );
+  const rectangle = { x: 0, y: 12.5, width: 300, height: 200 };
+  t.after(() => setMcpMode(false));
+  for (const mcp of [false, true]) {
+    setMcpMode(mcp);
+    assert.match(
+      entry.options.clip.description,
+      mcp ? /defaults to "viewport".*fullPage: true/ : /defaults to "document"/,
+    );
+    for (const origin of ["viewport", "document"]) {
+      validatePublicApiOptions(entry.name, {
+        clip: { ...rectangle, origin, scale: 1.5 },
+        raw: true,
+      });
+    }
+    for (const invalid of [
+      { origin: "screen" },
+      { width: 0 },
+      { scale: 0 },
+      { scale: "css" },
+      { x: Infinity },
+    ]) {
+      assert.throws(
+        () =>
+          validatePublicApiOptions(entry.name, {
+            clip: { ...rectangle, ...invalid },
+          }),
+        /page\.screenshot clip.*viewport.*document/,
+      );
+    }
+  }
 });
 
 test("schema-driven option validation rejects unknown and invalid fields", () => {

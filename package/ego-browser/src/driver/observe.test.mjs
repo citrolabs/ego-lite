@@ -10,10 +10,16 @@ import {
 } from "../../dist/src/browser-runtime.js";
 import {
   captureScreenshot,
+  captureScreenshotForSession,
   elementCenter,
   snapshot,
   snapshotText,
 } from "../../dist/src/driver/observe.js";
+import {
+  enterMcpRound,
+  leaveMcpRound,
+  setMcpMode,
+} from "../../dist/src/mcp-context.js";
 import { setOverrides } from "../../dist/src/state.js";
 
 function withCdpRuntime(fn) {
@@ -43,17 +49,7 @@ function withCdpRuntime(fn) {
       } else if (request.method === "Runtime.evaluate") {
         result = {
           result: {
-            value:
-              request.params.expression === "window.devicePixelRatio"
-                ? 2
-                : {
-                    w: 800,
-                    h: 600,
-                    sx: 24,
-                    sy: 1200,
-                    pw: 1600,
-                    ph: 3000,
-                  },
+            value: { dpr: 2, w: 800, h: 600, sx: 24, sy: 1200 },
           },
         };
       }
@@ -260,6 +256,135 @@ test("captureScreenshot keeps CSS-pixel sizing when scale is explicit", async ()
       );
       assert.equal(screenshot.params.clip.scale, 0.5);
     });
+  } finally {
+    restore();
+  }
+});
+
+test("screenshot clips preserve CLI document coordinates and use the MCP viewport by default", async () => {
+  const clip = { x: 45, y: 30, width: 220, height: 135 };
+  const viewport = { ...clip, x: 69, y: 1230, scale: 0.5 };
+  const document = { ...clip, scale: 0.5 };
+  const restore = setOverrides({ async writeFile() {} });
+  try {
+    await withCdpRuntime(async ({ sent }) => {
+      async function check(options, expectedClip, beyond) {
+        sent.length = 0;
+        await captureScreenshotForSession(
+          "/tmp/ego-clip.png",
+          options,
+          "session-1",
+        );
+        const commands = sent.filter(({ method }) =>
+          [
+            "Runtime.evaluate",
+            "Page.getLayoutMetrics",
+            "Page.captureScreenshot",
+          ].includes(method),
+        );
+        assert.deepEqual(
+          commands.map(({ method, sessionId }) => [method, sessionId]),
+          [
+            ["Runtime.evaluate", "session-1"],
+            ["Page.getLayoutMetrics", "session-1"],
+            ["Page.captureScreenshot", "session-1"],
+          ],
+        );
+        assert.deepEqual(commands[2].params, {
+          format: "png",
+          captureBeyondViewport: beyond,
+          clip: expectedClip,
+        });
+      }
+      await check({ clip }, document, true);
+      await check({ clip: { ...clip, origin: "viewport" } }, viewport, false);
+      setMcpMode(true);
+      enterMcpRound(1);
+      await check({ clip }, viewport, false);
+      await check({ clip: { ...clip, origin: "document" } }, document, true);
+      await check({ clip, full: true }, document, true);
+      await check(
+        { clip: { ...clip, origin: "viewport" }, full: true },
+        viewport,
+        true,
+      );
+      await check(
+        { clip: { ...clip, height: 580 } },
+        { ...viewport, height: 580 },
+        true,
+      );
+      await check({ clip, raw: true }, { ...viewport, scale: 1 }, false);
+      await check({ clip, raw: true, scale: "css" }, viewport, false);
+      await check(
+        { clip: { ...clip, scale: 1.5 } },
+        { ...viewport, scale: 1.5 },
+        false,
+      );
+    });
+  } finally {
+    leaveMcpRound();
+    setMcpMode(false);
+    restore();
+  }
+});
+
+test("screenshot handles browser zoom and a horizontally scrolled RTL page", async () => {
+  const captures = [];
+  const restore = setOverrides({
+    async writeFile() {},
+    async cdpOverride(method, params, sessionId) {
+      assert.equal(sessionId, "rtl");
+      if (method === "Runtime.evaluate")
+        return {
+          result: { value: { dpr: 2.5, w: 760, h: 500, sx: -292, sy: 1632 } },
+        };
+      if (method === "Page.getLayoutMetrics")
+        return {
+          // The screen scale here differs from the emulated devicePixelRatio.
+          layoutViewport: { pageX: 937, pageY: 2040 },
+          visualViewport: { clientWidth: 950 },
+          cssVisualViewport: { zoom: 1.25, clientWidth: 760 },
+        };
+      assert.equal(method, "Page.captureScreenshot");
+      captures.push(params);
+      return { data: Buffer.from("png").toString("base64") };
+    },
+  });
+  try {
+    const capture = (options) =>
+      captureScreenshotForSession("/tmp/ego-zoom.png", options, "rtl");
+    const clip = { origin: "viewport", x: 60, y: 20, width: 160, height: 120 };
+    await capture({ clip });
+    assert.deepEqual(captures[0].clip, {
+      x: 1012,
+      y: 2065,
+      width: 200,
+      height: 150,
+      scale: 0.4,
+    });
+    assert.equal(captures[0].captureBeyondViewport, false);
+    await capture({ clip: { ...clip, x: -60 }, raw: true });
+    assert.deepEqual(captures[1].clip, {
+      x: 862,
+      y: 2065,
+      width: 200,
+      height: 150,
+      scale: 1,
+    });
+    assert.equal(captures[1].captureBeyondViewport, true);
+    await capture({ clip: { ...clip, origin: "document" } });
+    assert.deepEqual(captures[2].clip, {
+      x: 75,
+      y: 25,
+      width: 200,
+      height: 150,
+      scale: 0.4,
+    });
+    await assert.rejects(
+      capture({ clip: { ...clip, x: -780 } }),
+      /left of the document/,
+    );
+    assert.equal(captures.length, 3);
   } finally {
     restore();
   }

@@ -69,17 +69,30 @@ const screenshotOptions = {
     "string",
     "Absolute output path; missing parent directories are created.",
   ),
-  fullPage: option("boolean", "Capture the full scrollable page."),
-  clip: option("clip", "CSS-pixel clipping rectangle."),
+  fullPage: option(
+    "boolean",
+    "Capture the full scrollable page unless clipped.",
+  ),
+  clip: option(
+    "clip",
+    'CSS pixels { x, y, width, height, origin?, scale? }. Origin defaults to "document". Use origin: "viewport" for getBoundingClientRect() coordinates. A positive clip.scale overrides output sizing with a device-pixel multiplier.',
+  ),
   scale: option(
     "string",
-    "Output scale mode; css uses CSS-pixel sizing and is the default.",
+    'Output defaults to CSS pixels. Explicit scale: "css" takes precedence over raw.',
     ["css"],
   ),
-  raw: option("boolean", "Bypass device-pixel-ratio correction."),
+  raw: option(
+    "boolean",
+    "Output device pixels. Clip coordinates stay in CSS pixels.",
+  ),
 };
 const mcpScreenshotOptions = {
   ...screenshotOptions,
+  clip: option(
+    "clip",
+    'CSS pixels { x, y, width, height, origin?, scale? }. Origin defaults to "viewport" (getBoundingClientRect()) or "document" with fullPage: true. Set origin: "document" for absolute page coordinates. A positive clip.scale overrides output sizing with a device-pixel multiplier.',
+  ),
   emit: option(
     "boolean",
     "Include this image in the result (default true). Set false to save only.",
@@ -843,6 +856,11 @@ function validateOptionValue(
       break;
   }
   if (!valid) {
+    if (specification.kind === "clip") {
+      throw new TypeError(
+        `${apiName} clip must contain finite x and y, positive width and height, and optionally origin ("viewport" or "document") and positive scale`,
+      );
+    }
     if (specification.kind === "positiveMilliseconds") {
       throw new TypeError(
         `${optionName} must be a positive number of milliseconds`,
@@ -903,7 +921,7 @@ function isPoint(value: unknown): boolean {
 function isClip(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
   const keys = Object.keys(value);
-  const allowed = new Set(["x", "y", "width", "height", "scale"]);
+  const allowed = new Set(["x", "y", "width", "height", "origin", "scale"]);
   return (
     keys.every((key) => allowed.has(key)) &&
     typeof value.x === "number" &&
@@ -916,6 +934,9 @@ function isClip(value: unknown): boolean {
     typeof value.height === "number" &&
     Number.isFinite(value.height) &&
     value.height > 0 &&
+    (value.origin === undefined ||
+      value.origin === "document" ||
+      value.origin === "viewport") &&
     (value.scale === undefined ||
       (typeof value.scale === "number" &&
         Number.isFinite(value.scale) &&

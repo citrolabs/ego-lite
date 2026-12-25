@@ -1,4 +1,4 @@
-import { assertCurrentRound } from "../mcp-context.js";
+import { assertCurrentRound, isMcpMode } from "../mcp-context.js";
 import { randomInt } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -39,6 +39,7 @@ type ScreenshotClip = {
   y: number;
   width: number;
   height: number;
+  origin?: "viewport" | "document";
   scale?: number;
 };
 
@@ -170,64 +171,79 @@ export async function captureScreenshotForSession(
   assertScreenshotScale(options.scale);
   const outputPath = path ?? defaultScreenshotPath();
   const full = options.full ?? false;
-  // CSS-pixel sizing is the default and the only declarative scale mode. Keep
-  // the legacy raw flag as an internal compatibility escape hatch.
-  const scale = options.scale ?? "css";
-  const raw = scale === "css" ? false : (options.raw ?? false);
-  const params: any = {
-    format: "png",
-    captureBeyondViewport: full,
+  // Read the scroll position and pixel ratio together on the target Page.
+  // Only a full document capture needs the document's layout dimensions.
+  const dimensions =
+    full && !options.clip
+      ? "w:document.documentElement.scrollWidth,h:document.documentElement.scrollHeight"
+      : "w:innerWidth,h:innerHeight";
+  const expression = `({dpr:window.devicePixelRatio,sx:scrollX,sy:scrollY,${dimensions}})`;
+  const [evaluated, metrics] = await Promise.all([
+    cdp("Runtime.evaluate", { expression, returnByValue: true }, sessionId),
+    cdp("Page.getLayoutMetrics", {}, sessionId),
+  ]);
+  const info = runtimeValue(evaluated, expression);
+  const dpr = Number(info.dpr) || 1;
+  const { layoutViewport, visualViewport, cssVisualViewport } = metrics;
+  const zoom = cssVisualViewport?.zoom ?? 1;
+  // The physical layout origin is measured from the document's left edge
+  // even in RTL. Derive its CSS scale from the two visual viewport widths.
+  // Emulated DPR can differ from this ratio, and cssLayoutViewport rounds.
+  const cssPerPixel =
+    cssVisualViewport?.clientWidth / visualViewport?.clientWidth;
+  const layout =
+    Number.isFinite(cssPerPixel) && cssPerPixel > 0 && layoutViewport;
+  const sx = layout ? layout.pageX * cssPerPixel : info.sx;
+  const sy = layout ? layout.pageY * cssPerPixel : info.sy;
+
+  // Existing CLI scripts supply document coordinates. The MCP viewport
+  // default accepts getBoundingClientRect() without adding scroll twice.
+  const clip: ScreenshotClip = options.clip ?? {
+    x: 0,
+    y: 0,
+    width: info.w,
+    height: info.h,
+    origin: full ? "document" : "viewport",
   };
-  if (raw) {
-    if (options.clip) {
-      params.clip = { ...options.clip };
-    }
-  } else {
-    const dprExpression = "window.devicePixelRatio";
-    const dpr =
-      Number(
-        runtimeValue(
-          await cdp(
-            "Runtime.evaluate",
-            {
-              expression: dprExpression,
-              returnByValue: true,
-            },
-            sessionId,
-          ),
-          dprExpression,
-        ),
-      ) || 1;
-    const cssScale = 1 / dpr;
-    if (options.clip) {
-      params.clip = { scale: cssScale, ...options.clip };
-    } else {
-      const infoExpression =
-        "({url:location.href,title:document.title,w:innerWidth,h:innerHeight,sx:scrollX,sy:scrollY,pw:document.documentElement.scrollWidth,ph:document.documentElement.scrollHeight})";
-      const info = runtimeValue(
-        await cdp(
-          "Runtime.evaluate",
-          {
-            expression: infoExpression,
-            returnByValue: true,
-          },
-          sessionId,
-        ),
-        infoExpression,
+  const origin =
+    clip.origin ?? (isMcpMode() && !full ? "viewport" : "document");
+  let x = origin === "viewport" ? sx + clip.x : clip.x;
+  const y = origin === "viewport" ? sy + clip.y : clip.y;
+  // Chromium disables viewport emulation for a negative document x. A negative
+  // viewport coordinate can still be valid after horizontal scrolling.
+  if ((isMcpMode() || clip.origin) && x < 0) {
+    if (x < -0.0001) {
+      throw new RangeError(
+        "Screenshot clip starts left of the document. Check clip.x and clip.origin.",
       );
-      params.clip = {
-        // CDP interprets clip coordinates in the page's document coordinate
-        // space. A viewport screenshot therefore starts at the current scroll
-        // offset, while a full-page screenshot still starts at the document
-        // origin.
-        x: full ? 0 : info.sx,
-        y: full ? 0 : info.sy,
-        width: full ? info.pw : info.w,
-        height: full ? info.ph : info.h,
-        scale: cssScale,
-      };
     }
+    x = 0; // Allow floating-point error at the left edge.
   }
+  const { width, height } = clip;
+  // A legacy clip.scale is a direct CDP scale. An explicit CSS scale wins
+  // over raw, which affects output pixels only, never input coordinates.
+  const raw = options.raw && options.scale === undefined;
+  const scale = clip.scale ?? (raw ? 1 : 1 / dpr);
+  const params = {
+    format: "png",
+    // CDP expects device-independent pixels. Browser zoom maps from CSS
+    // pixels to that unit. Output scale accounts for the pixel ratio once.
+    clip: {
+      x: x * zoom,
+      y: y * zoom,
+      width: width * zoom,
+      height: height * zoom,
+      scale,
+    },
+    // Outside the visible area Chromium can return white or partly painted
+    // pixels unless it records the whole document for this capture.
+    captureBeyondViewport:
+      full ||
+      x < sx ||
+      y < sy ||
+      x + width > sx + info.w ||
+      y + height > sy + info.h,
+  };
   const result = await cdp("Page.captureScreenshot", params, sessionId);
   await mkdir(dirname(outputPath), { recursive: true });
   const bytes = Buffer.from(result.data, "base64");
