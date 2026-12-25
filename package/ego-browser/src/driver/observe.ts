@@ -245,11 +245,14 @@ export async function captureScreenshotForSession(
       y + height > sy + info.h,
   };
   const result = await cdp("Page.captureScreenshot", params, sessionId);
-  await mkdir(dirname(outputPath), { recursive: true });
   const bytes = Buffer.from(result.data, "base64");
-  assertCurrentRound();
-  await state.writeFile(outputPath, bytes);
-  if (record) await record(bytes);
+  if (record) {
+    await record(bytes);
+  } else {
+    await mkdir(dirname(outputPath), { recursive: true });
+    assertCurrentRound();
+    await state.writeFile(outputPath, bytes);
+  }
   return outputPath;
 }
 

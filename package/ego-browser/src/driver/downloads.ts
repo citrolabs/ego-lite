@@ -6,16 +6,12 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { copyFile, mkdir, rm, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { rm, stat } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { runtimeInstanceId } from "../page-ledger.js";
-import { recordDownload } from "../mcp-artifacts.js";
-import {
-  assertCurrentRound,
-  isMcpMode,
-  markMcpCleanupFailure,
-} from "../mcp-context.js";
+import { saveDownload } from "../mcp-artifacts.js";
+import { isMcpMode, markMcpCleanupFailure } from "../mcp-context.js";
 import { runtimeStateDir } from "../env.js";
 import { onAmbientCleanup, runWithoutAbortSignal } from "../plugin-hooks.js";
 
@@ -265,8 +261,8 @@ export function preparePageDownload(
   activeInterceptions.add(disposeSynchronously);
   // A cancelled site plugin must not leave the Page waiting for a download or
   // the shared download behavior changed.
-  const unregister = onAmbientCleanup(() =>
-    interception.dispose(new Error("the site plugin was cancelled")),
+  const unregister = onAmbientCleanup((reason) =>
+    interception.dispose(reason ?? new Error("the site plugin was cancelled")),
   );
   void completion.then(unregister);
   const timer = setTimeout(() => {
@@ -367,10 +363,7 @@ class PageDownloadArtifact implements DownloadArtifact {
   async saveAs(path: string): Promise<void> {
     assertAbsolutePath(path, "download.saveAs");
     const sourcePath = await this.path();
-    await mkdir(dirname(path), { recursive: true });
-    assertCurrentRound();
-    await copyFile(sourcePath, path);
-    await recordDownload(path, sourcePath);
+    await saveDownload(path, sourcePath);
   }
 
   async path(): Promise<string> {

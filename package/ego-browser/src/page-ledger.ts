@@ -132,6 +132,8 @@ type ReconcileOptions = {
    */
   assignLabels?: boolean;
   afterUserControl?: boolean;
+  /** A current ownership snapshot cannot attribute newly discovered tabs. */
+  protectUnattributed?: boolean;
   /**
    * Live tabs still showing a blank document. At a user-control boundary an
    * SDK anchor outside this set was navigated by the user and becomes an
@@ -196,10 +198,11 @@ export class PageLedgerStore {
     return (await this.#load(spaceId, mode)).ledger;
   }
 
-  /** Replace any stale state for a newly created space with its Agent-owned p1. */
+  /** Replace any stale state for a newly created space with its initial p1. */
   async initializeCreatedSpace(
     spaceId: number,
     targetId: string,
+    openedBy: PageOrigin = "agent",
   ): Promise<ManagedPage> {
     assertSpaceId(spaceId);
     assertTargetId(targetId);
@@ -209,8 +212,8 @@ export class PageLedgerStore {
     const label = nextAutomaticLabel(ledger, new Set());
     const entry: PageLedgerEntry = {
       targetId,
-      openedBy: "agent",
-      createdInTask: true,
+      openedBy,
+      ...(openedBy === "agent" ? { createdInTask: true } : {}),
     };
     ledger.initialized = true;
     ledger.usedLabels.push(label);
@@ -404,6 +407,7 @@ export class PageLedgerStore {
       : undefined;
     const atUserBoundary = (ledger: PageLedger) =>
       !ledger.initialized ||
+      options.protectUnattributed === true ||
       options.afterUserControl === true ||
       ledger.userControlPending;
     const usedAnchors = (ledger: PageLedger) =>
@@ -445,11 +449,11 @@ export class PageLedgerStore {
           usedAnchors(ledger),
         )) {
           const legacyOrigin = ledger.unmanagedTargets[targetId];
-          const openedBy: PageOrigin = retained.has(targetId)
-            ? "agent"
-            : legacyOrigin === "unknown" || fromUser
-              ? "unknown"
-              : "agent";
+          const agentOpened =
+            !options.protectUnattributed &&
+            (retained.has(targetId) ||
+              (legacyOrigin !== "unknown" && !fromUser));
+          const openedBy: PageOrigin = agentOpened ? "agent" : "unknown";
           const createdInTask =
             openedBy === "agent" && !retained.has(targetId) && !fromUser;
           const label = nextAutomaticLabel(ledger, used);

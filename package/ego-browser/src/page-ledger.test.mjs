@@ -50,6 +50,34 @@ function sharingViolation(code, syscall) {
   return error;
 }
 
+test("protecting unverified tabs also covers an anchor navigated within the same round", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.initializeCreatedSpace(7, "start");
+    await store.keepUnmanaged(7, "anchor", "agent");
+    const opts = { assignLabels: true, protectUnattributed: true };
+    const first = await store.reconcile(7, ["start", "anchor", "external"], {
+      ...opts,
+      blankTargetIds: ["anchor"],
+    });
+    assert.equal(first.pages.p1.openedBy, "agent");
+    assert.equal(first.unmanagedTargets.anchor, "agent");
+    assert.deepEqual(first.pages.p2, {
+      targetId: "external",
+      openedBy: "unknown",
+    });
+    const next = await store.reconcile(7, ["start", "anchor", "external"], {
+      ...opts,
+      blankTargetIds: [],
+    });
+    assert.deepEqual(next.pages.p3, {
+      targetId: "anchor",
+      openedBy: "unknown",
+    });
+    assert.equal(next.unmanagedTargets.anchor, undefined);
+  });
+});
+
 test("page labels survive a new process and are never reused", async () => {
   await withTempLedger(async (rootDir) => {
     const firstRound = new PageLedgerStore({ rootDir });

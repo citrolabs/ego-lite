@@ -6,7 +6,7 @@ import {
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { markMcpCleanupFailure } from "../mcp-context.js";
+import { isMcpMode, markMcpCleanupFailure } from "../mcp-context.js";
 import { createRoundConsole } from "../output-sink.js";
 import { validatePublicApiOptions } from "../public-api-schema.js";
 import {
@@ -512,6 +512,9 @@ async function releaseHeldInputNow(
       await browserCdp(method, params, sessionId, 1_000);
     } catch (error) {
       if (deferDialogRelease(signal, key)) return;
+      // MCP binds one space. Its receipt check owns any release sent above,
+      // even if the local wait timed out before the browser's reply.
+      if (isMcpMode()) throw error;
       // Another space may be selected now; reselect it through the gate.
       if (spaceId === undefined || !targetId) throw error;
       await withPage(

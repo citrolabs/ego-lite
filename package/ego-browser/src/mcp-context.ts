@@ -42,6 +42,7 @@ export function assertCurrentRound(): void {
 
 type TaskGuard = {
   userInControl(): boolean;
+  lostControl(): void;
   select(spaceId: number): Promise<void>;
   probe(spaceId: number): Promise<boolean>;
   handOff(): void;
@@ -56,6 +57,11 @@ export function setMcpTaskGuard(value: TaskGuard): void {
 /** A handoff and verified return can both occur in one program. */
 export function mcpUserInControl(): boolean {
   return enabled && !!guard?.userInControl();
+}
+
+/** A CDP send can report a takeover before the native reason probe replies. */
+export function mcpLostControl(): void {
+  if (enabled && !isStaleRound()) guard?.lostControl();
 }
 
 /** Only the MCP binding may select a native space in this mode. */

@@ -41,6 +41,15 @@ JS
 
 Use `-h` or `--help` to print the local CLI usage.
 
+## MCP sessions
+
+In the local MCP tool `js_repl`, use `var task = await egoRepl.task()` and
+`var page = await task.open(url)` to open a site. Keep the returned session for
+the same goal. The SDK checks the original task, protects pages of unknown
+ownership and shares the script budget across waits and cleanup. A verified
+timeout lets you inspect the page again. Stop on `outcome_unknown` to avoid
+repeating actions that may already have taken effect.
+
 ## Skill workspace
 
 The build renders `skill-body/SKILL.md` for the CLI and combines shared sections with `skill-body/mcp.md` for the SDK's built-in MCP help. The entry Skill prefers the current session's ego-browser MCP `js_repl` tool. If unavailable, new local tasks use the guide printed by `ego-browser skill`. See [Skill distribution](../../docs/ego-browser-skill-command.md) for the release layout.

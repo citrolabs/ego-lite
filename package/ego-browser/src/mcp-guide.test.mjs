@@ -49,6 +49,12 @@ test("MCP help prints one compact index and uses the active SDK schema for detai
   const index = help();
   assert.ok(Buffer.byteLength(index) < 4096);
   assert.match(index, /^TaskSpace +await egoRepl\.task\(\)/);
+  assert.match(index, /^TaskSpace .*await task\.open\(url\)/m);
+  assert.equal(help("task.open"), help("TaskSpace.open"));
+  assert.match(
+    help("task.open"),
+    /returns the Page[\s\S]*task\.open\("https:\/\/example.com"\)[\s\S]*extension[\s\S]*page\.goto\(url\)/,
+  );
   assert.match(index, /^Profiles +await profiles\(\)/m);
   assert.match(
     index,
@@ -224,6 +230,11 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
 test("MCP workflow batches known steps and pauses at decisions", (t) => {
   const help = capture(t);
   const workflow = help("workflow");
+  assert.match(
+    workflow,
+    /var page = await task\.open\("https:\/\/example.com"\)/,
+  );
+  assert.doesNotMatch(workflow, /extensionPageBlocked/);
   assert.match(workflow, /calling `goto` again can discard work/);
   assert.match(
     workflow,
@@ -317,6 +328,7 @@ test("screenshot options and the helper return value switch only when MCP is act
   assert.throws(() => shot(0), /boolean/);
   setMcpMode(false);
   assert.equal(help("page.screenshot"), cli);
+  assert.doesNotMatch(help(), /task\.open\(/);
   assert.match(help("createTaskSpace"), /await createTaskSpace\(/);
 });
 
@@ -366,4 +378,15 @@ test("bundled SDK applies the policy to handles cached during preload and to ego
     { encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
+});
+
+test("MCP transfer and popup samples can be repeated without redeclaring top-level names", (t) => {
+  const help = capture(t);
+  for (const topic of ["download", "upload", "popups", "egoRepl.task"]) {
+    assert.doesNotMatch(help(topic), /^(?:const|let) /m);
+  }
+  assert.match(help("download"), /var downloadPromise[\s\S]*15_000/);
+  assert.match(help("download"), /inline.*exported.*device_only/);
+  assert.match(help("waiting"), /cleanup[\s\S]*timeout_ms/);
+  assert.match(help("recovery"), /PREVIOUS_RUN/);
 });

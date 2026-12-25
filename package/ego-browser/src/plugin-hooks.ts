@@ -49,9 +49,14 @@ export function notifyPageTouched(page: unknown, task: unknown): void {
 }
 
 const ambientAbort = new AsyncLocalStorage<AbortSignal>();
+const roundChecks = new WeakMap<AbortSignal, () => void>();
 
 /** Bind the rest of a synchronous script prefix and its async continuations. */
-export function enterRoundAbortSignal(signal: AbortSignal): void {
+export function enterRoundAbortSignal(
+  signal: AbortSignal,
+  check: () => void,
+): void {
+  roundChecks.set(signal, check);
   ambientAbort.enterWith(signal);
 }
 
@@ -76,7 +81,10 @@ export function ambientAbortSignal(): AbortSignal | undefined {
  */
 export function throwIfAmbientAborted(): void {
   const signal = ambientAbort.getStore();
-  if (signal?.aborted) throw signal.reason;
+  // A synchronous script or a busy microtask queue can delay the timer.
+  // Recheck at the next SDK boundary before sending another operation.
+  if (signal && !signal.aborted) roundChecks.get(signal)?.();
+  signal?.throwIfAborted();
 }
 
 /**
@@ -132,7 +140,7 @@ export function abortableWait<T>(promise: Promise<T>): Promise<T> {
   });
 }
 
-type AbortCleanup = () => unknown;
+type AbortCleanup = (reason?: Error) => unknown;
 const abortCleanups = new WeakMap<AbortSignal, Set<AbortCleanup>>();
 const cleanedUp = new WeakSet<AbortSignal>();
 
@@ -149,9 +157,9 @@ export function onAmbientCleanup(cleanup: AbortCleanup): () => void {
   if (!signal) return () => {};
   // Registered after cleanup already ran: undo it right away.
   if (cleanedUp.has(signal)) {
-    void runWithoutAbortSignal(() => Promise.resolve().then(cleanup)).catch(
-      () => {},
-    );
+    void runWithoutAbortSignal(() =>
+      Promise.resolve().then(() => cleanup()),
+    ).catch(() => {});
     return () => {};
   }
   let cleanups = abortCleanups.get(signal);
@@ -166,6 +174,7 @@ export function onAmbientCleanup(cleanup: AbortCleanup): () => void {
 export async function runAmbientCleanups(
   signal: AbortSignal,
   timeoutMs = 3_000,
+  reason?: Error,
 ): Promise<boolean> {
   cleanedUp.add(signal);
   const cleanups = abortCleanups.get(signal);
@@ -176,7 +185,7 @@ export async function runAmbientCleanups(
       [...cleanups].map((cleanup) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         return Promise.race([
-          Promise.resolve().then(cleanup),
+          Promise.resolve().then(() => cleanup(reason)),
           new Promise((_, reject) => {
             timer = setTimeout(
               () => reject(new Error("SDK cleanup timed out")),

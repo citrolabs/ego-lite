@@ -50,7 +50,7 @@ async function embedded(scenario, modules, option) {
     { id: 2, name: "Unrelated", ownership: "agent", profileId: "Default" },
   ];
   const tabs = [
-    { targetId: "A", title: "Home", url: "https://example.test", active: true },
+    { targetId: "A", title: "Home", url: "chrome://newtab/", active: true },
   ];
   let startPageError;
   function blockStartPage(
@@ -198,6 +198,14 @@ async function embedded(scenario, modules, option) {
         ...paths,
         task,
         run_id: "r_" + current,
+        file_limits: {
+          max_artifacts: 128,
+          max_file_bytes: 1024 ** 3,
+          max_space_bytes: 1024 ** 3,
+          max_space_files: 512,
+          used_bytes: 0,
+          used_files: 0,
+        },
         ...override,
       };
       const begin = "void __egoMcp.begin(" + JSON.stringify(input) + ");\n";
@@ -242,6 +250,9 @@ async function embedded(scenario, modules, option) {
       "files",
       "screenshot_emit",
       "round_cancel",
+      "round_deadline",
+      "managed_file_limits",
+      "task_open",
     ]);
     assert.equal(init.out + probe.out, "");
     await scenario(
@@ -430,6 +441,333 @@ test("host cancellation still waits for a command that timed out locally", () =>
     assert.deepEqual(interrupted.artifacts, []);
   }));
 
+test("invalid and expired round deadlines never reach user statements", () =>
+  check(async ({ assert, run, calls }) => {
+    for (const deadline_ms of [
+      null,
+      "123",
+      -1,
+      0,
+      1.25,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      const result = await run(() => egoRepl.task(), { deadline_ms });
+      assert.equal(result.execution.entered, false);
+      assert.match(result.error.message, /deadline_ms/);
+    }
+    const expired = await run(() => egoRepl.task(), {
+      deadline_ms: Date.now() - 1,
+    });
+    assert.equal(expired.error.code, "EGO_MCP_TIMEOUT");
+    assert.equal(expired.execution.status, "failed");
+    assert.equal(expired.task, null);
+    assert.deepEqual(calls, []);
+    assert.equal((await run(() => egoRepl.task())).task.state, "active");
+  }));
+
+test("an overdue timer cannot let the next SDK command through", () =>
+  check(async ({ assert, run, modules, input }) => {
+    const { browserCdp } = await import(modules + "browser-runtime.js");
+    const now = Date.now;
+    let result;
+    try {
+      const deadline_ms = now() + 1000;
+      result = await run(
+        async () => {
+          // No event-loop turn before this send. The native timer is still pending.
+          Date.now = () => deadline_ms - 50;
+          await browserCdp(
+            "Input.dispatchKeyEvent",
+            { type: "rawKeyDown", code: "Enter" },
+            "s_A",
+          );
+        },
+        { deadline_ms },
+      );
+    } finally {
+      Date.now = now;
+    }
+    assert.equal(result.error?.code, "EGO_MCP_TIMEOUT");
+    assert.deepEqual(input, []);
+  }));
+
+test("short round budgets stop SDK waits, disarm them and allow follow-ups", () =>
+  check(async ({ assert, run, calls, input }) => {
+    let page;
+    const initial = await run(async () => {
+      page = (await egoRepl.task()).page("p1");
+    });
+    for (const wait of [
+      () => page.waitForTimeout(5000),
+      () => page.waitForEvent("popup"),
+      () => page.waitForEvent("download"),
+      () => page.waitForFileChooser(),
+      () => page.keyboard.press("Shift", { delay: 5000 }),
+    ]) {
+      const deadline_ms = Date.now() + 350;
+      const result = await run(wait, { deadline_ms });
+      assert.equal(
+        result.error?.code,
+        "EGO_MCP_TIMEOUT",
+        result.error?.message,
+      );
+      assert.equal(result.execution.status, "failed");
+      assert.deepEqual(result.task, initial.task);
+      assert.ok(Date.now() < deadline_ms);
+    }
+    assert.deepEqual(input, ["rawKeyDown", "keyUp"]);
+    assert.equal(
+      calls.filter(
+        ([m, p]) =>
+          m === "Page.setDownloadBehavior" && p.behavior === "default",
+      ).length,
+      1,
+    );
+    // The explicit wait and the keyboard action each arm a chooser.
+    assert.deepEqual(
+      calls
+        .filter(([m]) => m === "Page.setInterceptFileChooserDialog")
+        .map(([, p]) => p.enabled),
+      [true, false, true, false],
+    );
+    assert.equal(
+      (await run(() => page.waitForTimeout(1))).execution.status,
+      "completed",
+    );
+  }));
+
+test("a caught interruption stops SDK work without claiming that user JS exited", () =>
+  check(async ({ assert, run, fs, join, control_dir, input }) => {
+    let continued = false;
+    const result = await run(async () => {
+      const page = (await egoRepl.task()).page("p1");
+      fs.writeFileSync(join(control_dir, "3.cancel"), "");
+      await assert.rejects(page.waitForEvent("popup"), {
+        code: "EGO_MCP_CANCELLED",
+      });
+      await assert.rejects(page.keyboard.press("x"), {
+        code: "EGO_MCP_CANCELLED",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(fs.existsSync(join(control_dir, "3.ended.json")), false);
+      continued = true;
+    });
+    assert.equal(continued, true, result.error?.message);
+    assert.equal(result.execution.status, "completed");
+    assert.deepEqual(input, []);
+  }));
+
+for (const exit of [
+  "return",
+  "throw",
+  "cancel before next poll",
+  "concurrent rejection",
+]) {
+  test("unconfirmed CDP freezes and withholds output after " + exit, () =>
+    check(async ({ assert, run, modules, fs, control_dir, join }, exit) => {
+      const { browserCdp } = await import(modules + "browser-runtime.js");
+      const native = ego.sendCDPMessage.bind(ego);
+      let sends = 0;
+      ego.sendCDPMessage = (payload) => {
+        const { method, params } = JSON.parse(payload);
+        if (
+          method !== "Runtime.evaluate" ||
+          params.expression !== "submitOrder()"
+        )
+          return native(payload);
+        sends++;
+      };
+      const result = await run(
+        async () => {
+          await (await egoRepl.task()).page("p1").screenshot();
+          console.log("withhold this");
+          const command = browserCdp(
+            "Runtime.evaluate",
+            { expression: "submitOrder()" },
+            "s_A",
+            10,
+          );
+          if (exit === "concurrent rejection")
+            return Promise.all([
+              command,
+              Promise.reject(new Error("sibling rejected")),
+            ]);
+          if (exit === "throw") return command;
+          await assert.rejects(command, /timed out/);
+          if (exit === "cancel before next poll")
+            fs.writeFileSync(join(control_dir, "3.cancel"), "");
+        },
+        { deadline_ms: Date.now() + 350 },
+      );
+      assert.equal(result.execution.status, "stopped");
+      assert.equal(result.error?.code, "EGO_MCP_OUTCOME_UNKNOWN");
+      assert.equal(result.out, "[ego-mcp-v1]\n");
+      for (const key of ["pages", "artifacts", "notices"])
+        assert.deepEqual(result[key], []);
+      const later = await run(() => egoRepl.task());
+      assert.equal(later.execution.entered, false);
+      assert.equal(sends, 1);
+    }, exit),
+  );
+}
+
+test("a rejected sibling waits for every original CDP reply including replies after cancellation", () =>
+  check(async ({ assert, run, modules }) => {
+    const { browserCdp } = await import(modules + "browser-runtime.js");
+    const native = ego.sendCDPMessage.bind(ego);
+    const replies = [];
+    ego.sendCDPMessage = (payload) => {
+      const { method, id, params } = JSON.parse(payload);
+      if (method !== "Runtime.evaluate") return native(payload);
+      setTimeout(
+        () => {
+          replies.push(params.expression);
+          ego.onCDPMessage(JSON.stringify({ id, result: {} }));
+        },
+        params.expression === "first()" ? 95 : 20,
+      );
+    };
+    const result = await run(async () =>
+      Promise.all([
+        browserCdp("Runtime.evaluate", { expression: "first()" }, "s_A"),
+        browserCdp("Runtime.evaluate", { expression: "second()" }, "s_B"),
+        Promise.reject(new Error("sibling rejected")),
+      ]),
+    );
+    assert.deepEqual(replies, ["second()", "first()"]);
+    assert.equal(result.execution.status, "failed");
+    assert.equal(result.error.message, "sibling rejected");
+    assert.equal((await run(() => {})).execution.status, "completed");
+  }));
+
+test("a late release ACK after local timeout is never replaced by another release", () =>
+  check(async ({ assert, run, modules }) => {
+    const { browserCdp } = await import(modules + "browser-runtime.js");
+    const native = ego.sendCDPMessage.bind(ego);
+    const sent = [];
+    let replies = 0;
+    ego.sendCDPMessage = (payload) => {
+      const { id, params } = JSON.parse(payload);
+      if (!["keyUp", "mouseReleased"].includes(params.type))
+        return native(payload);
+      sent.push(params.type);
+      setTimeout(() => {
+        replies++;
+        ego.onCDPMessage(JSON.stringify({ id, result: {} }));
+      }, 60);
+    };
+    for (const [method, press, release, extra] of [
+      ["Input.dispatchKeyEvent", "rawKeyDown", "keyUp", { code: "Enter" }],
+      [
+        "Input.dispatchMouseEvent",
+        "mousePressed",
+        "mouseReleased",
+        { button: "left" },
+      ],
+    ]) {
+      const result = await run(async () => {
+        await browserCdp(method, { type: press, ...extra }, "s_A");
+        await assert.rejects(
+          browserCdp(method, { type: release, ...extra }, "s_A", 10),
+          /timed out/,
+        );
+        if (release === "keyUp")
+          await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      assert.equal(result.execution.status, "completed");
+      assert.equal(replies, sent.length);
+    }
+    assert.deepEqual(sent, ["keyUp", "mouseReleased"]);
+  }));
+
+test("late cleanup releases use the original ACK even after their local timer expires", () =>
+  check(async ({ assert, run }) => {
+    const native = ego.sendCDPMessage.bind(ego);
+    let sends = 0,
+      replies = 0;
+    ego.sendCDPMessage = (payload) => {
+      const { id, params } = JSON.parse(payload);
+      if (!["keyUp", "mouseReleased"].includes(params.type))
+        return native(payload);
+      sends++;
+      setTimeout(() => {
+        replies++;
+        ego.onCDPMessage(JSON.stringify({ id, result: {} }));
+      }, 1050);
+    };
+    const result = await run(async () => {
+      const page = (await egoRepl.task()).page("p1");
+      await page.keyboard.down("Shift");
+      await page.mouse.down();
+    });
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.equal(sends, 2);
+    assert.equal(replies, 2);
+  }));
+
+test("a cancelled read-only probe does not turn a stopped wait into an uncertain action", () =>
+  check(async ({ assert, run, modules, fs, join, control_dir }) => {
+    const { browserCdp } = await import(modules + "browser-runtime.js");
+    const native = ego.sendCDPMessage.bind(ego);
+    ego.sendCDPMessage = (payload) => {
+      if (JSON.parse(payload).method !== "Page.getFrameTree")
+        return native(payload);
+      fs.writeFileSync(join(control_dir, "3.cancel"), "");
+    };
+    const result = await run(() => browserCdp("Page.getFrameTree", {}, "s_A"));
+    assert.equal(result.error.code, "EGO_MCP_CANCELLED");
+    assert.equal((await run(() => egoRepl.task())).task.state, "active");
+  }));
+
+test("an id-less native send error cannot settle concurrent browser commands", () =>
+  check(async ({ assert, run, modules }) => {
+    const { browserCdp } = await import(modules + "browser-runtime.js");
+    let rejected = false;
+    ego.sendCDPMessage = () => {
+      if (rejected) return;
+      rejected = true;
+      queueMicrotask(() =>
+        ego.onSendCDPMessageError("denied", "EGO_CDP_SEND_FAILED"),
+      );
+    };
+    const result = await run(
+      () =>
+        Promise.all([
+          browserCdp("Runtime.evaluate", { expression: "first()" }, "s_A"),
+          browserCdp("Runtime.evaluate", { expression: "second()" }, "s_B"),
+        ]),
+      { deadline_ms: Date.now() + 350 },
+    );
+    assert.equal(result.error?.code, "EGO_MCP_OUTCOME_UNKNOWN");
+  }));
+
+test("a finalizer cannot hide an unconfirmed command or publish its own output", () =>
+  check(async ({ assert, run, modules }) => {
+    const { browserCdp } = await import(modules + "browser-runtime.js");
+    const { registerRoundFinalizer } = await import(modules + "output-sink.js");
+    ego.sendCDPMessage = (payload) => {
+      const { id } = JSON.parse(payload);
+      queueMicrotask(() =>
+        ego.onCDPMessage(JSON.stringify({ id, error: null })),
+      );
+    };
+    const result = await run(async () => {
+      console.log("withhold this");
+      registerRoundFinalizer(async () => {
+        await browserCdp(
+          "Runtime.evaluate",
+          { expression: "late()" },
+          "s_A",
+          10,
+        ).catch(() => {});
+        return { text: "late result" };
+      });
+    });
+    assert.equal(result.error?.code, "EGO_MCP_OUTCOME_UNKNOWN");
+    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.deepEqual(result.notices, []);
+  }));
+
 test("MCP handshake, lexical reuse, script errors and isolation of detached output", () =>
   check(async ({ assert, run, read, fs, join, control_dir }) => {
     const bad = await run("const invalid = ;");
@@ -483,21 +821,41 @@ test("MCP handshake, lexical reuse, script errors and isolation of detached outp
     assert.match(wrong.error.message, /cannot be verified/);
   }));
 
+test("task.open uses a verified new tab once and returns a usable Page", () =>
+  check(async ({ assert, run, calls, tabs }) => {
+    tabs[0].url = "about:blank";
+    const record = await run(async () => {
+      const task = await egoRepl.task();
+      await assert.rejects(task.open(" "), /URL/);
+      await assert.rejects(task.open("https://a.test", {}), /URL/);
+      const [one, two] = await Promise.all([
+        task.open("https://a.test"),
+        task.open("https://b.test"),
+      ]);
+      assert.equal(one.label, "p1");
+      assert.equal(two.label, "p2");
+      await one.info();
+    });
+    assert.equal(record.execution.status, "completed", record.error?.message);
+    assert.deepEqual(
+      record.pages.map((page) => page.openedBy),
+      ["agent", "agent"],
+    );
+    assert.deepEqual(
+      calls.filter(([method]) => method === "Page.navigate"),
+      [
+        ["Page.navigate", { url: "https://a.test" }, "s_A"],
+        ["Page.navigate", { url: "https://b.test" }, "s_B"],
+      ],
+    );
+  }));
+
 test("the MCP quick start navigates a fresh Page once for a blocked extension only", () =>
   check(async ({ assert, run, calls, tabs, blockStartPage }) => {
     const url = "https://example.test";
     const open = async () => {
       const task = await egoRepl.task();
-      let page = task.page("p1");
-      try {
-        await page.goto(url);
-      } catch (err) {
-        if (!err?.extensionPageBlocked) throw err;
-        assert.equal(err.method, "Target.attachToTarget");
-        assert.equal(err.code, -32000);
-        page = await task.newPage();
-        await page.goto(url);
-      }
+      const page = await task.open(url);
       console.log(page.label);
     };
     blockStartPage();
@@ -510,10 +868,6 @@ test("the MCP quick start navigates a fresh Page once for a blocked extension on
         .map(([, params]) => params.targetId),
       ["A", "B"],
     );
-    blockStartPage("Not allowed");
-    const other = await run(open);
-    assert.equal(other.execution.status, "failed");
-    assert.equal(other.error.message, "Not allowed");
     assert.deepEqual(
       tabs.map((t) => t.targetId),
       ["A", "B"],
@@ -523,6 +877,88 @@ test("the MCP quick start navigates a fresh Page once for a blocked extension on
       [["Page.navigate", { url }, "s_B"]],
     );
   }));
+
+test("task.open does not retry denied attachments, failed navigations or a takeover", () => {
+  for (const failure of ["denied", "navigate", "takeover", "changed"]) {
+    check(
+      async ({ assert, run, calls, tabs, blockStartPage, spaces }, failure) => {
+        if (failure === "denied") blockStartPage("Not allowed");
+        if (failure === "takeover") blockStartPage();
+        const send = ego.sendCDPMessage.bind(ego);
+        ego.sendCDPMessage = (payload) => {
+          const { id, method, params, sessionId } = JSON.parse(payload);
+          if (method === "Target.attachToTarget") {
+            if (failure === "takeover")
+              spaces.at(-1).ownership = "agentDelegatedToUser";
+            if (failure === "changed") tabs[0].url = "https://user.test/";
+          }
+          if (method === "Page.navigate" && failure === "navigate") {
+            calls.push([method, params, sessionId]);
+            const error = {
+              code: -32000,
+              message:
+                "ego-browser blocks CDP access to all extensions by default.",
+            };
+            return queueMicrotask(() =>
+              ego.onCDPMessage(JSON.stringify({ id, error })),
+            );
+          }
+          return send(payload);
+        };
+        const record = await run(async () =>
+          (await egoRepl.task()).open("https://example.test"),
+        );
+        assert.equal(
+          record.execution.status,
+          failure === "takeover" ? "stopped" : "failed",
+        );
+        if (failure === "takeover")
+          assert.equal(record.task.state, "user_control");
+        if (failure === "denied")
+          assert.equal(record.error.message, "Not allowed");
+        if (failure === "changed")
+          assert.match(record.error.message, /start page changed/);
+        assert.equal(tabs.length, 1);
+        assert.equal(
+          calls.filter(([method]) => method === "Page.navigate").length,
+          failure === "navigate" ? 1 : 0,
+        );
+      },
+      failure,
+    );
+  }
+});
+
+test("task.open never navigates a business page, a recovered page, or a replacement blank tab", () => {
+  for (const scenario of ["business", "later", "replaced", "restored"]) {
+    check(async ({ assert, run, tabs, spaces, calls }, scenario) => {
+      const options = {};
+      if (scenario === "business") tabs[0].url = "https://user.test/";
+      if (scenario === "later") await run(() => egoRepl.task());
+      if (scenario === "restored") {
+        const space = { id: 12, name: "Existing", profileId: "Default" };
+        spaces.push({ ...space, ownership: "agent" });
+        options.task = {
+          ...space,
+          browser_instance: "browser-host:" + process.ppid,
+          state: "active",
+        };
+      }
+      const result = await run(async () => {
+        const task = await egoRepl.task();
+        if (scenario === "replaced") tabs[0].targetId = "personal";
+        await task.open("https://destination.test");
+      }, options);
+      assert.equal(result.execution.status, "completed", result.error?.message);
+      if (scenario !== "later")
+        assert.equal(result.pages[0].openedBy, "unknown");
+      assert.deepEqual(
+        calls.filter(([method]) => method === "Page.navigate"),
+        [["Page.navigate", { url: "https://destination.test" }, "s_B"]],
+      );
+    }, scenario);
+  }
+});
 
 test("an uncaught extension denial preserves the start page and offers safe recovery", () =>
   check(async ({ assert, run, calls, tabs, spaces, blockStartPage }) => {
@@ -746,9 +1182,9 @@ test("only a successful explicit handoff completes, without releasing any output
   }));
 
 test("a same-round wait does not publish output from the handoff interval", () =>
-  check(async ({ assert, run, spaces, modules, join, paths }) => {
+  check(async ({ assert, run, spaces, modules, join, paths, fs }) => {
     const { registerRoundFinalizer } = await import(modules + "output-sink.js");
-    const { recordDownload } = await import(modules + "mcp-artifacts.js");
+    const { saveDownload } = await import(modules + "mcp-artifacts.js");
     const result = await run(async () => {
       const task = await egoRepl.task();
       process.stdout.write("before ");
@@ -759,10 +1195,11 @@ test("a same-round wait does not publish output from the handoff interval", () =
       process.stdout.write("private");
       process.stderr.write("private");
       registerRoundFinalizer(async () => ({ text: "private" }));
-      await recordDownload(
-        join(paths.download_dir, "private.txt"),
-        Buffer.from("secret"),
-      );
+      const privateFile = join(paths.download_dir, "private.txt");
+      await assert.rejects(saveDownload(privateFile, Buffer.from("secret")), {
+        code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+      });
+      assert.ok(!fs.existsSync(privateFile));
       spaces.at(-1).ownership = "agent";
       await task.waitForControl();
       process.stdout.write("after ");
@@ -844,6 +1281,187 @@ test("only native takeover and known prompt codes are reported, even when caught
     }
   }));
 
+test("a takeover during a program stops events and later operations even after an immediate return", () =>
+  check(async ({ assert, run, spaces, tabs, calls, modules, notify }) => {
+    const { subscribeBrowserEvents, subscribePageEvents } = await import(
+      modules + "browser-runtime.js"
+    );
+    let task;
+    const observed = [];
+    const stopped = await run(async () => {
+      task = await egoRepl.task();
+      await task.page("p1").info();
+      const stopPage = subscribePageEvents("A", (event) =>
+        observed.push(event.method),
+      );
+      const stopBrowser = subscribeBrowserEvents((event) =>
+        observed.push(event.method),
+      );
+      console.log("private");
+      spaces.at(-1).ownership = "agentDelegatedToUser";
+      await assert.rejects(task.tabs(), {
+        error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+      });
+      const tab = {
+        targetId: "personal",
+        type: "page",
+        title: "private",
+        openerId: "A",
+      };
+      tabs.push(tab);
+      notify("Target.targetCreated", { targetInfo: tab });
+      notify(
+        "Network.requestWillBeSent",
+        { requestId: "private", request: { url: "https://private.test" } },
+        "s_A",
+      );
+      process.stderr.write("private");
+      spaces.at(-1).ownership = "agent";
+      await assert.rejects(task.newPage());
+      await assert.rejects(task.finish({ keep: [] }));
+      await assert.rejects(egoRepl.task());
+      stopPage();
+      stopBrowser();
+    });
+    assert.equal(stopped.execution.status, "stopped");
+    assert.equal(stopped.task.state, "user_control");
+    assert.doesNotMatch(JSON.stringify(stopped), /private/);
+    assert.deepEqual(observed, []);
+    assert.deepEqual(
+      tabs.map((t) => t.targetId),
+      ["A", "personal"],
+    );
+    assert.ok(!calls.some(([method]) => method === "close"));
+    const restored = await run(async () => {
+      const list = await task.tabs();
+      assert.equal(list[1].openedBy, "unknown");
+      assert.deepEqual(await task.page("p1").events(), []);
+    });
+    assert.equal(
+      restored.execution.status,
+      "completed",
+      restored.error?.message,
+    );
+    assert.deepEqual(restored.control, { kind: "returned" });
+    assert.equal(restored.pages[1].openerLabel, undefined);
+  }));
+
+test("a rejected CDP send pauses subscribers before a permission probe observes a rapid handback", () =>
+  check(async ({ assert, run, spaces, notify, modules }) => {
+    const { subscribePageEvents } = await import(
+      modules + "browser-runtime.js"
+    );
+    const native = ego.sendCDPMessage.bind(ego);
+    let task,
+      probes = 0;
+    const events = [];
+    ego.sendCDPMessage = (payload) => {
+      const { method, params } = JSON.parse(payload);
+      if (
+        method !== "Runtime.evaluate" ||
+        !params.expression.includes("denied()")
+      )
+        return native(payload);
+      spaces.at(-1).ownership = "agentDelegatedToUser";
+      queueMicrotask(() =>
+        ego.onSendCDPMessageError("Stopped", "EGO_TASK_SPACE_USER_IN_CONTROL"),
+      );
+    };
+    ego.setAgentTaskState = async () => {
+      probes++;
+      notify("Runtime.consoleAPICalled", { args: ["private"] }, "s_A");
+      spaces.at(-1).ownership = "agent";
+      return {};
+    };
+    const result = await run(async () => {
+      task = await egoRepl.task();
+      const page = task.page("p1");
+      await page.info();
+      const stop = subscribePageEvents("A", (e) => events.push(e.method));
+      await assert.rejects(page.evaluate("denied()"));
+      stop();
+      console.log("private");
+      await assert.rejects(task.tabs());
+    });
+    assert.equal(probes, 1);
+    assert.deepEqual(events, []);
+    assert.equal(result.error.code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+    assert.equal(result.task.state, "user_control");
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+    const next = await run(() => task.tabs());
+    assert.deepEqual(next.control, { kind: "returned" });
+  }));
+
+test("MCP auto-attach never pauses a child target that may start during handoff", () =>
+  check(async ({ assert, run, calls, notify }) => {
+    const attach = (id) =>
+      notify(
+        "Target.attachedToTarget",
+        {
+          sessionId: "s_" + id,
+          targetInfo: { targetId: id, type: "iframe" },
+          waitingForDebugger: false,
+        },
+        "s_A",
+      );
+    const handoff = await run(async () => {
+      const task = await egoRepl.task();
+      await task.page("p1").info();
+      attach("frame");
+      await task.handOff();
+    });
+    assert.equal(handoff.control?.kind, "handed_off", handoff.error?.message);
+    const before = calls.length;
+    attach("private");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls.length, before);
+    for (const id of ["s_A", "s_frame"]) {
+      const setup = calls.filter(([, , session]) => session === id);
+      assert.equal(setup[0][0], "egoAutomated.enable");
+      assert.ok(setup.some(([method]) => method === "Network.enable"));
+      const auto = setup.find(([method]) => method === "Target.setAutoAttach");
+      assert.equal(auto[1].waitForDebuggerOnStart, false);
+      assert.deepEqual(auto[1].filter, [{ type: "iframe" }]);
+    }
+  }));
+
+test("a user closing a dialog clears the stale modal without exposing the event", () =>
+  check(async ({ assert, run, calls, notify, spaces, modules }) => {
+    const { subscribePageEvents } = await import(
+      modules + "browser-runtime.js"
+    );
+    let page;
+    const handoff = await run(async () => {
+      const task = await egoRepl.task();
+      page = task.page("p1");
+      await page.info();
+      notify("Page.javascriptDialogOpening", { message: "Earlier" }, "s_A");
+      assert.equal((await page.info()).dialog.message, "Earlier");
+      await task.handOff();
+    });
+    assert.equal(handoff.control?.kind, "handed_off", handoff.error?.message);
+    const events = [];
+    const stop = subscribePageEvents("A", (event) => events.push(event));
+    notify("Page.javascriptDialogClosed", { userInput: "private" }, "s_A");
+    stop();
+    assert.deepEqual(events, []);
+    spaces.at(-1).ownership = "agent";
+    const restored = await run(async () => {
+      assert.equal((await page.info()).dialog, undefined);
+      assert.deepEqual(await page.events(), []);
+      await page.keyboard.press("Tab");
+    });
+    assert.equal(
+      restored.execution.status,
+      "completed",
+      restored.error?.message,
+    );
+    assert.equal(restored.control?.kind, "returned");
+    assert.ok(
+      !calls.some(([method]) => method === "Page.handleJavaScriptDialog"),
+    );
+  }));
+
 test("a restored Page cannot drain network events from a user's handoff", () =>
   check(async ({ assert, run, spaces, notify, modules }) => {
     const { networkActivity } = await import(modules + "browser-runtime.js");
@@ -876,7 +1494,7 @@ test("a restored Page cannot drain network events from a user's handoff", () =>
       await task.waitForControl();
       request("verified");
       const pending = networkActivity(["s_A"]).pendingRequests.join(" ");
-      assert.doesNotMatch(pending, /during|user-login|before-verification/);
+      assert.doesNotMatch(pending, /during|user-login|before/);
       assert.match(pending, /example.test\/verified/);
       const events = await page.events();
       assert.deepEqual(
@@ -976,6 +1594,140 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
       assert.equal(bytes.length, a.size_bytes);
     }
     assert.deepEqual((await run(() => {})).artifacts, []);
+  }));
+
+test("a rejected managed file name cannot suppress an earlier screenshot", () =>
+  check(async ({ assert, run, paths, join, fs }) => {
+    const result = await run(async () => {
+      const page = (await egoRepl.task()).page("p1");
+      await page.screenshot();
+      for (const name of [
+        "CON.txt",
+        "com1 .txt",
+        "nul",
+        "x|y",
+        "a?",
+        "b*",
+        "tail.",
+        "end ",
+        ".tmp-reserved",
+        "a\u0085b",
+        "名".repeat(86),
+        "x/y",
+      ]) {
+        await assert.rejects(
+          page.screenshot({ path: join(paths.download_dir, name) }),
+          { code: "INVALID_FILE_NAME" },
+        );
+      }
+      await page.fetch("https://example.test/a", {
+        saveAs: join(paths.download_dir, "report-12:30.txt"),
+      });
+    });
+    assert.equal(result.error.code, "INVALID_FILE_NAME");
+    assert.deepEqual(fs.readdirSync(paths.download_dir), []);
+    assert.equal(result.artifacts.length, 1);
+    assert.equal(result.artifacts[0].kind, "screenshot");
+    assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [
+      result.artifacts[0].name,
+    ]);
+  }));
+
+test("managed saves reserve both screenshot copies, count overwrites once and serialize parallel writers", () =>
+  check(async ({ assert, run, paths, join, fs, modules }) => {
+    const { saveDownload } = await import(modules + "mcp-artifacts.js");
+    const file = join(paths.download_dir, "reply.txt");
+    const source = join(paths.upload_dir, "input.txt");
+    fs.writeFileSync(source, "copy");
+    const result = await run(
+      async () => {
+        const page = (await egoRepl.task()).page("p1");
+        await page.fetch("https://example.test/a", { saveAs: file });
+        await saveDownload(file, source);
+        await assert.rejects(
+          page.screenshot({ path: join(paths.download_dir, "extra.png") }),
+          { code: "DEVICE_FILE_QUOTA_EXCEEDED" },
+        );
+        await assert.rejects(saveDownload(file, Buffer.alloc(33)), {
+          code: "FILE_TOO_LARGE",
+        });
+        await assert.rejects(saveDownload(file, Buffer.alloc(29)), {
+          code: "DEVICE_FILE_QUOTA_EXCEEDED",
+        });
+        const outcomes = await Promise.allSettled([
+          page.screenshot(),
+          page.screenshot(),
+        ]);
+        assert.equal(
+          outcomes.filter((r) => r.status === "fulfilled").length,
+          1,
+        );
+        assert.equal(
+          outcomes.find((r) => r.status === "rejected").reason.code,
+          "DEVICE_FILE_QUOTA_EXCEEDED",
+        );
+      },
+      {
+        file_limits: {
+          max_artifacts: 128,
+          max_file_bytes: 32,
+          max_space_bytes: 32,
+          max_space_files: 3,
+          used_bytes: 4,
+          used_files: 1,
+        },
+      },
+    );
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.equal(result.artifacts.length, 3);
+    assert.deepEqual(fs.readdirSync(paths.download_dir), ["reply.txt"]);
+    assert.equal(fs.readFileSync(file, "utf8"), "copy");
+    assert.equal(fs.readdirSync(paths.screenshot_dir).length, 1);
+  }));
+
+test("520 capture attempts respect the per-round and actual device count before writing", () =>
+  check(async ({ assert, run, paths, fs, modules }) => {
+    const { reserveScreenshot } = await import(modules + "mcp-artifacts.js");
+    const save = () =>
+      reserveScreenshot("p1", undefined, false).record(Buffer.from("x"));
+    for (let round = 0; round < 5; round++) {
+      const used = fs.readdirSync(paths.screenshot_dir).length;
+      const result = await run(
+        async () => {
+          // Four full batches, one extra same-round attempt and seven after the device filled.
+          const attempts = Array.from({ length: round < 4 ? 128 : 7 }, () =>
+            Promise.resolve().then(save),
+          );
+          const outcomes = await Promise.allSettled(attempts);
+          if (round < 4) {
+            assert.ok(outcomes.every((o) => o.status === "fulfilled"));
+            if (round === 0)
+              await assert.rejects(Promise.resolve().then(save), {
+                code: "ARTIFACT_LIMIT_EXCEEDED",
+              });
+          } else {
+            assert.ok(
+              outcomes.every(
+                (o) => o.reason?.code === "DEVICE_FILE_QUOTA_EXCEEDED",
+              ),
+            );
+          }
+        },
+        {
+          file_limits: {
+            max_artifacts: 128,
+            max_file_bytes: 1024,
+            max_space_bytes: 1024,
+            max_space_files: 512,
+            used_files: used,
+            used_bytes: used,
+          },
+        },
+      );
+      assert.equal(result.execution.status, "completed", result.error?.message);
+      assert.equal(result.artifacts.length, round < 4 ? 128 : 0);
+    }
+    assert.equal(fs.readdirSync(paths.screenshot_dir).length, 512);
   }));
 
 test("a failed round releases held keys and mouse buttons before new input", () =>
@@ -1088,7 +1840,8 @@ test("a destroyed modal target cannot lock the remaining Pages", () =>
   }));
 
 test("a local site plugin can use a frozen MCP Page only while it is running", () =>
-  check(async ({ assert, run, input, fs, join }) => {
+  check(async ({ assert, run, input, fs, join, tabs }) => {
+    tabs[0].url = "https://example.test";
     const dir = join(process.env.EGO_BROWSER_PLUGIN_HOME, "local", "controls");
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(
@@ -1231,7 +1984,7 @@ test("a popup opened between scripts is reported once but cannot fulfill a later
     assert.equal(record.execution.status, "completed", record.error?.message);
     assert.equal(record.pages[1].openerLabel, "p1");
     assert.equal(record.pages[1].openedBy, "unknown");
-    assert.equal(record.pages[2].openedBy, "agent");
+    assert.equal(record.pages[2].openedBy, "unknown");
     const next = await run(() => {});
     assert.equal(next.pages[1].openerLabel, undefined);
     popup("gone");
@@ -1450,6 +2203,49 @@ test("a returned task protects pages the user opened during external control", (
     assert.equal(finish.pages[0].openedBy, "unknown");
   }));
 
+test("a brief takeover between checks leaves unverified tabs and popups protected at finish", () =>
+  check(async ({ assert, run, spaces, tabs, notify, calls }) => {
+    const result = await run(async () => {
+      const task = await egoRepl.task();
+      await task.tabs();
+      // The current browser reports only the latest ownership state. No SDK
+      // call observes the intervening takeover, even with a known opener.
+      spaces.at(-1).ownership = "agentDelegatedToUser";
+      const popup = {
+        targetId: "popup",
+        type: "page",
+        openerId: "A",
+        title: "Popup",
+      };
+      tabs.push({ targetId: "personal", title: "User" }, popup);
+      notify("Target.targetCreated", { targetInfo: popup });
+      spaces.at(-1).ownership = "agent";
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const inventory = await task.tabs();
+      assert.deepEqual(
+        inventory.map((t) => t.openedBy),
+        ["agent", "unknown", "unknown"],
+      );
+      await task.finish({ keep: [] });
+    });
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.equal(result.task.state, "finished");
+    assert.deepEqual(
+      tabs.map((t) => t.targetId),
+      ["personal", "popup"],
+    );
+    assert.deepEqual(
+      result.pages.map((t) => t.openedBy),
+      ["unknown", "unknown"],
+    );
+    assert.deepEqual(
+      calls
+        .filter(([method]) => method === "Target.closeTarget")
+        .map(([, params]) => params.targetId),
+      ["A"],
+    );
+  }));
+
 test("an unobserved takeover and return between scripts cannot close the user's tabs", () =>
   check(async ({ assert, run, tabs, spaces, calls }) => {
     let task;
@@ -1469,6 +2265,29 @@ test("an unobserved takeover and return between scripts cannot close the user's 
     );
     assert.equal(spaces.at(-1).ownership, "user");
     assert.equal(result.pages[0].openedBy, "unknown");
+  }));
+
+test("finish checks for late tabs before closing the window", () =>
+  check(async ({ assert, run, tabs, calls }) => {
+    const list = ego.listTabs;
+    const result = await run(async () => {
+      const task = await egoRepl.task();
+      let reads = 0;
+      ego.listTabs = () => {
+        if (++reads === 2) tabs.push({ targetId: "late", title: "Late" });
+        return list();
+      };
+      await task.finish({ keep: [] });
+    });
+    assert.equal(result.execution.status, "failed");
+    assert.equal(result.task.state, "active");
+    assert.match(result.error.message, /tab list changed/);
+    assert.equal(result.pages[1].openedBy, "unknown");
+    assert.ok(
+      !calls.some(([method]) =>
+        ["close", "Target.closeTarget"].includes(method),
+      ),
+    );
   }));
 
 test("an inconclusive finish cannot be repeated even if the script catches errors", () =>
@@ -1546,3 +2365,102 @@ test("manual Session preserves the process sink without enabling the MCP timer o
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "before exit\nmanual 1\nmanual 2\n");
 });
+
+for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
+  test(`round cleanup waits for submitted file writes (${mode})`, () =>
+    check(
+      async ({ assert, run, fs, join, paths, modules, control_dir }, mode) => {
+        const { syncBuiltinESMExports } = await import("node:module");
+        const { saveDownload, reserveScreenshot } = await import(
+          modules + "mcp-artifacts.js"
+        );
+        const { onAmbientCleanup } = await import(modules + "plugin-hooks.js");
+        const file = join(paths.download_dir, "same.png");
+        const source = join(paths.upload_dir, "source");
+        fs.writeFileSync(source, "old");
+        const method = mode === "copy" ? "copyFile" : "writeFile";
+        const original = fs.promises[method];
+        const started = Promise.withResolvers();
+        const cleaning = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        let attempts = 0;
+        fs.promises[method] = async (...args) => {
+          const target = args[method === "copyFile" ? 1 : 0];
+          if (target !== file && !target.startsWith(paths.screenshot_dir))
+            return original(...args);
+          attempts++;
+          started.resolve();
+          await release.promise;
+          if (mode === "io-error") throw new Error("disk failure");
+          return original(...args);
+        };
+        syncBuiltinESMExports();
+        try {
+          const first = run(
+            async () => {
+              onAmbientCleanup(() => cleaning.resolve());
+              console.log("private");
+              if (mode === "screenshot") {
+                const page = (await egoRepl.task()).page("p1");
+                void page.screenshot({ path: file });
+                await started.promise;
+              } else if (mode === "copy") {
+                await Promise.all([
+                  saveDownload(file, source),
+                  started.promise.then(() => {
+                    throw new Error("sibling failed");
+                  }),
+                ]);
+              } else {
+                // No await. Neither the second screenshot copy nor the queued save
+                // may start after the SDK enters cleanup.
+                void reserveScreenshot("p1", file).record(Buffer.from("old"));
+                void reserveScreenshot("p1", file).record(
+                  Buffer.from("queued"),
+                );
+                await started.promise;
+              }
+            },
+            mode === "timeout" ? { deadline_ms: Date.now() + 350 } : {},
+          );
+          await cleaning.promise;
+          await new Promise(setImmediate);
+          assert.equal(fs.existsSync(join(control_dir, "3.ended.json")), false);
+          if (mode !== "timeout") release.resolve();
+          const result = await first;
+          assert.equal(attempts, 1);
+          assert.deepEqual(result.artifacts, []);
+          if (mode === "timeout") {
+            assert.equal(result.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
+            assert.equal(result.out, "[ego-mcp-v1]\n");
+            assert.equal(
+              (await run(() => saveDownload(file, Buffer.from("new"))))
+                .execution.entered,
+              false,
+            );
+            return;
+          }
+          if (mode === "copy")
+            assert.equal(result.error.message, "sibling failed");
+          else
+            assert.equal(
+              result.execution.status,
+              "completed",
+              result.error?.message,
+            );
+          if (mode === "copy")
+            assert.equal(fs.readFileSync(file, "utf8"), "old");
+          if (mode === "screenshot") assert.ok(fs.existsSync(file));
+        } finally {
+          fs.promises[method] = original;
+          syncBuiltinESMExports();
+          release.resolve();
+        }
+        const next = await run(() => saveDownload(file, Buffer.from("new")));
+        assert.equal(next.execution.status, "completed", next.error?.message);
+        assert.equal(fs.readFileSync(file, "utf8"), "new");
+        assert.equal(next.artifacts.length, 1);
+      },
+      mode,
+    ));
+}

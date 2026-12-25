@@ -1152,6 +1152,7 @@ test("a created TaskSpace manages its sole default tab as agent page p1", async 
     const task = taskForRound(fixture, "round-a", { ledger });
 
     await initializeTaskSpaceHandle(task, { created: true });
+    assert.equal("open" in task, false, "task.open is exclusive to MCP");
 
     const [initial] = await task.pages();
     assert.equal(initial.label, "p1");

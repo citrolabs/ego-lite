@@ -64,7 +64,8 @@ function indexItem(entry: PublicApiEntry): string {
 
 function index(scope?: "Page" | "Files"): string {
   const groups = new Map<string, string[]>();
-  if (!scope) groups.set("TaskSpace", ["await egoRepl.task()"]);
+  if (!scope)
+    groups.set("TaskSpace", ["await egoRepl.task()", "await task.open(url)"]);
   for (const entry of PUBLIC_API_SCHEMA) {
     if (!available(entry)) continue;
     const group = groupFor(entry.name);

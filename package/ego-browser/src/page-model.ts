@@ -1,5 +1,6 @@
 import {
   isMcpMode,
+  checkMcpSpace,
   mcpFinishing,
   mcpHandOff,
   probeMcpControl,
@@ -9,11 +10,15 @@ import {
   isStaleRound,
 } from "./mcp-context.js";
 import { observeMissingPageMethods } from "./page-method-hint.js";
-import { recordDownload, reserveScreenshot } from "./mcp-artifacts.js";
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute } from "node:path";
+import {
+  checkDownloadPath,
+  reserveScreenshot,
+  saveDownload,
+} from "./mcp-artifacts.js";
+import { isAbsolute } from "node:path";
 
 import {
+  ambientAbortSignal,
   notifyPageTouched,
   onAmbientCleanup,
   onAmbientInputPressed,
@@ -497,6 +502,7 @@ type LedgerPort = {
   initializeCreatedSpace(
     spaceId: number,
     targetId: string,
+    openedBy?: PageOrigin,
   ): Promise<ManagedPage>;
   addPage(
     spaceId: number,
@@ -528,6 +534,7 @@ type LedgerPort = {
     options?: {
       assignLabels?: boolean;
       afterUserControl?: boolean;
+      protectUnattributed?: boolean;
       blankTargetIds?: Iterable<string>;
       signal?: AbortSignal;
     },
@@ -1200,6 +1207,10 @@ class TaskSpace {
   #popupDiscovery: Promise<void> = Promise.resolve();
   #backgroundDiscoveryInitialized = false;
   #finished = false;
+  // Only the MCP handle gets this method. The initial tab is eligible during
+  // its creation round, before any Page use or handoff, and at most once.
+  declare readonly open?: (url: string) => Promise<Page>;
+  #start?: { targetId: string; signal: AbortSignal };
 
   constructor(descriptor: TaskSpaceDescriptor, services: PageModelServices) {
     this.taskId = descriptor.taskId;
@@ -1209,6 +1220,7 @@ class TaskSpace {
     this.ownership = descriptor.ownership;
     this.recentTabTitles = descriptor.recentTabTitles;
     this.#services = services;
+    if (isMcpMode()) this.open = this.#open.bind(this);
   }
 
   /** Stable task-space identifier. `id` remains as a compatibility alias. */
@@ -1306,16 +1318,21 @@ class TaskSpace {
     }
     this[touchRoundToken]();
     await this.#services.gate.withSpace(this.id, async () => {
-      const targetId = await this.#waitForCreatedSpaceTab();
+      const tab = await this.#waitForCreatedSpaceTab();
+      const start = isNewTab(tab);
       const page = await this.#services.ledger.initializeCreatedSpace(
         this.id,
-        targetId,
+        tab.targetId,
+        isMcpMode() && !start ? "unknown" : "agent",
       );
+      const signal = ambientAbortSignal();
+      if (isMcpMode() && signal && start)
+        this.#start = { targetId: page.targetId, signal };
       this.#services.setPreferredTarget(page.targetId);
     });
   }
 
-  async #waitForCreatedSpaceTab(): Promise<string> {
+  async #waitForCreatedSpaceTab(): Promise<RuntimeTab> {
     const deadline = this.#services.now() + CREATED_SPACE_TAB_TIMEOUT_MS;
     while (true) {
       const tabs = await this.#services.listTabs();
@@ -1329,7 +1346,7 @@ class TaskSpace {
         if (typeof targetId !== "string" || targetId.length === 0) {
           throw new Error("new task space default tab returned no targetId");
         }
-        return targetId;
+        return tabs[0];
       }
 
       const remainingMs = deadline - this.#services.now();
@@ -1382,6 +1399,7 @@ class TaskSpace {
       );
     }
     // Control came back to the agent: an earlier terminal status is stale.
+    this.#start = undefined;
     forgetRoundSpaceStatus(this.id);
     this[touchRoundToken]();
     await this.#services.gate.withSpace(this.id, async () => {
@@ -1396,6 +1414,7 @@ class TaskSpace {
         {
           assignLabels: this.ownership === "agent",
           afterUserControl: true,
+          protectUnattributed: isMcpMode(),
           blankTargetIds: blankTabIds(tabs),
         },
       );
@@ -1563,6 +1582,23 @@ class TaskSpace {
 
       const nothingLeft =
         keepsNothing || Object.keys(ledger.pages).length === 0;
+      if (isMcpMode() && nothingLeft && protectedTabCount === 0) {
+        // Closing the window implicitly closes every tab. A late arrival
+        // must be inventoried before any destructive call is started.
+        const live = await this.#services.listTabs();
+        if (
+          live.some(
+            (tab) =>
+              !managedByTarget.has(tab.targetId) &&
+              !(
+                agentUnmanagedSet.has(tab.targetId) && tab.url === "about:blank"
+              ),
+          )
+        )
+          throw new Error(
+            "The tab list changed. Check await task.tabs() before finishing.",
+          );
+      }
       mcpFinishing(this.id, false);
       if (nothingLeft && protectedTabCount === 0) {
         await this.#services.closeTaskSpace();
@@ -1832,6 +1868,59 @@ class TaskSpace {
     });
   }
 
+  async #open(url: string, ...extra: unknown[]): Promise<Page> {
+    assertCurrentRound();
+    assertUrl(url);
+    if (extra.length || !url.trim())
+      throw new TypeError("task.open expects one non-empty URL.");
+    this[touchRoundToken]();
+    return this.#services.gate.withSpace(this.id, async () => {
+      const start = this.#start;
+      this.#start = undefined;
+      let page: Page | undefined;
+      if (start && start.signal === ambientAbortSignal()) {
+        const { ledger, tabs } = await this.#reconcilePages();
+        const first = ledger.pages.p1;
+        if (
+          first?.openedBy === "agent" &&
+          first.createdInTask &&
+          first.targetId === start.targetId &&
+          tabs.length === 1 &&
+          isNewTab(tabs[0])
+        ) {
+          // Probe attachment separately. Once goto starts, no error (including
+          // another attachment failure) may issue a second navigation.
+          try {
+            await this.#services.ensureSession(start.targetId);
+            page = new Page(this, "p1", this.#services, {
+              label: "p1",
+              ...first,
+            });
+          } catch (error) {
+            if (error?.extensionPageBlocked !== true) throw error;
+          }
+          // The user may have taken control while attachment was pending.
+          await checkMcpSpace(this.id);
+          const live = await this.#services.listTabs();
+          if (
+            live.length !== 1 ||
+            live[0].targetId !== start.targetId ||
+            !isNewTab(live[0])
+          )
+            throw new Error(
+              "The start page changed. Check await task.tabs() before continuing.",
+            );
+        }
+      }
+      if (!page) {
+        page = await this.newPage();
+        await checkMcpSpace(this.id);
+      }
+      await page.goto(url);
+      return page;
+    });
+  }
+
   async newPage(...args: unknown[]): Promise<Page> {
     if (args.length > 0) {
       throw new TypeError("task.newPage does not accept arguments");
@@ -1889,6 +1978,7 @@ class TaskSpace {
     ledger: PageLedger;
     tabs: RuntimeTab[];
   }> {
+    this.#start = undefined;
     // Some embedders provide a minimal ledger port. Adoption still works
     // without the optional before-image; only the round notice is skipped.
     const before =
@@ -1910,6 +2000,7 @@ class TaskSpace {
     }
     const ledger = await this.#services.ledger.reconcile(this.id, targets, {
       assignLabels: this.ownership === "agent",
+      protectUnattributed: isMcpMode(),
       ...(atMcpUserBoundary(this.id) ? { afterUserControl: true } : {}),
       blankTargetIds: blankTabIds(tabs),
       signal,
@@ -1959,7 +2050,8 @@ class TaskSpace {
 
     try {
       const page = await this.#services.ledger.addPage(this.id, tab.targetId, {
-        openedBy: "agent",
+        // An opener describes the relationship, not who initiated it.
+        openedBy: isMcpMode() ? "unknown" : "agent",
       });
       // Keep the current inventory usable while adopting a chain of child
       // pages from one listTabs() result.
@@ -2735,8 +2827,10 @@ class Page {
       const unsubscribe = subscribeUnhandledPageNotices(onNotice);
       // A cancelled site plugin's waiter must not take (and mark observed) a
       // popup the caller opens later.
-      const unregister = onAmbientCleanup(() =>
-        finish(() => reject(new Error("the site plugin was cancelled"))),
+      const unregister = onAmbientCleanup((reason) =>
+        finish(() =>
+          reject(reason ?? new Error("the site plugin was cancelled")),
+        ),
       );
       timer = setTimeout(() => {
         finish(() =>
@@ -2994,6 +3088,7 @@ class Page {
   ): Promise<PageFetchResponse> {
     assertUrl(url);
     const { payload, saveAs } = pageFetchPayload(url, options);
+    if (saveAs) checkDownloadPath(saveAs);
     const page = await this.#resolve();
     return this.#withSharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
@@ -3012,11 +3107,7 @@ class Page {
       if (typeof response.bodyBase64 !== "string") {
         throw new Error("page.fetch received no binary response body");
       }
-      await mkdir(dirname(saveAs), { recursive: true });
-      const bytes = Buffer.from(response.bodyBase64, "base64");
-      assertCurrentRound();
-      await writeFile(saveAs, bytes);
-      await recordDownload(saveAs, bytes);
+      await saveDownload(saveAs, Buffer.from(response.bodyBase64, "base64"));
       const { bodyBase64: _bodyBase64, ...metadata } = response;
       return { ...metadata, savedPath: saveAs };
     });
@@ -4112,7 +4203,7 @@ class Page {
         const managed = await this.#services.ledger.addPage(
           this.spaceId,
           targetId,
-          { openedBy: "agent" },
+          { openedBy: isMcpMode() ? "unknown" : "agent" },
         );
         recordDiscoveredPage(this.spaceId, managed, this.label, url);
         popups.push({ label: managed.label, targetId: managed.targetId });
@@ -5345,10 +5436,18 @@ function taskSpaceLocatorText(space: { id: number; name: string }): string {
   return space.name ? JSON.stringify(space.name) : String(space.id);
 }
 
+function isNewTab(tab: RuntimeTab): boolean {
+  return (
+    !tab.openerId &&
+    tab.active !== false &&
+    (tab.url === "about:blank" || tab.url === "chrome://newtab/")
+  );
+}
+
 /** Tabs still showing a blank document, such as an untouched SDK anchor. */
 function blankTabIds(tabs: RuntimeTab[]): string[] {
   return tabs
-    .filter((tab) => !tab.url || tab.url === "about:blank")
+    .filter((tab) => (!isMcpMode() && !tab.url) || tab.url === "about:blank")
     .map((tab) => tab.targetId);
 }
 

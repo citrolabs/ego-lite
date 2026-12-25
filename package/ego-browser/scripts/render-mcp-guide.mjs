@@ -87,6 +87,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
   ).replace('"Browser permission requests"', '`help("permissions")`');
   const shared = {
     "egoRepl.task": task,
+    "TaskSpace.open": mcp("TaskSpace.open"),
     "egoRepl.uploadDir": uploadDir,
     "egoRepl.downloadDir": downloadDir,
     egoRepl: join(task, uploadDir, downloadDir),
@@ -96,7 +97,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
       cli("Choosing elements from a snapshot"),
       cli("Selectors and page scope"),
     ),
-    waiting,
+    waiting: join(waiting, mcp("budget")),
     "Page.goto": navigation,
     "Page.waitForURL": condition,
     "Page.waitForSelector": condition,
@@ -147,7 +148,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
     download: join(
       wait,
       edit(
-        cli("Downloading files"),
+        edit(cli("Downloading files"), "timeout: 30_000", "timeout: 15_000"),
         '"/absolute/path/report.pdf"',
         'egoRepl.downloadDir + "/report.pdf"',
       ),
@@ -179,6 +180,9 @@ export function renderMcpGuide(guide, supplements, clearing) {
     ),
   };
   for (const [name, body] of Object.entries(shared)) {
+    // CLI samples run in a fresh scope. Keep their top-level bindings reusable
+    // when the same example is run again in a persistent session.
+    shared[name] = body.replace(/^const (?=[\w{])/gm, "var ");
     if (
       /\b\w*TaskSpaces?\(|\btaskSpace\(|ego-browser (nodejs|skill)|references\/|\/absolute\/path\/|last line of output/.test(
         body,

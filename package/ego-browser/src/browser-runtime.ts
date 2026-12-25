@@ -1,5 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { isMcpMode, markMcpCleanupFailure } from "./mcp-context.js";
+import {
+  isMcpMode,
+  markMcpCleanupFailure,
+  mcpLostControl,
+  mcpUserInControl,
+} from "./mcp-context.js";
 import {
   ambientAbortSignal,
   onAmbientCleanup,
@@ -58,6 +63,14 @@ const OOPIF_AUTO_ATTACH_PARAMS = {
   // and detaches everything except iframes.
   filter: [{}],
 };
+// MCP keeps its CDP connection during handoff. The browser refuses resume
+// and detach commands then, so never pause a child or attach unrelated workers.
+// Frame setup still starts on attachment, but may miss the earliest events.
+const MCP_OOPIF_AUTO_ATTACH_PARAMS = {
+  ...OOPIF_AUTO_ATTACH_PARAMS,
+  waitForDebuggerOnStart: false,
+  filter: [{ type: "iframe" }],
+};
 // A modal JavaScript dialog stalls every command the renderer has to answer,
 // including Page.getFrameTree, Page.captureScreenshot, DOM.*, Accessibility.*,
 // and even Page.enable. Only methods the browser process answers on its own
@@ -71,45 +84,67 @@ let nextMessageId = 1;
 const pending = new Map();
 // The local promise can reject on timeout or abort before the browser replies.
 // Keep this round's wire receipts separate from the pending promise table.
-type InFlightRelease = { key: string; press?: HeldInput };
-const unconfirmed = new Map<number, InFlightRelease | undefined>();
-const dispatchedReleases = new Set<string>();
-let onCancelledReply: ((id: number, failed: boolean) => void) | undefined;
+// A missing reply to any unrecognized command is significant. Only exclude
+// read-only probes and the SDK's shared, best-effort event subscriptions.
+const readOnlyProbes = new Set([
+  "Page.getFrameTree",
+  "Page.getLayoutMetrics",
+  "Page.captureScreenshot",
+  "Target.getTargets",
+  "Target.getTargetInfo",
+]);
+const unconfirmed = new Map<number, "command" | "release" | "probe">();
+let releaseFailed = false;
+let ambiguousSends = false;
+let onDrained: (() => void) | undefined;
 
 export function clearRoundCommands(): void {
-  unconfirmed.clear();
-  dispatchedReleases.clear();
-  onCancelledReply = undefined;
+  // Shared probes still waiting for an answer can outlive this round. If
+  // a caller has already abandoned one, don't retain its id indefinitely
+  // or attribute a later id-less send failure to another command.
+  for (const [id, kind] of unconfirmed) {
+    if (kind === "probe" && pending.has(id)) continue;
+    if (kind === "probe") ambiguousSends = true;
+    unconfirmed.delete(id);
+  }
+  releaseFailed = false;
+  onDrained = undefined;
 }
 
-export function drainCancelledCommands(): Promise<boolean> | undefined {
-  if (!unconfirmed.size) return;
-  const waiting = new Map(unconfirmed);
-  for (const release of waiting.values()) {
-    if (!release) continue;
-    // A dispatched keyUp or mouseReleased can itself submit a form. Transfer
-    // it from input cleanup to the receipt check before abort wakes cleanup.
-    const { key, press } = release;
-    dispatchedReleases.add(key);
-    const owner = pressOwners.get(key);
-    if (owner && owner.get(key) === press) {
-      owner.delete(key);
-      pressOwners.delete(key);
-    }
+function waitingForCommand(): boolean {
+  for (const kind of unconfirmed.values()) {
+    if (kind !== "probe") return true;
   }
-  return new Promise((resolve) => {
-    const finish = (confirmed: boolean) => {
-      clearTimeout(timer);
-      onCancelledReply = undefined;
-      resolve(confirmed);
-    };
-    const timer = setTimeout(() => finish(false), 1250);
-    onCancelledReply = (id, failed) => {
-      if (failed && waiting.get(id)) return finish(false);
-      if (waiting.delete(id) && !waiting.size) finish(true);
-    };
-  });
+  return false;
 }
+
+export function roundCommandsConfirmed(): boolean {
+  return !waitingForCommand() && !releaseFailed;
+}
+
+function confirmCommand(id: number, failed: boolean): void {
+  const command = unconfirmed.get(id);
+  if (!command) return;
+  if (failed && command === "release") releaseFailed = true;
+  unconfirmed.delete(id);
+  if (onDrained && !waitingForCommand()) onDrained();
+}
+
+export async function drainRoundCommands(budget: number): Promise<boolean> {
+  if (waitingForCommand() && budget > 0) {
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        if (onDrained === finish) onDrained = undefined;
+        resolve();
+      };
+      const timer = setTimeout(finish, budget);
+      onDrained = finish;
+    });
+  }
+  return roundCommandsConfirmed();
+}
+
 const browserEvents = [];
 const browserEventSubscribers = new Set<(event: any) => void>();
 const pageEventSubscribers = new Map<string, Set<(event: any) => void>>();
@@ -118,13 +153,21 @@ let captureMcpEvents = false;
 
 // Public event logs may include request headers or form data. Keep only events
 // received while the current program has verified control. Discovery and
-// internal CDP state continue independently, including between programs.
+// internal CDP state continue between programs until a control loss is known.
 export function setMcpEventCapture(verified: boolean): void {
   if (!isMcpMode()) return;
   captureMcpEvents = verified;
   if (!verified) {
     browserEvents.length = 0;
-    for (const target of targetStates.values()) target.events.length = 0;
+    for (const target of targetStates.values()) {
+      target.events.length = 0;
+      // We won't receive user activity, including the completion of requests
+      // started before handoff. Don't carry stale URLs or waits across it.
+      if (mcpUserInControl()) {
+        target.inflightNetworkRequests.clear();
+        target.ignoredFaviconRequestIds.clear();
+      }
+    }
   }
 }
 const sessionTargets = new Map();
@@ -817,9 +860,8 @@ function trackHeldInput(
   const signal = ambientAbortSignal();
   const released = releaseKey(method, params, sessionId);
   if (released) {
-    // Whoever releases it, the input is no longer held: once the release
-    // was sent, drop the cleanup record of the caller that pressed it. A
-    // failed release keeps the record, so cleanup still retries it.
+    // Drop the cleanup record of the caller that pressed it. MCP does
+    // this at dispatch, while CLI waits for the release to succeed.
     const owner = pressOwners.get(released);
     const mine = signal ? heldInput.get(signal) : undefined;
     return () => {
@@ -912,14 +954,24 @@ export function markInputReleased(signal: AbortSignal, key: string): void {
   heldInput.get(signal)?.delete(key);
 }
 
+// Background target setup is shared by callers across rounds. Keep calls
+// made by user code through page.cdp() on the normal receipt path.
+function sharedCdp(method: string, params: object, sessionId: string) {
+  return rawCdp(method, params, sessionId, undefined, true);
+}
+
 function rawCdp(
   method,
   params: any = {},
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
+  sharedSetup = false,
 ) {
   try {
-    if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
+    if (!isAllowedAfterCancel(method, params)) {
+      if (mcpUserInControl()) throw new Error("The current task has stopped.");
+      throwIfAmbientAborted();
+    }
   } catch (error) {
     return Promise.reject(error);
   }
@@ -979,14 +1031,20 @@ function rawCdp(
     });
     cancelSignal?.addEventListener("abort", onCancel, { once: true });
     try {
-      if (isMcpMode()) {
-        const key = releaseKey(method, params, sessionId);
+      const released = isMcpMode() && trackHeldInput(method, params, sessionId);
+      if (isMcpMode())
         unconfirmed.set(
           id,
-          key ? { key, press: pressOwners.get(key)?.get(key) } : undefined,
+          released
+            ? "release"
+            : sharedSetup || readOnlyProbes.has(method)
+              ? "probe"
+              : "command",
         );
-      }
       runtime.sendCDPMessage(payload);
+      // A release can submit a form. Once dispatched, only its original
+      // receipt can settle it. Never send a cleanup release on timeout.
+      if (released) released();
     } catch (error) {
       unconfirmed.delete(id);
       clearTimeout(timer);
@@ -1009,8 +1067,9 @@ export async function browserCdp(
   const ambient = ambientAbortSignal();
   if (ambient?.aborted && method.startsWith("Input.")) {
     if (inputCleanedUp.has(ambient)) return {};
-    const key = releaseKey(method, params, sessionId);
-    if (key && dispatchedReleases.has(key)) return {};
+    // MCP cleanup releases held input outside the aborted context. A
+    // cancelled operation's finally block must not release it a second time.
+    if (isMcpMode() && releaseKey(method, params, sessionId)) return {};
   }
   return sendBrowserCdp(method, params, sessionId, timeoutMs);
 }
@@ -1042,8 +1101,7 @@ async function sendBrowserCdp(
   }
   // Held input is recorded with the session actually used, so cleanup
   // releases it in that tab even if the default target changes meanwhile.
-  // A press is recorded before it is sent; a release clears the record only
-  // once it was sent, so a failed release is still retried by the cleanup.
+  // MCP records input in rawCdp(), after its final interruption check.
   const dialog =
     effective && !DIALOG_SAFE_METHOD(method) ? pendingDialog(effective) : null;
   if (dialog) {
@@ -1052,7 +1110,9 @@ async function sendBrowserCdp(
     });
   }
   // A rejected attempt while a modal is already open never reached Chromium.
-  const released = trackHeldInput(method, params, effective);
+  const released = isMcpMode()
+    ? undefined
+    : trackHeldInput(method, params, effective);
   const handling =
     method === "Page.handleJavaScriptDialog"
       ? targetStates.get(sessionTargets.get(effective))
@@ -1066,12 +1126,13 @@ async function sendBrowserCdp(
     released?.();
     return response;
   } catch (error) {
-    // An already dispatched mouseReleased/keyUp can itself open a modal.
-    // Chromium holds its ACK until dismissal. Sending another release can
-    // duplicate input and must not make the session permanently unusable.
-    if (isMcpMode() && isPageDialogOpenedError(error)) released?.();
     const lost = SESSION_LOST.test(error?.message || "");
-    if (lost && !explicit && !BROWSER_LEVEL(method)) {
+    if (
+      lost &&
+      !explicit &&
+      !BROWSER_LEVEL(method) &&
+      !(isMcpMode() && method.startsWith("Input."))
+    ) {
       const lostTargetId = effective
         ? sessionTargets.get(effective)
         : defaultTargetId;
@@ -1671,8 +1732,8 @@ export function prepareFileChooser(
   // cleanup stays registered until the plugin ends: dispose() waits for a
   // disposal in progress, and is a no-op once another interception replaced
   // this one.
-  onAmbientCleanup(() =>
-    interception.dispose(new Error("the site plugin was cancelled")),
+  onAmbientCleanup((reason) =>
+    interception.dispose(reason ?? new Error("the site plugin was cancelled")),
   );
   interception.ready = rawCdp(
     "Page.setInterceptFileChooserDialog",
@@ -1735,7 +1796,7 @@ function enableEgoAutomation(sessionId: string): void {
     return;
   }
   target.egoAutomationEnabled = true;
-  void rawCdp("egoAutomated.enable", {}, sessionId).catch(() => {});
+  void sharedCdp("egoAutomated.enable", {}, sessionId).catch(() => {});
 }
 
 async function enablePageEvents(sessionId, timeoutMs = responseTimeoutMs()) {
@@ -1823,7 +1884,7 @@ async function enableOopifAutoAttach(
       target,
       "autoAttachInflight",
       "Target.setAutoAttach",
-      OOPIF_AUTO_ATTACH_PARAMS,
+      isMcpMode() ? MCP_OOPIF_AUTO_ATTACH_PARAMS : OOPIF_AUTO_ATTACH_PARAMS,
       sessionId,
       timeoutMs,
       () => {
@@ -1860,7 +1921,7 @@ function sharedSetupCommand(
   let inflight: Promise<void> | null = target[key];
   if (!inflight) {
     // Shared with later callers: not owned by a plugin that may be cancelled.
-    inflight = runAsSharedWork(() => rawCdp(method, params, sessionId)).then(
+    inflight = runAsSharedWork(() => sharedCdp(method, params, sessionId)).then(
       () => {
         if (target.sessionId === sessionId) onSuccess();
       },
@@ -1928,13 +1989,15 @@ function initializeAutoAttachedTarget(
   // Invoke every initializer before awaiting any result. Chromium can pause an
   // OOPIF at attachment, so waiting for Network.enable before sending resume
   // would deadlock if the protocol response depends on renderer progress.
-  // Automation hooks go first so they cover the frame's first script.
+  // Automation hooks go first so a paused frame has them before resuming.
   enableEgoAutomation(sessionId);
   const pageEvents = enablePageEvents(sessionId);
   const networkEvents = enableNetworkTrackingForSession(sessionId);
   const nestedFrames = enableOopifAutoAttach(sessionId);
   const resume = waitingForDebugger
-    ? rawCdp("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(() => {})
+    ? sharedCdp("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(
+        () => {},
+      )
     : Promise.resolve();
   void Promise.allSettled([pageEvents, networkEvents, nestedFrames, resume]);
 }
@@ -1952,12 +2015,12 @@ function releaseAutoAttachedTarget(
   // Detach is answered by the browser and could overtake a resume still on its
   // way to the renderer, so only detach after the resume has been answered.
   const resume = waitingForDebugger
-    ? rawCdp("Runtime.runIfWaitingForDebugger", {}, sessionId)
+    ? sharedCdp("Runtime.runIfWaitingForDebugger", {}, sessionId)
     : Promise.resolve();
   void resume
     .catch(() => {})
     .then(() =>
-      rawCdp("Target.detachFromTarget", { sessionId }, parentSessionId),
+      sharedCdp("Target.detachFromTarget", { sessionId }, parentSessionId),
     )
     .catch(() => {});
 }
@@ -2096,6 +2159,11 @@ function recordNetworkEvent(targetId: string, target, data): void {
 // the CDP callback does not carry the permission reason, while ordinary native
 // calls may do so on newer ego lite builds.
 function handleSendError(message, error_code) {
+  if (error_code === "EGO_TASK_SPACE_USER_IN_CONTROL") mcpLostControl();
+  // NodeCdpBridge refuses a send before forwarding it. It supplies no id,
+  // so only a single outstanding wire command can be identified safely.
+  if (isMcpMode() && !ambiguousSends && unconfirmed.size === 1)
+    confirmCommand(unconfirmed.keys().next().value, true);
   if (pending.size === 0) return;
 
   if (error_code !== "EGO_TASK_SPACE_USER_IN_CONTROL") {
@@ -2137,6 +2205,12 @@ async function probeUserControlReason(
       return;
     }
 
+    // Even if the MCP reason probe sees a rapid handback, this program
+    // crossed a user boundary. Only a later verified round may continue.
+    if (isMcpMode()) {
+      stopForUserControl(fallback, generation);
+      return;
+    }
     // Control came back between the failed send and the probe. The original
     // command still failed, but it must not create a new global hard stop.
     userControlProbeState = "idle";
@@ -2189,12 +2263,16 @@ function handleMessage(message) {
     return;
   }
   if (Object.hasOwn(data, "id")) {
-    if (
-      isMcpMode() &&
-      (Object.hasOwn(data, "result") || Object.hasOwn(data, "error"))
-    ) {
-      unconfirmed.delete(data.id);
-      onCancelledReply?.(data.id, !!data.error);
+    if (isMcpMode()) {
+      const ok =
+        data.result &&
+        typeof data.result === "object" &&
+        !Object.hasOwn(data, "error");
+      const failed =
+        typeof data.error?.message === "string" &&
+        !Object.hasOwn(data, "result");
+      if (!ok && !failed) return;
+      confirmCommand(data.id, failed);
     }
     const entry = pending.get(data.id);
     if (!entry) {
@@ -2240,6 +2318,7 @@ function handleMessage(message) {
       });
     }
   } else if (data.method === "Target.attachedToTarget") {
+    if (mcpUserInControl()) return;
     const sessionId = data.params?.sessionId;
     const targetId = data.params?.targetInfo?.targetId;
     const targetType = data.params?.targetInfo?.type;
@@ -2273,13 +2352,20 @@ function handleMessage(message) {
     } else if (sessionId && data.params?.waitingForDebugger === true) {
       // A foreign auto-attach configuration may still deliver other related
       // target types. Never leave an unrelated target paused by this runtime.
-      void rawCdp("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(
+      void sharedCdp("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(
         () => {},
       );
     }
   }
   const sessionId = data.sessionId;
   const targetId = sessionId ? sessionTargets.get(sessionId) : undefined;
+  // A user can dismiss an existing dialog during handoff. Invalidate the
+  // stale block without delivering the event or reading the user's input.
+  if (data.method === "Page.javascriptDialogClosed" && targetId) {
+    const root = targetStates.get(pageRootTargetId(targetId));
+    if (root) root.pendingDialog = null;
+  }
+  if (mcpUserInControl()) return;
   const target = targetId ? targetStates.get(targetId) : undefined;
   if (target && typeof data.method === "string") {
     recordNetworkEvent(targetId, target, data);
@@ -2298,11 +2384,6 @@ function handleMessage(message) {
         );
       }
     }
-  } else if (data.method === "Page.javascriptDialogClosed") {
-    const root = targetId
-      ? targetStates.get(pageRootTargetId(targetId))
-      : undefined;
-    if (root) root.pendingDialog = null;
   } else if (data.method === "Page.fileChooserOpened") {
     target?.fileChooserInterception?.resolve(data.params || {});
   }
@@ -2337,6 +2418,11 @@ function rejectCommandsBlockedByDialog(
     if (!sessionIds.has(entry.sessionId) || DIALOG_SAFE_METHOD(entry.method)) {
       continue;
     }
+    // A modal triggered by input is reported as an action receipt. Its
+    // transport ACK can only arrive after the next round handles the dialog.
+    // Do not excuse older timed-out commands or unrelated evaluations.
+    if (isMcpMode() && entry.method.startsWith("Input.dispatch"))
+      confirmCommand(id, false);
     pending.delete(id);
     entry.reject(
       new PageDialogOpenedError(entry.method, entry.sessionId, dialog),

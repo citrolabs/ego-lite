@@ -7,7 +7,7 @@ If the user specifies a profile, run `console.log(await profiles())` before crea
 On creation you can supply a display name, the matching profile id, or both. Use non-empty strings.
 
 ```js
-const task = await egoRepl.task({
+var task = await egoRepl.task({
   name: "Check orders",
   profileId: "Profile 2",
 });
@@ -16,6 +16,20 @@ const task = await egoRepl.task({
 Names are for display only. An omitted name is generated. A duplicate name may get a suffix.
 A session can hold only one task. Reuse its `session` and existing bindings for follow-ups.
 The name and profile cannot be changed. See `help("recovery")` if a binding is missing.
+
+## TaskSpace.open
+
+`await task.open(url)` returns the Page after navigation. Use it at the start of a new task.
+
+```js
+var page = await task.open("https://example.com");
+```
+
+It uses the untouched start page when possible. If an extension blocks attachment
+to that page, it leaves it open and navigates a fresh Page once. Later calls
+open new Pages. To navigate an existing Page, use `await page.goto(url)`.
+After an error, check `await task.tabs()` only if the task is active and you have
+control. Never repeat an action whose outcome is unknown.
 
 ## egoRepl.uploadDir
 
@@ -53,19 +67,10 @@ specified a profile. Otherwise use this example with the user's target URL.
 
 ```js
 var task = await egoRepl.task();
-var page = task.page("p1");
-var url = "https://example.com";
-try {
-  await page.goto(url);
-} catch (err) {
-  if (!err?.extensionPageBlocked) throw err;
-  page = await task.newPage();
-  await page.goto(url);
-}
+var page = await task.open("https://example.com");
 console.log(await page.snapshot());
 ```
 
-The fallback above is only for an extension blocking the initial Page. Leave it open.
 Run tool calls on the same session in sequence. A parallel tool failure can cancel a
 script. Keep one-off `const` or `let` declarations inside `{ ... }`. Top-level names
 can stay reserved even if an `await` fails.
@@ -158,6 +163,12 @@ await page.keyboard.paste({ text: "Total", html: "<b>Total</b>" });
 
 Check the result and verify one small edit before repeating it in bulk.
 
+## budget
+
+The script budget includes all SDK waits and cleanup. A wait may end early to leave
+time for cleanup. For a known slow operation, set `timeout_ms` on `js_repl` to cover
+the whole sequence. Poll a running script by `run_id`. Polling does not extend its budget.
+
 ## handoff
 
 After a successful handoff, ask the user to return control in the browser when ready.
@@ -192,12 +203,14 @@ returned session for the first `js_repl` call. Use the actual file name returned
 when ready. For an uploaded file named `report.pdf`, set
 
 ```js
-const report = egoRepl.uploadDir + "/report.pdf";
+var report = egoRepl.uploadDir + "/report.pdf";
 ```
 
 ## download
 
 Use `file_download` with the same `session` and the `file` returned for this saved version.
+Check delivery. `inline` includes the content, `exported` confirms a copy at the
+authorized destination, and `device_only` means the file is still on the browser device.
 A transfer confirmation id, browser path or filename cannot identify a saved version.
 For a direct link, use the actual file URL. `page.fetch` with `saveAs` also saves
 error pages. Check `ok` and `headers["content-type"]` before delivering the file.
@@ -236,6 +249,8 @@ A profile-wide cookie clear can sign the user out of every site. This cannot be 
 ## recovery
 
 If the user has control or the original task is unavailable, stop browser actions.
+If a call reports `PREVIOUS_RUN`, the new script did not run. Read the interrupted
+result with `code_poll` and inspect the page before deciding what remains.
 An `outcome_unknown` result is final. The action may have taken effect. The session is
 frozen. Do not poll again, replay the action, reset the session or finish the task.
 

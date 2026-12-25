@@ -47,7 +47,7 @@ let requested: TaskOptions | undefined;
 let resolving: Promise<TaskSpace> | undefined;
 let creating = false;
 let finishing = false;
-let verified = false;
+let lostControl = false;
 // Keep events local to this round. The snapshot persists only ownership.
 let controlChange: "handed_off" | "returned" | undefined;
 
@@ -108,37 +108,46 @@ export function beginTaskRound(snapshot: TaskSnapshot | null): void {
     markMcpUserBoundary(binding.id);
     touchTaskSpaceForRound(handle);
   }
-  verified = false;
+  lostControl = false;
   setMcpTaskGuard({
-    userInControl: () => binding?.state === "user_control",
+    userInControl: () =>
+      binding?.state === "user_control" || lostControl || !!hardStop(),
+    lostControl() {
+      lostControl = true;
+      setMcpEventCapture(false);
+      pauseMcpStreams();
+      if (binding) markMcpUserBoundary(binding.id);
+    },
     async select(spaceId) {
       if (
         spaceId !== binding?.id ||
         binding.state === "finished" ||
         finishing ||
+        lostControl ||
         hardStop()
       ) {
         throw new Error("This session cannot operate that task.");
       }
-      if (!verified) await verifyOwnership(binding);
+      // A new native gate lease may start after a takeover in this program.
+      await verifyOwnership(binding);
     },
     async probe(spaceId) {
       if (
         spaceId !== binding?.id ||
         binding.state === "finished" ||
         finishing ||
+        lostControl ||
         hardStop()
       )
         throw new Error("The original task is unavailable.");
       return verifyOwnership(binding, true);
     },
     handOff() {
-      setMcpEventCapture(false);
       binding.state = "user_control";
+      setMcpEventCapture(false);
       pauseMcpStreams();
       controlChange = "handed_off";
       markMcpUserBoundary(binding.id);
-      verified = false;
     },
     finishing(spaceId, completed) {
       if (spaceId !== binding?.id) return;
@@ -170,6 +179,8 @@ async function verifyOwnership(
   const space = await readSpace(snapshot);
   throwIfAmbientAborted();
   if (isStaleRound()) throw new Error("This SDK round has ended.");
+  if (lostControl || hardStop())
+    throw new Error("The current task has stopped.");
   if (
     !space ||
     (snapshot.profileId && space.profileId !== snapshot.profileId) ||
@@ -187,8 +198,8 @@ async function verifyOwnership(
     throw unavailable("The task profile could not be verified.");
   snapshot.profileId = space.profileId;
   if (space.ownership === "agentDelegatedToUser") {
-    setMcpEventCapture(false);
     snapshot.state = "user_control";
+    setMcpEventCapture(false);
     pauseMcpStreams();
     markMcpUserBoundary(snapshot.id);
     if (waiting) return false;
@@ -204,7 +215,6 @@ async function verifyOwnership(
     controlChange = "returned";
   }
   if (snapshot.state !== "pending") snapshot.state = "active";
-  verified = true;
   setMcpEventCapture(true);
   return true;
 }
@@ -222,8 +232,6 @@ function boundHandle(snapshot: TaskSnapshot): TaskSpace {
       async taskSpaceOwnership() {
         const space = await readSpace(snapshot);
         if (!space || space.profileId !== snapshot.profileId) return null;
-        // A failed ownership check must never fall through to reading user tabs.
-        if (space.ownership === "agent" && !isStaleRound()) verified = true;
         return space.ownership;
       },
     },
@@ -307,7 +315,7 @@ export async function mcpTask(options: TaskOptions = {}): Promise<TaskSpace> {
     if (value !== undefined && (typeof value !== "string" || !value.trim()))
       throw new TypeError("Task name and profileId must be non-empty strings.");
   }
-  if (hardStop() || finishing || binding?.state === "finished")
+  if (lostControl || hardStop() || finishing || binding?.state === "finished")
     throw new Error("The current task has stopped.");
   if (binding?.state === "user_control" && (name || profileId)) {
     throw buildEgoError(
@@ -381,6 +389,8 @@ function controlEvent(
 }
 
 export function taskResult(thrown: boolean) {
+  if (lostControl && !hardStop())
+    buildEgoError({ error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" });
   const status = binding && roundSpaceStatus(binding.id);
   const unfinished = creating || finishing || !!resolving;
   const previous = binding?.state;
