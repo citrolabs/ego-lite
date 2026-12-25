@@ -243,7 +243,7 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
     popups: /waitForEvent[\s\S]*click\([\s\S]*receipt\.popups/,
     dialogs: /receipt\.dialog[\s\S]*page\.acceptDialog/,
     upload:
-      /file_upload[\s\S]*`js_repl`[\s\S]*uploadPath\("report.pdf"\)[\s\S]*waitForFileChooser[\s\S]*click\([\s\S]*setFiles\(report\)/,
+      /file_upload[\s\S]*returned `session` to `js_repl` when you run your first script[\s\S]*uploadPath\("report.pdf"\)[\s\S]*waitForFileChooser[\s\S]*click\([\s\S]*setFiles\(report\)/,
     download:
       /waitForEvent[\s\S]*click\([\s\S]*saveAs\(downloadPath\([\s\S]*deleted[\s\S]*file_download/,
     evaluate: /JSON-serializable/,

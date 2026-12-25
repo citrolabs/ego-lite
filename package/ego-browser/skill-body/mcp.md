@@ -130,9 +130,10 @@ Do not keep Pages for a possible follow-up. Once the task ends, stop using that 
 
 ## upload
 
-Use `file_upload` with the same session. If upload is the first call, use its
-returned session for the first `js_repl` call. Use the actual file name returned
-when ready. Never write to the upload directory. For an uploaded file named `report.pdf`, set
+Use `file_upload` with the task's session. If you upload before running any script,
+pass the returned `session` to `js_repl` when you run your first script.
+Use the filename returned when ready. Never write to the upload directory.
+For an uploaded file named `report.pdf`, set
 
 ```js
 var report = uploadPath("report.pdf");
