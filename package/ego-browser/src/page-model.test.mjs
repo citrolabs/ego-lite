@@ -7799,7 +7799,7 @@ test("Page.waitForEvent exposes a Playwright-style download object", async () =>
     await download.cancel();
     await download.delete();
     assert.deepEqual(calls.slice(0, 2), [
-      ["prepare", source.targetId, { timeoutMs: 1_000 }],
+      ["prepare", source.targetId, { timeoutMs: 1_000, spaceId: task.id }],
       ["ready", `session:${source.targetId}`],
     ]);
     assert.deepEqual(calls.slice(-3), [

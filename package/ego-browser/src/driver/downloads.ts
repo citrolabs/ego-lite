@@ -1,23 +1,29 @@
 import {
-  type Dirent,
+  type BigIntStats,
+  lstatSync,
   mkdirSync,
   readdirSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { rm, stat } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { assertDownloadPath } from "./file-path.js";
 import { createHash, randomBytes } from "node:crypto";
 import { runtimeInstanceId } from "../page-ledger.js";
 import { saveDownload } from "../mcp-artifacts.js";
-import { isMcpMode, markMcpCleanupFailure } from "../mcp-context.js";
+import {
+  isMcpMode,
+  markMcpCleanupFailure,
+  mcpUserInControl,
+} from "../mcp-context.js";
 import { runtimeStateDir } from "../env.js";
 import { onAmbientCleanup, runWithoutAbortSignal } from "../plugin-hooks.js";
 
 type DownloadServices = {
   browserContextId?(): Promise<string>;
+  verifyOwner?(): Promise<void>;
   cdp(
     method: string,
     params?: Record<string, unknown>,
@@ -30,7 +36,8 @@ type DownloadServices = {
   ): () => void;
 };
 
-type DownloadCompletion = { path: string; failure: null } | { failure: string };
+type DownloadFile = { path: string; identity?: BigIntStats };
+type DownloadCompletion = { failure: string | null };
 
 export type DownloadArtifact = {
   readonly url: string;
@@ -60,15 +67,36 @@ export type DownloadInterception = {
 const WAITERS_DIRECTORY = "waiters";
 const STALE_WAITER_MS = 60 * 60 * 1_000;
 const WAITER_REFRESH_MS = 10 * 60 * 1_000;
-const STALE_FILE_MS = 24 * 60 * 60 * 1_000;
 const FILE_POLL_INTERVAL_MS = 50;
 
 let sharedDirectory: string | undefined;
 let waiterRefreshTimer: ReturnType<typeof setInterval> | undefined;
-const ownedFiles = new Set<string>();
+// A GUID reserves a name. Only a completed regular file can be read or removed.
+const downloads = new Map<string, DownloadFile>();
 const armedInterceptions = new Map<string, Set<symbol>>();
 const activeInterceptions = new Set<() => void>();
 const activeDownloadTargets = new Set<string>();
+
+function isOriginal(file: DownloadFile): boolean {
+  const { path, identity } = file;
+  if (!identity || downloads.get(path) !== file) return false;
+  const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return (
+    current !== undefined &&
+    current.isFile() &&
+    current.dev === identity.dev &&
+    current.ino === identity.ino &&
+    current.birthtimeNs === identity.birthtimeNs &&
+    current.size === identity.size &&
+    current.mtimeNs === identity.mtimeNs
+  );
+}
+
+function releaseDownload(file: DownloadFile): void {
+  if (downloads.get(file.path) !== file) return;
+  if (isOriginal(file)) rmSync(file.path, { force: true });
+  downloads.delete(file.path);
+}
 
 /**
  * The directory every ego-browser process on this machine downloads into.
@@ -78,7 +106,8 @@ export function downloadDirectory(): string {
   if (sharedDirectory) return sharedDirectory;
   const directory = join(runtimeStateDir(), "downloads");
   mkdirSync(join(directory, WAITERS_DIRECTORY), { recursive: true });
-  removeStaleFiles(directory);
+  // Until the browser scopes download routing to one item, even a human's
+  // downloads can land here. Age does not prove a file belongs to the SDK.
   sharedDirectory = directory;
   return directory;
 }
@@ -99,7 +128,9 @@ export function preparePageDownload(
   let scope: string | undefined;
   const configuredSessions = new Set<string>();
   let guid: string | undefined;
-  let filePath: string | undefined;
+  let file: DownloadFile | undefined;
+  let ownershipUnverified = false;
+  let canceledBeforeClaim = false;
   let disposed = false;
   let settled = false;
   let filePollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -126,6 +157,12 @@ export function preparePageDownload(
     const sessions = [...configuredSessions];
     configuredSessions.clear();
     if (scope === undefined || !releaseSharedBehavior(scope, token)) return;
+    if (ownershipUnverified || mcpUserInControl()) {
+      // The last waiter cannot reset a shared setting through a user-owned
+      // page. Record the unconfirmed cleanup without issuing another command.
+      if (sessions.length) markMcpCleanupFailure();
+      return;
+    }
     const restored = await Promise.all(
       sessions.map((sessionId) =>
         services
@@ -187,9 +224,18 @@ export function preparePageDownload(
   // even when the final progress event never arrives.
   const checkForDownloadedFile = async () => {
     filePollTimer = undefined;
-    if (disposed || settled || !filePath) return;
+    if (disposed || settled || !file) return;
+    if (mcpUserInControl()) {
+      await finish({ failure: "The current task has stopped." });
+      return;
+    }
     try {
-      await stat(filePath);
+      const identity = await lstat(file.path, { bigint: true });
+      if (disposed || settled) return;
+      if (mcpUserInControl()) throw new Error("The current task has stopped.");
+      if (!identity.isFile())
+        throw new Error("The download is not a regular file.");
+      file.identity = identity;
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
         scheduleFileCheck();
@@ -198,7 +244,7 @@ export function preparePageDownload(
       await finish({ failure: asError(error).message });
       return;
     }
-    await finish({ path: filePath, failure: null });
+    await finish({ failure: null });
   };
   const scheduleFileCheck = () => {
     if (disposed || settled || filePollTimer) return;
@@ -207,38 +253,77 @@ export function preparePageDownload(
       FILE_POLL_INTERVAL_MS,
     );
   };
+  const claim = async (params: {
+    guid: string;
+    url: string;
+    suggestedFilename: string;
+  }) => {
+    // A matching target can already belong to the user. Until control has
+    // been checked, keep the file out of both the script and SDK cleanup.
+    if (services.verifyOwner) {
+      ownershipUnverified = true;
+      await services.verifyOwner();
+      ownershipUnverified = false;
+    }
+    if (disposed || settled) return;
+    if (mcpUserInControl()) throw new Error("The current task has stopped.");
+    const path = join(downloadDirectory(), params.guid);
+    if (downloads.has(path))
+      throw new Error("This download was already claimed.");
+    file = { path };
+    downloads.set(path, file);
+    clearTimeout(timer);
+    resolveEvent(
+      new PageDownloadArtifact(
+        services,
+        targetId,
+        params.guid,
+        params.url,
+        params.suggestedFilename,
+        file,
+        completion,
+      ),
+    );
+    if (canceledBeforeClaim) await finish({ failure: "canceled" });
+    else scheduleFileCheck();
+  };
   const onEvent = (message: any) => {
+    // subscribePageEvents scopes events to the target. The target may have
+    // reattached since arming, so also check the sending session when present.
+    if (disposed || settled || !configuredSessions.size) return;
+    if (message?.sessionId && !configuredSessions.has(message.sessionId))
+      return;
     const params = message?.params;
     if (message?.method === "Page.downloadWillBegin" && !guid) {
       if (
         typeof params?.guid !== "string" ||
+        !/^[A-Za-z0-9_-]+$/.test(params.guid) ||
         typeof params?.url !== "string" ||
         typeof params?.suggestedFilename !== "string"
       ) {
         return;
       }
+      // Page.events() shares the event object. Keep the validated fields
+      // independent of other consumers while verification is pending.
       guid = params.guid;
-      filePath = join(downloadDirectory(), params.guid);
-      ownedFiles.add(filePath);
-      clearTimeout(timer);
-      resolveEvent(
-        new PageDownloadArtifact(
-          services,
-          targetId,
-          params.guid,
-          params.url,
-          params.suggestedFilename,
-          filePath,
-          completion,
-        ),
-      );
-      scheduleFileCheck();
+      void claim({
+        guid,
+        url: params.url,
+        suggestedFilename: params.suggestedFilename,
+      }).catch((error) => interception.dispose(asError(error)));
       return;
     }
-    if (message?.method !== "Page.downloadProgress" || params?.guid !== guid) {
+    if (
+      !guid ||
+      message?.method !== "Page.downloadProgress" ||
+      params?.guid !== guid
+    ) {
       return;
     }
-    if (params.state === "completed") {
+    if (!file) {
+      // The final filename is also polled, but cancellation has no file.
+      if (params.state === "canceled") canceledBeforeClaim = true;
+    } else if (params.state === "completed") {
       if (filePollTimer) clearTimeout(filePollTimer);
       filePollTimer = undefined;
       void checkForDownloadedFile();
@@ -267,7 +352,7 @@ export function preparePageDownload(
   );
   void completion.then(unregister);
   const timer = setTimeout(() => {
-    if (guid || disposed || settled) return;
+    if (file || disposed || settled) return;
     disposed = true;
     unsubscribe();
     activeInterceptions.delete(disposeSynchronously);
@@ -336,7 +421,7 @@ class PageDownloadArtifact implements DownloadArtifact {
   readonly #services: DownloadServices;
   readonly #targetId: string;
   readonly #guid: string;
-  readonly #filePath: string;
+  readonly #file: DownloadFile;
   readonly #completion: Promise<DownloadCompletion>;
   #completionResult?: DownloadCompletion;
 
@@ -346,7 +431,7 @@ class PageDownloadArtifact implements DownloadArtifact {
     guid: string,
     url: string,
     suggestedFilename: string,
-    filePath: string,
+    file: DownloadFile,
     completion: Promise<DownloadCompletion>,
   ) {
     this.#services = services;
@@ -354,7 +439,7 @@ class PageDownloadArtifact implements DownloadArtifact {
     this.#guid = guid;
     this.url = url;
     this.suggestedFilename = suggestedFilename;
-    this.#filePath = filePath;
+    this.#file = file;
     this.#completion = completion;
     this.finished = completion.then((result) => {
       this.#completionResult = result;
@@ -364,16 +449,22 @@ class PageDownloadArtifact implements DownloadArtifact {
   async saveAs(path: string): Promise<void> {
     // MCP records completion before validating a save destination.
     if (!isMcpMode()) assertDownloadPath(path);
-    const sourcePath = await this.path();
-    await saveDownload(path, sourcePath);
+    await saveDownload(path, this.#source(await this.#completion));
   }
 
   async path(): Promise<string> {
-    const result = await this.#completion;
-    if (!("path" in result)) {
+    return this.#source(await this.#completion);
+  }
+
+  #source(result: DownloadCompletion): string {
+    if (result.failure !== null) {
       throw new Error(`download failed: ${result.failure}`);
     }
-    return result.path;
+    if (!isOriginal(this.#file))
+      throw new Error(
+        "The temporary download file changed or is no longer available.",
+      );
+    return this.#file.path;
   }
 
   async failure(): Promise<string | null> {
@@ -399,8 +490,7 @@ class PageDownloadArtifact implements DownloadArtifact {
 
   async delete(): Promise<void> {
     await this.#completion;
-    ownedFiles.delete(this.#filePath);
-    await rm(this.#filePath, { force: true });
+    releaseDownload(this.#file);
   }
 }
 
@@ -497,27 +587,6 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-// Files a process could not clean up (a crash mid-download) would otherwise
-// stay forever; anything older than a day is nobody's pending download.
-function removeStaleFiles(directory: string): void {
-  let entries: Dirent[];
-  try {
-    entries = readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  const cutoff = Date.now() - STALE_FILE_MS;
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const path = join(directory, entry.name);
-    try {
-      if (statSync(path).mtimeMs < cutoff) rmSync(path, { force: true });
-    } catch {
-      // Another process may have removed it first.
-    }
-  }
-}
-
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
@@ -528,9 +597,5 @@ export function disposeDownloadArtifacts(): void {
   activeInterceptions.clear();
   activeDownloadTargets.clear();
   for (const scope of armedInterceptions.keys()) stopWaiterMarker(scope);
-  for (const path of ownedFiles) {
-    rmSync(path, { force: true });
-    rmSync(`${path}.crdownload`, { force: true });
-  }
-  ownedFiles.clear();
+  for (const file of downloads.values()) releaseDownload(file);
 }

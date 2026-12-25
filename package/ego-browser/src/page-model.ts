@@ -1,6 +1,7 @@
 import {
   isMcpMode,
   assertMcpOperation,
+  checkMcpSpace,
   mcpFinishing,
   mcpHandOff,
   atMcpUserBoundary,
@@ -116,7 +117,7 @@ import {
   ElementResolutionError,
   resolveElementBackendNode,
 } from "./element-resolver.js";
-import { invokeEgo, probeAgentControl } from "./ego-errors.js";
+import { buildEgoError, invokeEgo, probeAgentControl } from "./ego-errors.js";
 import {
   withPage as defaultWithPage,
   withSpace as defaultWithSpace,
@@ -624,7 +625,7 @@ type PageModelServices = {
   ): () => void;
   prepareDownload(
     targetId: string,
-    options: { timeoutMs: number },
+    options: { timeoutMs: number; spaceId: number },
   ): DownloadInterception;
   now(): number;
   /** Absolute `now()` time at which the running element action gives up. */
@@ -1108,6 +1109,27 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
       {
         cdp: baseDefaultServices.cdp,
         subscribePageEvents,
+        async verifyOwner() {
+          if (isMcpMode()) return checkMcpSpace(options.spaceId);
+          // Multiple CLI spaces may be active. Check the original one without
+          // changing the selected space or taking control of the user's tab.
+          const owner = await baseDefaultServices.taskSpaceOwnership?.(
+            options.spaceId,
+          );
+          if (owner === "agent") return;
+          if (owner === undefined)
+            throw new Error("Cannot verify ownership of this download.");
+          throw buildEgoError(
+            {
+              error_code:
+                owner === "agentDelegatedToUser"
+                  ? "EGO_TASK_SPACE_USER_IN_CONTROL"
+                  : "EGO_TASK_SPACE_INACTIVE",
+            },
+            "page.waitForEvent",
+            options.spaceId,
+          );
+        },
         async browserContextId() {
           const { targetInfo } = await baseDefaultServices.cdp(
             "Target.getTargetInfo",
@@ -2805,6 +2827,7 @@ class Page {
         return this.#services.gate.withPage(page, async ({ sessionId }) => {
           const interception = this.#services.prepareDownload(page.targetId, {
             timeoutMs,
+            spaceId: page.spaceId,
           });
           try {
             await interception.ready(sessionId);

@@ -4,10 +4,12 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import {
   access,
+  mkdir,
   mkdtemp,
   readFile,
   rename,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -62,6 +64,179 @@ function behaviorCalls(calls) {
       sessionId: call.sessionId,
     }));
 }
+
+test("starting the first waiter leaves old downloads with unknown owners alone", async () => {
+  await mkdir(sharedDirectory, { recursive: true });
+  const unknown = join(sharedDirectory, "user-download");
+  await writeFile(unknown, "theirs");
+  await utimes(unknown, new Date(0), new Date(0));
+  assert.equal(downloadDirectory(), sharedDirectory);
+  disposeDownloadArtifacts();
+  assert.equal(await readFile(unknown, "utf8"), "theirs");
+});
+
+test("only the armed session and matching download guid can settle the wait", async () => {
+  const services = recordingServices();
+  const waiter = preparePageDownload(services, "active", { timeoutMs: 1000 });
+  const send = services.listeners.get("active");
+  const event = (sessionId, guid) =>
+    send({
+      sessionId,
+      method: "Page.downloadWillBegin",
+      params: {
+        guid,
+        url: "https://example.test/" + guid,
+        suggestedFilename: "file",
+      },
+    });
+  event("new", "too-early");
+  await waiter.ready("new");
+  event("other", "unrelated");
+  event("new", "../unexpected");
+  event("new", "original");
+  const download = await waiter.event;
+  assert.equal(download.url, "https://example.test/original");
+  for (const [sessionId, guid] of [
+    ["other", "original"],
+    ["new", "wrong"],
+  ]) {
+    send({
+      sessionId,
+      method: "Page.downloadProgress",
+      params: { guid, state: "canceled" },
+    });
+  }
+  await writeFile(join(sharedDirectory, "original"), "ok");
+  completeDownload(services, "active", "original");
+  assert.equal(await download.failure(), null);
+  await download.delete();
+});
+
+test("a download observed after takeover is never exposed or deleted", async () => {
+  const services = recordingServices();
+  const gate = Promise.withResolvers();
+  services.verifyOwner = () => gate.promise;
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  const path = join(sharedDirectory, "user-guid");
+  beginDownload(services, "A", "user-guid", "personal.txt");
+  await writeFile(path, "private");
+  completeDownload(services, "A", "user-guid");
+  gate.reject(new Error("User took control"));
+  await assert.rejects(waiter.event, /User took control/);
+  await waiter.dispose();
+  disposeDownloadArtifacts();
+  assert.equal(await readFile(path, "utf8"), "private");
+  assert.deepEqual(behaviorCalls(services.calls), [
+    { behavior: "allowAndName", sessionId: "session-A" },
+  ]);
+});
+
+test("a late ownership check cannot claim a file after disposal", async () => {
+  const services = recordingServices();
+  const gate = Promise.withResolvers();
+  services.verifyOwner = () => gate.promise;
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  const path = join(sharedDirectory, "late-guid");
+  beginDownload(services, "A", "late-guid", "late.txt");
+  await waiter.dispose();
+  await writeFile(path, "unattributed");
+  gate.resolve();
+  await assert.rejects(waiter.event, /disposed/);
+  disposeDownloadArtifacts();
+  assert.equal(await readFile(path, "utf8"), "unattributed");
+});
+
+test("ownership verification uses a snapshot of the matching event", async () => {
+  const services = recordingServices();
+  const gate = Promise.withResolvers();
+  services.verifyOwner = () => gate.promise;
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  const params = {
+    guid: "initial",
+    url: "https://example.test/initial",
+    suggestedFilename: "initial.txt",
+  };
+  services.listeners.get("A")({ method: "Page.downloadWillBegin", params });
+  params.guid = "unrelated";
+  params.url = "https://example.test/unrelated";
+  params.suggestedFilename = "unrelated.txt";
+  const original = join(sharedDirectory, "initial");
+  const unrelated = join(sharedDirectory, "unrelated");
+  await writeFile(original, "original");
+  await writeFile(unrelated, "unrelated");
+  gate.resolve();
+  const file = await waiter.event;
+  completeDownload(services, "A", "initial");
+  assert.equal(file.url, "https://example.test/initial");
+  assert.equal(file.suggestedFilename, "initial.txt");
+  assert.equal(await file.path(), original);
+  disposeDownloadArtifacts();
+  await assert.rejects(access(original));
+  assert.equal(await readFile(unrelated, "utf8"), "unrelated");
+});
+
+test("a concurrent takeover overrides an earlier successful owner check", async (t) => {
+  const { setMcpMode, setMcpTaskGuard } =
+    await import("../../dist/src/mcp-context.js");
+  const services = recordingServices();
+  const gate = Promise.withResolvers();
+  services.verifyOwner = () => gate.promise;
+  let stopped = false;
+  setMcpMode(true);
+  setMcpTaskGuard({ userInControl: () => stopped });
+  t.after(() => {
+    disposeDownloadArtifacts();
+    setMcpMode(false);
+    setMcpTaskGuard(undefined);
+  });
+  // Another wait already has a GUID, but the original hasn't arrived.
+  const started = preparePageDownload(
+    { ...services, verifyOwner: async () => {} },
+    "B",
+    { timeoutMs: 1000 },
+  );
+  await started.ready("session-B");
+  beginDownload(services, "B", "in-progress", "in-progress.txt");
+  const pending = await started.event;
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  beginDownload(services, "A", "taken", "taken.txt");
+  const path = join(sharedDirectory, "taken");
+  await writeFile(path, "user");
+  gate.resolve();
+  stopped = true;
+  await assert.rejects(waiter.event, /stopped/);
+  const late = join(sharedDirectory, "in-progress");
+  await writeFile(late, "late");
+  await assert.rejects(pending.path(), /stopped/);
+  disposeDownloadArtifacts();
+  assert.equal(await readFile(path, "utf8"), "user");
+  assert.equal(await readFile(late, "utf8"), "late");
+  assert.deepEqual(behaviorCalls(services.calls), [
+    { behavior: "allowAndName", sessionId: "session-B" },
+    { behavior: "allowAndName", sessionId: "session-A" },
+  ]);
+});
+
+test("a cancellation during ownership verification still settles the matching download", async () => {
+  const services = recordingServices();
+  const gate = Promise.withResolvers();
+  services.verifyOwner = () => gate.promise;
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  beginDownload(services, "A", "pending-guid", "pending.txt");
+  services.listeners.get("A")({
+    method: "Page.downloadProgress",
+    params: { guid: "pending-guid", state: "canceled" },
+  });
+  gate.resolve();
+  const file = await waiter.event;
+  assert.equal(await file.failure(), "canceled");
+  await file.delete();
+});
 
 test("a page download lands in the shared directory under its guid and can be saved", async () => {
   const services = recordingServices();
@@ -566,26 +741,85 @@ test("a marker that stopped aging is stale even when its pid is alive", async ()
   disposeDownloadArtifacts();
 });
 
-test("disposing the SDK removes only this process's download files", async () => {
+async function completedDownload(guid) {
+  const services = recordingServices();
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  beginDownload(services, "A", guid, "file.txt");
+  const download = await waiter.event;
+  await writeFile(join(sharedDirectory, guid), "original");
+  completeDownload(services, "A", guid);
+  await download.finished;
+  return download;
+}
+
+test("a replaced temporary file is never returned, saved or deleted", async () => {
+  for (const cleanup of ["explicit", "disposal"]) {
+    const download = await completedDownload("replaced-" + cleanup);
+    const path = await download.path();
+    await rename(path, path + ".moved");
+    await writeFile(path, "personal");
+    await assert.rejects(download.path(), /changed/);
+    await assert.rejects(download.saveAs(path + ".copy"), /changed/);
+    await assert.rejects(access(path + ".copy"));
+    if (cleanup === "explicit") await download.delete();
+    disposeDownloadArtifacts();
+    assert.equal(await readFile(path, "utf8"), "personal");
+    assert.equal(await readFile(path + ".moved", "utf8"), "original");
+  }
+});
+
+test("an expired handle cannot act on another download using the same name", async () => {
+  const old = await completedDownload("reused-name");
+  disposeDownloadArtifacts();
+  const current = await completedDownload("reused-name");
+  const path = await current.path();
+  await assert.rejects(old.path(), /no longer available/);
+  await assert.rejects(old.saveAs(path + ".copy"), /no longer available/);
+  await old.delete();
+  assert.equal(await current.path(), path);
+  await current.delete();
+  await writeFile(path, "personal");
+  await current.delete();
+  disposeDownloadArtifacts();
+  assert.equal(await readFile(path, "utf8"), "personal");
+});
+
+test("a symlink cannot complete a download or be removed as its original", async () => {
+  const services = recordingServices();
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  beginDownload(services, "A", "alias", "alias.txt");
+  const download = await waiter.event;
+  const path = join(sharedDirectory, "alias");
+  await writeFile(path + ".target", "personal");
+  await symlink(path + ".target", path);
+  completeDownload(services, "A", "alias");
+  await assert.rejects(download.path(), /regular file/);
+  await download.delete();
+  disposeDownloadArtifacts();
+  assert.equal(await readFile(path, "utf8"), "personal");
+});
+
+test("an unfinished download authorizes no deletions by GUID", async () => {
   const services = recordingServices();
   const interception = preparePageDownload(services, "target-dispose", {
     timeoutMs: 1_000,
   });
   await interception.ready("session-dispose");
   beginDownload(services, "target-dispose", "guid-dispose", "dispose.txt");
-  await interception.event;
-  const ownPartial = join(sharedDirectory, "guid-dispose.crdownload");
-  const foreignFile = join(sharedDirectory, "guid-of-another-process");
-  await writeFile(ownPartial, "partial");
-  await writeFile(foreignFile, "theirs");
+  const download = await interception.event;
+  const path = join(sharedDirectory, "guid-dispose");
+  const partial = path + ".crdownload";
+  await writeFile(partial, "partial");
 
   disposeDownloadArtifacts();
 
-  await assert.rejects(access(ownPartial));
+  await writeFile(path, "theirs");
+  await download.delete();
+  assert.equal(await readFile(partial, "utf8"), "partial");
+  assert.equal(await readFile(path, "utf8"), "theirs");
   await assert.rejects(access(waiterMarker(process.pid)));
-  assert.equal(await readFile(foreignFile, "utf8"), "theirs");
-  await access(sharedDirectory);
-  await rm(foreignFile, { force: true });
 });
 
 test.after(async () => {
