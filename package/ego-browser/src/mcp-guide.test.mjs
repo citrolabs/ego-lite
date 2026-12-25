@@ -110,6 +110,55 @@ test("MCP never delegates a named, mixed or legacy query to the CLI", (t) => {
   assert.match(help("constructor"), /Unknown/);
 });
 
+test("MCP page and file indexes stay scoped, compact and composable", (t) => {
+  const help = capture(t);
+  const page = help("page");
+  const file = help("file");
+  assert.equal(help("  Page  "), page);
+  assert.equal(help("files", " Files "), file);
+  assert.equal(help("  pages\n"), help("pages"));
+  assert.ok(Buffer.byteLength(page) < 1280);
+  assert.ok(Buffer.byteLength(file) < 512);
+  assert.match(page, /^Observe .*await page\.snapshot\(\)/m);
+  assert.match(page, /^Navigate .*await page\.goto\(url\)/m);
+  assert.match(page, /^Act .*await page\.click\(selector\)/m);
+  assert.match(page, /^Try +help\("pages"\) · help\("page.click"\)/m);
+  assert.doesNotMatch(page, /task\.|profiles|download\.saveAs/);
+  assert.match(
+    file,
+    /^Files +.*download\.saveAs.*page\.setInputFiles.*fileChooser\.setFiles/m,
+  );
+  assert.match(
+    file,
+    /^Upload +file_upload → egoRepl\.uploadDir · help\("upload"\)$/m,
+  );
+  assert.match(
+    file,
+    /^Download +egoRepl\.downloadDir → file_download · help\("download"\)$/m,
+  );
+  assert.doesNotMatch(file, /page\.click|page\.goto|profiles/);
+  assert.equal(
+    help(
+      " page ",
+      " file ",
+      " legacy ",
+      "files",
+      " createTaskSpace ",
+      "\tpage.goto",
+    ),
+    [page, file, help("legacy"), help("page.goto")].join("\n\n"),
+  );
+  for (const [, name] of (page + file).matchAll(/help\("([^"]+)"\)/g))
+    assert.doesNotMatch(
+      help(name),
+      /Unknown method|unavailable in this session/,
+    );
+  assert.match(
+    help("unknown"),
+    /Unknown method.*help\(\).*help\("page\.click"\)/,
+  );
+});
+
 test("MCP topics describe session recovery, handoff and ordered interactions", (t) => {
   const help = capture(t);
   const topics = help()
@@ -170,6 +219,23 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
   assert.match(help("page.waitForFunction"), /undefined, \{ timeout: 5000 \}/);
   assert.match(help("page.selectOption"), /zero-based index/);
   assert.match(help("task.userPage"), /undefined.*task\.tabs/);
+});
+
+test("MCP workflow batches known steps and pauses at decisions", (t) => {
+  const help = capture(t);
+  const workflow = help("workflow");
+  assert.match(workflow, /calling `goto` again can discard work/);
+  assert.match(
+    workflow,
+    /await page\.click\("@21"\)[\s\S]+waitForSelector\("#details h2"[\s\S]+console\.log\(\s*await page\.evaluate/,
+  );
+  assert.match(workflow, /fresh snapshot instead of guessing a ref/);
+  assert.match(workflow, /Never repeat a submission whose outcome is unclear/);
+  assert.match(workflow, /Before sending or submitting.*later call/);
+  assert.equal(
+    help("page.screenshot", "download"),
+    [help("page.screenshot"), help("download")].join("\n\n"),
+  );
 });
 
 test("MCP workflow describes local execution and protects Pages with unknown ownership", (t) => {

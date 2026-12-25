@@ -69,6 +69,47 @@ const DIALOG_SAFE_METHOD = (method) =>
   method === "Page.setDownloadBehavior";
 let nextMessageId = 1;
 const pending = new Map();
+// The local promise can reject on timeout or abort before the browser replies.
+// Keep this round's wire receipts separate from the pending promise table.
+type InFlightRelease = { key: string; press?: HeldInput };
+const unconfirmed = new Map<number, InFlightRelease | undefined>();
+const dispatchedReleases = new Set<string>();
+let onCancelledReply: ((id: number, failed: boolean) => void) | undefined;
+
+export function clearRoundCommands(): void {
+  unconfirmed.clear();
+  dispatchedReleases.clear();
+  onCancelledReply = undefined;
+}
+
+export function drainCancelledCommands(): Promise<boolean> | undefined {
+  if (!unconfirmed.size) return;
+  const waiting = new Map(unconfirmed);
+  for (const release of waiting.values()) {
+    if (!release) continue;
+    // A dispatched keyUp or mouseReleased can itself submit a form. Transfer
+    // it from input cleanup to the receipt check before abort wakes cleanup.
+    const { key, press } = release;
+    dispatchedReleases.add(key);
+    const owner = pressOwners.get(key);
+    if (owner && owner.get(key) === press) {
+      owner.delete(key);
+      pressOwners.delete(key);
+    }
+  }
+  return new Promise((resolve) => {
+    const finish = (confirmed: boolean) => {
+      clearTimeout(timer);
+      onCancelledReply = undefined;
+      resolve(confirmed);
+    };
+    const timer = setTimeout(() => finish(false), 1250);
+    onCancelledReply = (id, failed) => {
+      if (failed && waiting.get(id)) return finish(false);
+      if (waiting.delete(id) && !waiting.size) finish(true);
+    };
+  });
+}
 const browserEvents = [];
 const browserEventSubscribers = new Set<(event: any) => void>();
 const pageEventSubscribers = new Map<string, Set<(event: any) => void>>();
@@ -169,15 +210,15 @@ export function isCdpRequestTimeoutError(
 }
 
 /**
- * A CDP command the browser answered with an error. `message` is the browser's
- * own text, which the SDK matches on; `code` and `data` are the rest of its
- * reply, where `data` says which parameter was wrong.
+ * A CDP command the browser answered with an error. Keep the browser's code
+ * and data even when MCP supplies session-specific recovery guidance.
  */
 export type CdpCommandError = Error & {
   sessionId?: string;
   method?: string;
   code?: number;
   data?: string;
+  extensionPageBlocked?: true;
 };
 
 const commandReplyErrors = new WeakSet<Error>();
@@ -188,10 +229,29 @@ export function cdpReplyError(
   reply: any,
   sessionId?: string,
 ): CdpCommandError {
-  const error: CdpCommandError = new Error(
-    typeof reply === "string" ? reply : reply?.message || "CDP command failed",
-  );
+  let message =
+    typeof reply === "string" ? reply : reply?.message || "CDP command failed";
+  // NodeCdpBridge uses a generic server code even for an extension overriding
+  // the virtual New Tab URL. Only replace its specific, CLI-oriented guidance.
+  const extensionPageBlocked =
+    isMcpMode() &&
+    method === "Target.attachToTarget" &&
+    reply?.code === -32000 &&
+    typeof message === "string" &&
+    message.startsWith(
+      "ego-browser blocks CDP access to all extensions by default.",
+    );
+  if (extensionPageBlocked) {
+    message = [
+      "The browser blocked CDP access to an extension page. Leave it open and do not retry it.",
+      "If an extension replaced the start page, open the intended website on a new Page in this session. Use a fresh name and replace the example URL. Do not replay the opening script.",
+      "const sitePage = await (await egoRepl.task()).newPage()",
+      'await sitePage.goto("https://example.com")',
+    ].join("\n");
+  }
+  const error: CdpCommandError = new Error(message);
   error.method = method;
+  if (extensionPageBlocked) error.extensionPageBlocked = true;
   if (typeof reply?.code === "number") error.code = reply.code;
   if (typeof reply?.data === "string" && reply.data) error.data = reply.data;
   if (sessionId) error.sessionId = sessionId;
@@ -218,6 +278,7 @@ export function describeCdpReplyError(error: unknown): unknown {
     { cause: error },
   );
   described.method = method;
+  if (reply.extensionPageBlocked) described.extensionPageBlocked = true;
   if (reply.code !== undefined) described.code = reply.code;
   if (reply.data !== undefined) described.data = reply.data;
   if (reply.sessionId) described.sessionId = reply.sessionId;
@@ -918,8 +979,16 @@ function rawCdp(
     });
     cancelSignal?.addEventListener("abort", onCancel, { once: true });
     try {
+      if (isMcpMode()) {
+        const key = releaseKey(method, params, sessionId);
+        unconfirmed.set(
+          id,
+          key ? { key, press: pressOwners.get(key)?.get(key) } : undefined,
+        );
+      }
       runtime.sendCDPMessage(payload);
     } catch (error) {
+      unconfirmed.delete(id);
       clearTimeout(timer);
       cancelSignal?.removeEventListener("abort", onCancel);
       pending.delete(id);
@@ -938,12 +1007,10 @@ export async function browserCdp(
   // Once a cancelled plugin's held input was released by its cleanup, its own
   // late releases are dropped: the Agent may have pressed that key since.
   const ambient = ambientAbortSignal();
-  if (
-    ambient?.aborted &&
-    inputCleanedUp.has(ambient) &&
-    method.startsWith("Input.")
-  ) {
-    return {};
+  if (ambient?.aborted && method.startsWith("Input.")) {
+    if (inputCleanedUp.has(ambient)) return {};
+    const key = releaseKey(method, params, sessionId);
+    if (key && dispatchedReleases.has(key)) return {};
   }
   return sendBrowserCdp(method, params, sessionId, timeoutMs);
 }
@@ -2122,6 +2189,13 @@ function handleMessage(message) {
     return;
   }
   if (Object.hasOwn(data, "id")) {
+    if (
+      isMcpMode() &&
+      (Object.hasOwn(data, "result") || Object.hasOwn(data, "error"))
+    ) {
+      unconfirmed.delete(data.id);
+      onCancelledReply?.(data.id, !!data.error);
+    }
     const entry = pending.get(data.id);
     if (!entry) {
       return;

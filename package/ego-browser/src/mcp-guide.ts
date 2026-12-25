@@ -62,21 +62,36 @@ function indexItem(entry: PublicApiEntry): string {
   return entry.signature.replace(/^await /, "").split("(")[0];
 }
 
-function index(): string {
-  const groups = new Map<string, string[]>([
-    ["TaskSpace", ["await egoRepl.task()"]],
-  ]);
+function index(scope?: "Page" | "Files"): string {
+  const groups = new Map<string, string[]>();
+  if (!scope) groups.set("TaskSpace", ["await egoRepl.task()"]);
   for (const entry of PUBLIC_API_SCHEMA) {
     if (!available(entry)) continue;
     const group = groupFor(entry.name);
+    if (scope === "Page" && !entry.name.startsWith("Page.")) continue;
+    if (scope === "Files" && group !== "Files") continue;
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group)!.push(indexItem(entry));
   }
-  const topics = Object.keys(mcpTopics).filter(
-    (name) => !name.includes(".") && !publicApiEntry(name),
-  );
-  groups.set("Topics", topics);
-  groups.set("Try", ['help("egoRepl")', 'help("page.click")']);
+  if (scope === "Page") {
+    groups.set("Try", [
+      'help("pages")',
+      'help("page.click")',
+      'help("selectors")',
+    ]);
+  } else if (scope === "Files") {
+    groups.set("Upload", ["file_upload → egoRepl.uploadDir", 'help("upload")']);
+    groups.set("Download", [
+      "egoRepl.downloadDir → file_download",
+      'help("download")',
+    ]);
+  } else {
+    const topics = Object.keys(mcpTopics).filter(
+      (name) => !name.includes(".") && !publicApiEntry(name),
+    );
+    groups.set("Topics", topics);
+    groups.set("Try", ['help("egoRepl")', 'help("page.click")']);
+  }
   return Array.from(
     groups,
     ([title, items]) => title.padEnd(13) + items.join(" · "),
@@ -139,8 +154,9 @@ function describe(entry: PublicApiEntry): string {
   return lines.join("\n");
 }
 
-function lookup(helpers: Record<string, unknown>, name: string): string {
-  if (typeof name !== "string") return "Pass a name from help() as a string.";
+function lookup(helpers: Record<string, unknown>, query: string): string {
+  if (typeof query !== "string") return "Pass a name from help() as a string.";
+  const name = query.trim();
   const key = name
     .replace(/^task\./, "TaskSpace.")
     .replace(/^page\./, "Page.")
@@ -150,7 +166,9 @@ function lookup(helpers: Record<string, unknown>, name: string): string {
   if (entry) return available(entry) ? describe(entry) : MCP_TASK_HELP;
   if (Object.hasOwn(mcpTopics, key)) return mcpTopics[key];
   if (name === "legacy" || Object.hasOwn(helpers, name)) return MCP_TASK_HELP;
-  return "Unknown method or topic. See help() for available names.";
+  if (/^page$/i.test(name)) return index("Page");
+  if (/^files?$/i.test(name)) return index("Files");
+  return 'Unknown method or topic. See help() for available names or try help("page.click") for one method.';
 }
 
 export function mcpHelp(

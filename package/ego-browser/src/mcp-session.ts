@@ -4,6 +4,7 @@ import {
 } from "./page-method-hint.js";
 import { randomUUID } from "node:crypto";
 import {
+  existsSync,
   lstatSync,
   readFileSync,
   renameSync,
@@ -12,6 +13,8 @@ import {
 } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import {
+  clearRoundCommands,
+  drainCancelledCommands,
   heldInputEntries,
   resetUserControlProbe,
   setMcpEventCapture,
@@ -70,6 +73,8 @@ type Round = {
   phase?: "init" | "probe" | "entered";
   run_id?: string;
   abort?: AbortController;
+  cancelTimer?: NodeJS.Timeout;
+  cancelledCommands?: Promise<boolean>;
   ending?: boolean;
 };
 
@@ -80,6 +85,7 @@ const capabilities = [
   "egoRepl",
   "files",
   "screenshot_emit",
+  "round_cancel",
 ];
 let session: Init | undefined;
 let active: Round | undefined;
@@ -157,6 +163,30 @@ function publish(
   }
 }
 
+// The CLI cannot interrupt a running JS program directly. Watch only this
+// generation's active round and let the existing abort hooks stop SDK work.
+// A marker is a request, never evidence that the browser actually stopped.
+function watchCancellation(round: Round, abort: AbortController): void {
+  const path = join(session.control_dir, round.id + ".cancel");
+  const check = () => {
+    if (round !== active || round.ending || !existsSync(path)) return;
+    clearInterval(round.cancelTimer);
+    round.cancelledCommands = drainCancelledCommands();
+    abort.abort(
+      Object.assign(
+        new Error(
+          "This round was cancelled. Earlier actions may have taken effect.",
+        ),
+        { code: "EGO_MCP_CANCELLED" },
+      ),
+    );
+  };
+  check();
+  abort.signal.throwIfAborted();
+  round.cancelTimer = setInterval(check, 40);
+  round.cancelTimer.unref();
+}
+
 const control = Object.freeze({
   init(input: Init) {
     const round = checkRound(input);
@@ -229,6 +259,7 @@ const control = Object.freeze({
     });
     round.phase = "entered";
     round.run_id = input.run_id;
+    watchCancellation(round, round.abort);
   },
 });
 
@@ -276,13 +307,24 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
     const signal = round.abort.signal;
     round.abort.abort(new Error("This SDK round has ended."));
     const cleanupBudget = Math.max(1, deadline - Date.now() - 250);
-    const [clean] = await Promise.all([
+    const [clean, , replied] = await Promise.all([
       runAmbientCleanups(signal, cleanupBudget),
       releaseHeldInput(signal, cleanupBudget),
+      round.cancelledCommands,
     ]);
     if (!isCurrentRound()) return;
     disposeDownloadArtifacts();
-    if (!clean || mcpCleanupFailed() || heldInputEntries(signal).length > 0) {
+    if (replied === false) {
+      blocked = true;
+      markHardStop(
+        "A browser command was still unconfirmed after cancellation.",
+        "EGO_MCP_OUTCOME_UNKNOWN",
+      );
+    } else if (
+      !clean ||
+      mcpCleanupFailed() ||
+      heldInputEntries(signal).length > 0
+    ) {
       blocked = true;
       markHardStop(
         "SDK input cleanup was not confirmed. Stop and verify the original run.",
@@ -301,7 +343,14 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
     : { task: null, pages: [], control: undefined };
   if (entered && !thrown && !hardStop()) await runRoundFinalizers(deadline);
   if (!isCurrentRound()) return;
-  const stop = hardStop();
+  // A prior takeover still suppresses all output, but it cannot turn an
+  // unconfirmed stop into a recoverable task by masking cleanup failure.
+  const stop = blocked
+    ? {
+        code: "EGO_MCP_OUTCOME_UNKNOWN",
+        message: "The previous round could not be confirmed.",
+      }
+    : hardStop();
   // A confirmed handoff is successful but still hits the output barrier.
   // Never forward logs, finalizers, files or page state after losing control.
   const handedOff = result.control?.kind === "handed_off";
@@ -334,6 +383,7 @@ async function end(event: ScriptEvent): Promise<void> {
   const round = active;
   if (!round || round.id !== event.id || round.ending) return;
   round.ending = true;
+  clearInterval(round.cancelTimer);
   if (!session) {
     if (event.thrown && !hardStop()) appendPageMethodHint(event.error);
     active = undefined;
@@ -354,6 +404,7 @@ async function end(event: ScriptEvent): Promise<void> {
     lastCompleted = round.id;
   } finally {
     if (active === round) {
+      clearRoundCommands();
       setMcpEventCapture(false);
       leaveMcpRound();
       active = undefined;

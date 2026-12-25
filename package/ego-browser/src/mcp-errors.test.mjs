@@ -2,6 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  cdpReplyError,
+  describeCdpReplyError,
+} from "../dist/src/browser-runtime.js";
+import {
   buildEgoError,
   invokeEgo,
   probeAgentControl,
@@ -32,6 +36,30 @@ function enable(t) {
     setMcpMode(false);
   });
 }
+
+test("only the native extension attach denial gets MCP guidance", (t) => {
+  const attach = "Target.attachToTarget";
+  const message =
+    "ego-browser blocks CDP access to all extensions by default. CLI advice";
+  const native = { code: -32000, message };
+  function untouched(method, reply) {
+    const error = cdpReplyError(method, reply);
+    assert.equal(error.message, reply.message);
+    assert.equal(error.extensionPageBlocked, undefined);
+  }
+  untouched(attach, native);
+  enable(t);
+  untouched("Page.navigate", native);
+  untouched(attach, { ...native, code: -32602 });
+  untouched(attach, { ...native, message: "Not allowed" });
+  const error = cdpReplyError(attach, native, "s1");
+  assert.equal(error.extensionPageBlocked, true);
+  assert.equal(describeCdpReplyError(error).extensionPageBlocked, true);
+  assert.equal(error.code, native.code);
+  assert.equal(error.method, attach);
+  assert.equal(error.sessionId, "s1");
+  assert.doesNotMatch(error.stack, /CLI advice/);
+});
 
 test("MCP diagnostics use stable native codes and never list other spaces", (t) => {
   enable(t);

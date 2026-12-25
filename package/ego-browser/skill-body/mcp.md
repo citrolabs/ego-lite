@@ -52,22 +52,46 @@ For a session that has never opened a task, see `help("profiles")` first if the 
 specified a profile. Otherwise use this example with the user's target URL.
 
 ```js
-const task = await egoRepl.task();
-const page = task.page("p1");
-await page.goto("https://example.com");
+var task = await egoRepl.task();
+var page = task.page("p1");
+var url = "https://example.com";
+try {
+  await page.goto(url);
+} catch (err) {
+  if (!err?.extensionPageBlocked) throw err;
+  page = await task.newPage();
+  await page.goto(url);
+}
 console.log(await page.snapshot());
 ```
 
-Reuse bindings in later rounds. Do not replay the opening script. For example,
-with a live `page`, the user's email and a snapshot showing an email field
-`@21` and a Sign in button, continue in the same session.
+The fallback above is only for an extension blocking the initial Page. Leave it open.
+Run tool calls on the same session in sequence. A parallel tool failure can cancel a
+script. Keep one-off `const` or `let` declarations inside `{ ... }`. Top-level names
+can stay reserved even if an `await` fails.
+
+Reuse bindings in later rounds. Do not replay the opening script. If the Page is already
+at the target URL, calling `goto` again can discard work in progress.
+
+Suppose you need the heading inside a collapsed section. The latest snapshot shows
+its expand button `@21` and you already know the heading selector `#details h2`.
+Expand the section, wait for the heading and return only its text in one call.
 
 ```js
-await page.fill("@21", "user@example.com");
-await page.click('role:button[name="Sign in"]');
-await page.waitForSelector('role:button[name="Sign in"]', { state: "hidden" });
-console.log(await page.snapshot());
+await page.click("@21");
+await page.waitForSelector("#details h2", { state: "visible" });
+console.log(
+  await page.evaluate(() => document.querySelector("#details h2").innerText),
+);
 ```
+
+If you need to choose a target from the expanded section, return a fresh snapshot
+instead of guessing a ref. If nothing seems to change, check for a dialog, a new
+tab or a validation error before retrying. Never repeat a submission whose outcome
+is unclear.
+
+Before sending or submitting, check the destination and actual content in the
+updated page state. Continue in a later call only if they match the user's request.
 
 Only once an open task's goal is confirmed complete, finish it in a separate
 round. See `help("task.finish")`. A help, profile or upload call alone needs no finish.
@@ -96,8 +120,15 @@ await page.screenshot({
 Setting `path` alone still sends the image. With `emit: false` and no path,
 the file goes to a managed directory. An external save-only path
 does not produce a managed file reference.
+In MCP, `clip` takes viewport CSS pixels by default. You can pass `x`, `y`, `width`
+and `height` from `getBoundingClientRect()` directly after scrolling. For document
+coordinates use `clip.origin: "document"`, the default with `fullPage: true`.
+Use `raw: true` for device-pixel output. Input coordinates stay in CSS pixels.
+
 A large image may appear as a scaled preview. Check the dimensions before using CSS pixel
 coordinates. Use `file_download` with the session and file reference if you need the original.
+If a screenshot needs visual review, review it before exporting. On a destination
+conflict, keep the file reference and choose a new name. No recapture is needed.
 
 ## mouse
 
@@ -168,6 +199,8 @@ const report = egoRepl.uploadDir + "/report.pdf";
 
 Use `file_download` with the same `session` and the `file` returned for this saved version.
 A transfer confirmation id, browser path or filename cannot identify a saved version.
+For a direct link, use the actual file URL. `page.fetch` with `saveAs` also saves
+error pages. Check `ok` and `headers["content-type"]` before delivering the file.
 
 ## cdp
 
