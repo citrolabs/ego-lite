@@ -9,11 +9,11 @@ import {
 } from "./mcp-context.js";
 import { observeMissingPageMethods } from "./page-method-hint.js";
 import {
-  checkDownloadPath,
+  prepareFetchSave,
   reserveScreenshot,
   saveDownload,
 } from "./mcp-artifacts.js";
-import { isAbsolute } from "node:path";
+import { assertDevicePath } from "./driver/file-path.js";
 
 import {
   notifyPageTouched,
@@ -3028,10 +3028,11 @@ class Page {
   ): Promise<PageFetchResponse> {
     assertUrl(url);
     const { payload, saveAs } = pageFetchPayload(url, options);
-    if (saveAs) checkDownloadPath(saveAs);
+    const request = saveAs ? prepareFetchSave(saveAs) : undefined;
     const page = await this.#resolve();
     return this.#withSharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
+      request?.start();
       const response = await evaluateInSession<PageFetchResult>(
         this.#services,
         sessionId,
@@ -3044,10 +3045,15 @@ class Page {
         throw new Error(response.fetchError);
       }
       if (!saveAs) return response;
+      const receipt = request?.response();
       if (typeof response.bodyBase64 !== "string") {
         throw new Error("page.fetch received no binary response body");
       }
-      await saveDownload(saveAs, Buffer.from(response.bodyBase64, "base64"));
+      await saveDownload(
+        saveAs,
+        Buffer.from(response.bodyBase64, "base64"),
+        receipt,
+      );
       const { bodyBase64: _bodyBase64, ...metadata } = response;
       return { ...metadata, savedPath: saveAs };
     });
@@ -3160,7 +3166,11 @@ class Page {
     validatePublicApiOptions("Page.screenshot", options);
     const { path, fullPage, emit, ...captureOptions } = options;
     if (path !== undefined) {
-      assertAbsoluteFilePath(path, "page.screenshot path");
+      assertDevicePath(
+        path,
+        "output",
+        "page.screenshot path must be an absolute file path",
+      );
     }
     const shot = reserveScreenshot(this.label, path, emit);
     const page = await this.#resolve();
@@ -4964,16 +4974,6 @@ function serializeJsonValue(value: unknown, message: string): unknown {
   }
 }
 
-// The script does not run in the caller's shell working directory: the host
-// starts the Node context from the application's own directory, which is not
-// writable on Windows. Reject relative paths up front instead of surfacing a
-// confusing EPERM from that directory.
-function assertAbsoluteFilePath(path: unknown, label: string): void {
-  if (typeof path !== "string" || path.length === 0 || !isAbsolute(path)) {
-    throw new TypeError(`${label} must be an absolute file path`);
-  }
-}
-
 function pageFetchPayload(
   url: string,
   options: PageFetchOptions,
@@ -4981,7 +4981,11 @@ function pageFetchPayload(
   validatePublicApiOptions("Page.fetch", options);
   const { timeout = 20_000, saveAs, ...requestOptions } = options;
   if (saveAs !== undefined) {
-    assertAbsoluteFilePath(saveAs, "page.fetch saveAs");
+    assertDevicePath(
+      saveAs,
+      "output",
+      "page.fetch saveAs must be an absolute file path",
+    );
   }
   return {
     payload: {

@@ -148,22 +148,15 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
     ),
     download: join(
       events,
-      edit(
-        edit(cli("Downloading files"), "timeout: 30_000", "timeout: 15_000"),
-        '"/absolute/path/report.pdf"',
-        'downloadPath("report.pdf")',
-      ),
+      edit(cli("Downloading files"), "timeout: 30_000", "timeout: 15_000"),
       mcp("download"),
       mcp("saved response"),
     ),
     evaluate: cli("JavaScript in the page"),
     network: join(
-      edit(
-        cli("Network requests"),
-        '"/absolute/path/image.png"',
-        'downloadPath("image.png")',
-      ),
+      cli("Network requests"),
       mcp("saved response"),
+      'See `help("download")` for file transfers.',
     ),
     cdp: join(cdp, mcp("cdp"), cli("CDP parameters and console events")),
     permissions: join(mcp("permissions"), permission),
@@ -189,7 +182,7 @@ export function renderMcpGuide(guide, supplements, quickStart, clearing) {
     // when the same example is run again in a persistent session.
     shared[name] = body.replace(/^const (?=[\w{])/gm, "var ");
     if (
-      /\b(?!createTaskSpace\(|useTaskSpace\(\))\w*TaskSpaces?\(|\btaskSpace\(|\bwaitForControl\(|\begoRepl\b|\btask\.open\(|ego-browser (nodejs|skill)|references\/|\/absolute\/path\/|last line of output/.test(
+      /\b(?!createTaskSpace\(|useTaskSpace\(\))\w*TaskSpaces?\(|\btaskSpace\(|\bwaitForControl\(|\begoRepl\b|\btask\.open\(|ego-browser (nodejs|skill)|references\/|last line of output/.test(
         body,
       )
     ) {

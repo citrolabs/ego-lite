@@ -26,6 +26,7 @@ import {
   closeRoundWrites,
   resetRoundFiles,
   roundArtifacts,
+  roundFileSaves,
   mcpFileHelpers,
   type RoundFiles,
 } from "./mcp-artifacts.js";
@@ -98,6 +99,7 @@ const capabilities = [
   "round_deadline",
   "managed_file_limits",
   "managed_file_paths",
+  "managed_files_v2",
   "control_wait",
 ];
 let session: Init | undefined;
@@ -473,6 +475,7 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
         })),
     notices: notices.slice(0, 8).map((note) => summaryText(note, 512)),
     artifacts: stop ? [] : roundArtifacts(),
+    file_saves: stop ? [] : roundFileSaves(),
     error: handedOff
       ? null
       : (stop ?? (status === "failed" ? diagnostic(error) : null)),

@@ -1,20 +1,34 @@
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, lstatSync, realpathSync } from "node:fs";
-import { copyFile, lstat, mkdir, stat, writeFile } from "node:fs/promises";
+import {
+  type BigIntStats,
+  createReadStream,
+  lstatSync,
+  realpathSync,
+} from "node:fs";
+import {
+  copyFile,
+  link,
+  lstat,
+  mkdir,
+  open,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { assertDownloadPath } from "./driver/file-path.js";
 import {
   assertCurrentRound,
   assertMcpOperation,
   isMcpMode,
-  mcpUserInControl,
 } from "./mcp-context.js";
-import { throwIfAmbientAborted } from "./plugin-hooks.js";
 
 export type RoundFiles = {
   run_id: string;
   upload_dir: string;
   download_dir: string;
   screenshot_dir: string;
+  usageUncertain?: boolean;
   file_limits?: {
     max_artifacts: number;
     max_file_bytes: number;
@@ -29,7 +43,7 @@ type Artifact = {
   kind: "screenshot" | "download";
   run_id: string;
   name: string;
-  display_name?: string;
+  source: "downloads" | "screenshots";
   sha256: string;
   size_bytes: number;
   sequence?: number;
@@ -43,7 +57,23 @@ type Artifact = {
 let current: RoundFiles | undefined;
 let sequence = 0;
 let saves = Promise.resolve();
-let submitted: Promise<void> | undefined;
+// Record stages independently from script exceptions. A script can catch a
+// storage error after a POST, and a screenshot can have two different outcomes.
+type FileSave = {
+  operation: "fetch" | "download" | "screenshot";
+  target: Artifact["source"] | "external" | "rejected";
+  stage:
+    | "before_request"
+    | "request_started"
+    | "response_received"
+    | "before_capture"
+    | "captured"
+    | "download_received";
+  saved: boolean | null;
+  name?: string;
+  code?: string;
+};
+let fileSaves: FileSave[] = [];
 const ended = new Error("This SDK round has ended.");
 let writeStop: Error | undefined;
 let artifacts: Artifact[] = [];
@@ -51,7 +81,7 @@ let artifacts: Artifact[] = [];
 export function resetRoundFiles(files?: RoundFiles): void {
   current = files;
   saves = Promise.resolve();
-  submitted = undefined;
+  fileSaves = [];
   writeStop = files ? undefined : ended;
   artifacts = [];
   sequence = 0;
@@ -61,6 +91,10 @@ export function roundFiles(): RoundFiles {
   assertCurrentRound();
   if (!current) throw new Error("No active MCP run.");
   return current;
+}
+
+export function roundFileSaves(): FileSave[] {
+  return fileSaves;
 }
 
 export function roundArtifacts(): Artifact[] {
@@ -111,31 +145,58 @@ function contains(dir: string, path: string): boolean {
   return !isAbsolute(name) && name !== ".." && !name.startsWith(".." + sep);
 }
 
+class SaveError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly saved: boolean | null = false,
+  ) {
+    super(message);
+  }
+}
+
 function rejectUploadWrite(): never {
-  throw Object.assign(
-    new Error(
-      "The upload directory is read-only. Use downloadPath(name) to save output.",
-    ),
-    { code: "UPLOAD_READ_ONLY" },
+  throw new SaveError(
+    "UPLOAD_READ_ONLY",
+    "The upload directory is read-only. Use downloadPath(name) to save output.",
   );
 }
 
-function managedDirectory(files: RoundFiles, path: string): string | undefined {
+function blockedPath(): never {
+  throw new SaveError(
+    "PATH_ESCAPE_BLOCKED",
+    "Use downloadPath(name) to save into managed storage.",
+  );
+}
+
+// The private screenshot directory is exclusively for generated originals.
+// Explicit managed names must be direct children of the download directory.
+function destinationType(files: RoundFiles, path: string): FileSave["target"] {
+  // dirname and basename both discard a trailing separator. Reject it
+  // before a fetch can send a request to the website.
+  if (
+    path.endsWith(sep) ||
+    (sep === "\\" && path.endsWith("/")) ||
+    [".", "..", ""].includes(basename(path)) ||
+    path.includes("\0") ||
+    !path.isWellFormed()
+  )
+    throw new SaveError(
+      "INVALID_FILE_NAME",
+      "Choose a file path with a final filename.",
+    );
   if (contains(files.upload_dir, path)) rejectUploadWrite();
-  for (const dir of [files.download_dir, files.screenshot_dir]) {
-    if (!contains(dir, path)) continue;
-    // relative() alone would normalize a symlink followed by ".." before
-    // the filesystem can resolve it. Managed saves are direct children only.
-    assertFileName(dirname(path) === dir ? basename(path) : undefined);
-    return dir;
+  if (contains(files.screenshot_dir, path)) blockedPath();
+  if (contains(files.download_dir, path)) {
+    if (dirname(path) !== files.download_dir || !validName(basename(path)))
+      throw new SaveError(
+        "INVALID_FILE_NAME",
+        "Use a single portable filename in downloadPath(name).",
+      );
+    if (!lstatSync(files.download_dir).isDirectory()) blockedPath();
+    return "downloads";
   }
-  // Explicit local output paths are supported too. Do not let an alias of
-  // the input directory or a linked file turn a save into an upload overwrite.
-  const existing = lstatSync(path, { throwIfNoEntry: false });
-  if (existing && (!existing.isFile() || existing.nlink !== 1))
-    throw Object.assign(new Error("Cannot overwrite a link or a non-file."), {
-      code: "PATH_ESCAPE_BLOCKED",
-    });
+
   let parent = dirname(path);
   while (
     !lstatSync(parent, { throwIfNoEntry: false }) &&
@@ -145,51 +206,28 @@ function managedDirectory(files: RoundFiles, path: string): string | undefined {
   const actual = realpathSync.native(parent);
   if (contains(realpathSync.native(files.upload_dir), actual))
     rejectUploadWrite();
-  // An external path that resolves into managed storage must not bypass
-  // quota accounting or publish a file under an ambiguous name.
   if (
     [files.download_dir, files.screenshot_dir].some((dir) =>
       contains(realpathSync.native(dir), actual),
     )
   )
-    throw Object.assign(
-      new Error("Use downloadPath(name) to save into managed storage."),
-      { code: "PATH_ESCAPE_BLOCKED" },
-    );
-}
-
-/** Reject an invalid managed saveAs before sending the page's request. */
-export function checkDownloadPath(path: string): void {
-  if (isMcpMode()) managedDirectory(roundFiles(), path);
+    blockedPath();
+  return "external";
 }
 
 function checkWrite(): void {
   if (writeStop) throw writeStop;
-  assertCurrentRound();
-  throwIfAmbientAborted();
-  if (mcpUserInControl())
-    throw Object.assign(new Error("The user has taken control."), {
-      code: "EGO_TASK_SPACE_USER_IN_CONTROL",
-    });
+  assertMcpOperation();
 }
 
-// Saves are serialized, so only one filesystem write can be outstanding.
-// An I/O rejection settles the write and still reaches its original caller.
-function submitWrite(write: () => Promise<void>): Promise<void> {
-  checkWrite();
-  const operation = write();
-  submitted = operation.catch(() => {});
-  return operation;
-}
-
-export function closeRoundWrites(reason?: Error): Promise<void> | undefined {
-  // Block queued saves and any second copy, even in a plugin's own abort context.
+export function closeRoundWrites(reason?: Error): Promise<void> {
+  // Wait through private-name cleanup, including a link already in flight.
   writeStop = reason ?? ended;
-  return submitted;
+  return saves;
 }
 
-// Serializing saves also handles concurrent overwrites and the explicit copy
-// of a screenshot. A new round starts with fresh on-disk totals from MCP.
+// Each round starts with a fresh usage snapshot. Serialize all writes, even
+// the external + managed pair, so quota changes need no speculative reserve.
 function save(files: RoundFiles, action: () => Promise<void>): Promise<void> {
   const pending = saves.then(async () => {
     try {
@@ -197,8 +235,6 @@ function save(files: RoundFiles, action: () => Promise<void>): Promise<void> {
       if (current !== files) throw ended;
       await action();
     } catch (error) {
-      // An unawaited save need not reject just because its script has ended.
-      // Preserve explicit interruption, ownership and filesystem errors.
       if (error !== ended) throw error;
     }
   });
@@ -206,13 +242,12 @@ function save(files: RoundFiles, action: () => Promise<void>): Promise<void> {
   return pending;
 }
 
-async function checkQuota(
-  files: RoundFiles,
-  targets: string[],
-  size: number,
-  publish: boolean,
-): Promise<void> {
-  if (!targets.length) return;
+function checkQuota(files: RoundFiles, size: number): void {
+  if (files.usageUncertain)
+    throw new SaveError(
+      "FILE_SAVE_FAILED",
+      "Managed storage usage is uncertain until the next round. Check saved files before continuing.",
+    );
   const limits = files.file_limits;
   if (
     !limits ||
@@ -226,57 +261,251 @@ async function checkQuota(
       size,
     ].every((n) => Number.isSafeInteger(n) && n >= 0)
   ) {
-    throw new Error(
+    throw new SaveError(
+      "FILE_SAVE_FAILED",
       "Managed file limits are unavailable. Update ego-browser MCP.",
     );
   }
-  if (publish && artifacts.length >= limits.max_artifacts) {
-    throw Object.assign(
-      new Error("The artifact count limit for this round was reached."),
-      { code: "ARTIFACT_LIMIT_EXCEEDED" },
+  if (artifacts.length >= limits.max_artifacts)
+    throw new SaveError(
+      "ARTIFACT_LIMIT_EXCEEDED",
+      "The artifact count limit for this round was reached.",
     );
-  }
-  if (size > limits.max_file_bytes) {
-    throw Object.assign(
-      new Error("The file exceeds the managed file size limit."),
-      { code: "FILE_TOO_LARGE" },
+  if (size > limits.max_file_bytes)
+    throw new SaveError(
+      "FILE_TOO_LARGE",
+      "The file exceeds the managed file size limit.",
     );
-  }
-  let bytes = limits.used_bytes;
-  let count = limits.used_files;
-  for (const target of targets) {
-    if (!(await lstat(dirname(target))).isDirectory())
-      throw new Error("Invalid managed file directory.");
-    let old;
-    try {
-      old = await lstat(target);
-    } catch (e) {
-      if (e.code !== "ENOENT") throw e;
-    }
-    if (old && (!old.isFile() || old.nlink !== 1)) {
-      throw Object.assign(new Error("Cannot overwrite a link or a non-file."), {
-        code: "PATH_ESCAPE_BLOCKED",
-      });
-    }
-    if (!old) count++;
-    bytes = Math.max(0, bytes - (old?.size ?? 0)) + size;
-  }
-  if (count > limits.max_space_files || bytes > limits.max_space_bytes) {
-    throw Object.assign(
-      new Error(
-        "This save would exceed the managed file count or storage limit.",
-      ),
-      { code: "DEVICE_FILE_QUOTA_EXCEEDED" },
+  if (
+    limits.used_files >= limits.max_space_files ||
+    size > limits.max_space_bytes - limits.used_bytes
+  )
+    throw new SaveError(
+      "DEVICE_FILE_QUOTA_EXCEEDED",
+      "This save would exceed the managed file count or storage limit.",
     );
-  }
-  checkWrite();
-  // Reserve before the first write. On I/O failure a partial file may remain,
-  // so keep its budget until MCP measures the directories again.
-  limits.used_files = count;
-  limits.used_bytes = bytes;
 }
 
-/** Reserve order before the Page resolves. The native capture supplies the bytes once. */
+function collision(fact: FileSave): SaveError {
+  const next =
+    fact.operation === "download"
+      ? "Only if caught in this round, reuse this Download with another authorized name. Do not repeat the click."
+      : fact.stage === "response_received"
+        ? "The page received a response. Do not repeat the request."
+        : "Choose an unused name before saving.";
+  return new SaveError(
+    "FILE_ALREADY_EXISTS",
+    "The destination already exists. " + next,
+  );
+}
+
+function failed(fact: FileSave, error: unknown): never {
+  const failure =
+    error instanceof SaveError
+      ? error
+      : new SaveError(
+          "FILE_SAVE_FAILED",
+          'Could not save to this destination. Check write permissions and hard-link support. See help("download").',
+          fact.saved,
+        );
+  fact.code = failure.code;
+  if (
+    error === ended ||
+    error === writeStop ||
+    (error as Error)?.name === "AbortError"
+  )
+    throw error;
+  checkWrite();
+  throw failure;
+}
+
+function prepare(
+  files: RoundFiles,
+  path: string,
+  operation: FileSave["operation"],
+  stage: FileSave["stage"],
+  privateCapture = false,
+): FileSave {
+  checkWrite();
+  if (fileSaves.length >= 256)
+    throw new SaveError(
+      "ARTIFACT_LIMIT_EXCEEDED",
+      "The save limit for this round was reached.",
+    );
+  const fact: FileSave = {
+    operation,
+    target: "rejected",
+    stage,
+    saved: false,
+    code: "INVALID_FILE_NAME",
+  };
+  // A completed download is a fact even if destination validation throws.
+  // Never include a rejected path or an arbitrary exception in the receipt.
+  fileSaves.push(fact);
+  if (operation === "download") assertDownloadPath(path);
+  try {
+    const target = privateCapture
+      ? "screenshots"
+      : destinationType(files, path);
+    fact.target = target;
+    if (target !== "external") fact.name = basename(path);
+    if (lstatSync(path, { throwIfNoEntry: false })) throw collision(fact);
+    if (target !== "external") checkQuota(files, 0);
+    fact.code =
+      stage === "before_capture" ? "CAPTURE_FAILED" : "FILE_SAVE_FAILED";
+    return fact;
+  } catch (error) {
+    failed(fact, error);
+  }
+}
+
+// Only mark a request as started immediately before its page evaluation.
+// Resolution and activation can fail before the page has seen any request.
+export function prepareFetchSave(path: string) {
+  if (!isMcpMode()) return;
+  const fact = prepare(roundFiles(), path, "fetch", "before_request");
+  return {
+    start() {
+      checkWrite();
+      fact.stage = "request_started";
+      fact.code = "REQUEST_UNCONFIRMED";
+    },
+    response() {
+      fact.stage = "response_received";
+      fact.code = "FILE_SAVE_FAILED";
+      return fact;
+    },
+  };
+}
+
+function sameFile(a: BigIntStats, b: BigIntStats): boolean {
+  return a.isFile() && a.dev === b.dev && a.ino === b.ino;
+}
+
+async function removeOwnedTemp(
+  path: string,
+  owned?: BigIntStats,
+): Promise<boolean> {
+  if (!owned) return false;
+  try {
+    if (!sameFile(await lstat(path, { bigint: true }), owned)) return false;
+    await unlink(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Link publishes a closed file without replacing a concurrent winner. Never
+// fall back to rename or a direct copy when a volume cannot provide this.
+async function writeNew(
+  files: RoundFiles,
+  path: string,
+  source: Buffer | string,
+  fact: FileSave,
+): Promise<{ size_bytes: number; sha256: string }> {
+  const managed = fact.target !== "external";
+  const temp = join(dirname(path), ".tmp-" + randomBytes(16).toString("hex"));
+  const hash = createHash("sha256");
+  let created = false;
+  let owned: BigIntStats | undefined;
+  let size = 0;
+  try {
+    size =
+      typeof source === "string" ? (await stat(source)).size : source.length;
+    if (managed) {
+      checkQuota(files, size);
+      if (!(await lstat(dirname(path))).isDirectory()) blockedPath();
+    } else {
+      await mkdir(dirname(path), { recursive: true });
+      if (destinationType(files, path) !== "external") blockedPath();
+    }
+    checkWrite();
+    const handle = await open(temp, "wx", 0o600);
+    created = true;
+    try {
+      owned = await handle.stat({ bigint: true });
+      let written = 0;
+      const chunks =
+        typeof source === "string" ? createReadStream(source) : [source];
+      for await (const chunk of chunks) {
+        checkWrite();
+        written += chunk.length;
+        if (written > size) throw new Error("Source changed during save.");
+        hash.update(chunk);
+        await handle.writeFile(chunk);
+      }
+      if (written !== size) throw new Error("Source changed during save.");
+    } finally {
+      await handle.close();
+    }
+    const staged = await lstat(temp, { bigint: true });
+    if (
+      !sameFile(staged, owned) ||
+      staged.nlink !== 1n ||
+      staged.size !== BigInt(size)
+    )
+      blockedPath();
+    checkWrite();
+    try {
+      await link(temp, path);
+      fact.saved = true;
+    } catch (error) {
+      // A failed link on a remote volume can still leave a destination.
+      // Only a proven conflict can advise reusing the same Download.
+      const existing = await lstat(path, { bigint: true }).catch((cause) =>
+        cause.code === "ENOENT" ? undefined : null,
+      );
+      if (existing === null || (existing && sameFile(existing, owned))) {
+        fact.saved = null;
+        throw new SaveError(
+          "FILE_SAVE_UNCONFIRMED",
+          "Could not confirm the destination. Do not repeat the browser action.",
+          null,
+        );
+      }
+      if (error.code === "EEXIST" && existing) throw collision(fact);
+      throw error;
+    }
+  } catch (error) {
+    failed(fact, error);
+  } finally {
+    // The server counts directory entries, including both names after link().
+    // If even the first fstat failed, never delete by name or guess usage.
+    if (created && !(await removeOwnedTemp(temp, owned))) {
+      if (managed) files.usageUncertain = true;
+      fact.code = "FILE_SAVE_UNCONFIRMED";
+      throw new SaveError(
+        fact.code,
+        "Could not verify temporary file cleanup. Check the destination before continuing.",
+        fact.saved,
+      );
+    }
+    if (managed && fact.saved !== false) {
+      files.file_limits.used_files++;
+      files.file_limits.used_bytes += size;
+    }
+  }
+  const result = await lstat(path, { bigint: true }).catch(() => undefined);
+  if (
+    !result ||
+    !sameFile(result, owned) ||
+    result.nlink !== 1n ||
+    result.size !== BigInt(size)
+  ) {
+    fact.saved = null;
+    fact.code = "FILE_SAVE_UNCONFIRMED";
+    throw new SaveError(
+      fact.code,
+      "The saved file could not be verified. Do not repeat the browser action.",
+      null,
+    );
+  }
+  delete fact.code;
+  return { size_bytes: size, sha256: hash.digest("hex") };
+}
+
+/** Reserve order before the Page resolves. Capture the bytes exactly once. */
 export function reserveScreenshot(
   page: string,
   path: string | undefined,
@@ -284,39 +513,44 @@ export function reserveScreenshot(
 ) {
   if (!isMcpMode()) return;
   const files = roundFiles();
-  const dir = path && managedDirectory(files, path);
-  const publish =
-    emit || !path || dir === files.download_dir || dir === files.screenshot_dir;
-  // A published screenshot always needs a fresh private copy. The serialized
-  // save checks again after capture, once the exact byte count is known.
-  if (
-    publish &&
-    files.file_limits &&
-    files.file_limits.used_files >= files.file_limits.max_space_files
-  ) {
-    throw Object.assign(
-      new Error("The managed file count limit was reached."),
-      { code: "DEVICE_FILE_QUOTA_EXCEEDED" },
-    );
-  }
+  const explicit = path && prepare(files, path, "screenshot", "before_capture");
   const order = ++sequence;
-  const name = `ego-image-${order}-${randomBytes(8).toString("hex")}.png`;
-  const managed = join(files.screenshot_dir, name);
+  const privatePath = join(
+    files.screenshot_dir,
+    `ego-image-${order}-${randomBytes(8).toString("hex")}.png`,
+  );
+  const external = explicit?.target === "external" ? explicit : undefined;
+  const original =
+    explicit && !external
+      ? explicit
+      : !path || emit
+        ? prepare(files, privatePath, "screenshot", "before_capture", true)
+        : undefined;
   return {
-    path: path ?? managed,
-    record: (bytes: Buffer) =>
-      save(files, async () => {
-        const targets = publish ? [managed] : [];
-        if (path && dir) targets.push(path);
-        await checkQuota(files, targets, bytes.length, publish);
-        if (path) {
-          if (!dir) await mkdir(dirname(path), { recursive: true });
-          await submitWrite(() => writeFile(path, bytes));
-        }
-        if (!publish) return;
-        await submitWrite(() =>
-          writeFile(managed, bytes, { flag: "wx", mode: 0o600 }),
-        );
+    path: path ?? privatePath,
+    record: (bytes: Buffer) => {
+      for (const fact of [external, original]) {
+        if (!fact) continue;
+        fact.stage = "captured";
+        fact.code = "FILE_SAVE_FAILED";
+      }
+      return save(files, async () => {
+        if (external) await writeNew(files, path, bytes, external);
+        if (!original) return;
+        checkWrite();
+        const result = await writeNew(
+          files,
+          original === explicit ? path : privatePath,
+          bytes,
+          original,
+        ).catch((error) => {
+          if (!external?.saved || !(error instanceof SaveError)) throw error;
+          throw new SaveError(
+            "FILE_SAVE_FAILED",
+            "The external screenshot was saved. The managed copy could not be confirmed. Check the external file.",
+            true,
+          );
+        });
         checkWrite();
         const png =
           bytes.length >= 24 &&
@@ -324,66 +558,47 @@ export function reserveScreenshot(
           bytes.toString("ascii", 12, 16) === "IHDR";
         artifacts.push({
           kind: "screenshot",
+          source: original === explicit ? "downloads" : "screenshots",
           run_id: files.run_id,
-          name,
-          display_name: dir === files.download_dir ? basename(path) : undefined,
+          name: original.name,
           sequence: order,
           page,
           emit,
           mime_type: "image/png",
           width: png ? bytes.readUInt32BE(16) : undefined,
           height: png ? bytes.readUInt32BE(20) : undefined,
-          size_bytes: bytes.length,
-          sha256: createHash("sha256").update(bytes).digest("hex"),
+          ...result,
         });
-      }),
+      });
+    },
   };
 }
 
-/** Check managed targets before copying. Hash the source of this save only. */
 export async function saveDownload(
   destination: string,
   source: Buffer | string,
+  request?: FileSave,
 ): Promise<void> {
-  const write = () =>
-    typeof source === "string"
-      ? copyFile(source, destination)
-      : writeFile(destination, source);
   if (!isMcpMode()) {
     await mkdir(dirname(destination), { recursive: true });
-    return write();
+    return typeof source === "string"
+      ? copyFile(source, destination)
+      : writeFile(destination, source);
   }
   checkWrite();
   const files = roundFiles();
-  const dir = managedDirectory(files, destination);
+  const fact =
+    request ?? prepare(files, destination, "download", "download_received");
   await save(files, async () => {
-    if (!dir) {
-      await mkdir(dirname(destination), { recursive: true });
-      return submitWrite(write);
-    }
-    const publish = dir === files.download_dir;
-    const size =
-      typeof source === "string" ? (await stat(source)).size : source.length;
-    await checkQuota(files, [destination], size, publish);
-    await submitWrite(write);
-    if (!publish) return;
-    checkWrite();
-    const hash = createHash("sha256");
-    if (typeof source === "string") {
-      for await (const chunk of createReadStream(source)) {
-        checkWrite();
-        hash.update(chunk);
-      }
-    } else {
-      hash.update(source);
-    }
+    const result = await writeNew(files, destination, source, fact);
+    if (fact.target !== "downloads") return;
     checkWrite();
     artifacts.push({
       kind: "download",
+      source: "downloads",
       run_id: files.run_id,
-      name: basename(destination),
-      sha256: hash.digest("hex"),
-      size_bytes: size,
+      name: fact.name,
+      ...result,
     });
   });
 }

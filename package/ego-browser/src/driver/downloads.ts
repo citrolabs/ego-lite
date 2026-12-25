@@ -7,7 +7,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { rm, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
+import { assertDownloadPath } from "./file-path.js";
 import { createHash, randomBytes } from "node:crypto";
 import { runtimeInstanceId } from "../page-ledger.js";
 import { saveDownload } from "../mcp-artifacts.js";
@@ -361,7 +362,8 @@ class PageDownloadArtifact implements DownloadArtifact {
   }
 
   async saveAs(path: string): Promise<void> {
-    assertAbsolutePath(path, "download.saveAs");
+    // MCP records completion before validating a save destination.
+    if (!isMcpMode()) assertDownloadPath(path);
     const sourcePath = await this.path();
     await saveDownload(path, sourcePath);
   }
@@ -513,12 +515,6 @@ function removeStaleFiles(directory: string): void {
     } catch {
       // Another process may have removed it first.
     }
-  }
-}
-
-function assertAbsolutePath(path: string, method: string): void {
-  if (typeof path !== "string" || path.length === 0 || !isAbsolute(path)) {
-    throw new TypeError(`${method} requires an absolute file path`);
   }
 }
 

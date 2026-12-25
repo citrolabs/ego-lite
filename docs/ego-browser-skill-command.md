@@ -6,8 +6,8 @@ The ego-browser Skill has two layers:
   markets, plugins, and `~/.agents/skills/ego-browser` contain. It directs new tasks
   to the available ego-browser MCP `js_repl` tool. New local tasks can follow
   `ego-browser skill` when that tool is unavailable. Existing tasks stay on
-  their original interface. For another device, check `device_list` through
-  MCP. This version lists authorized devices but executes only locally.
+  their original interface. For another device, check `devices.list` through
+  the MCP `execute` tool. This version lists authorized devices but executes only locally.
 - **Usage guide** — `package/ego-browser/skill-body/SKILL.md`. It is versioned
   with the SDK and printed by `ego-browser skill`, so the agent always reads the
   guide that matches the installed browser. The build renders one guide per

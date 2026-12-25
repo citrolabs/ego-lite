@@ -7,21 +7,25 @@ import { join } from "node:path";
 
 // Each embedded SDK runs once in its own Node context. Run each case in a new
 // context too, including its global console, native hooks and module caches.
-function check(scenario, option) {
+function check(scenario, option, runtimeFlags = () => []) {
   const root = mkdtempSync(join(tmpdir(), "ego-mcp-session-"));
   try {
-    const child = spawnSync(process.execPath, ["--input-type=module"], {
-      input: `await (${embedded.toString()})(${scenario.toString()},${JSON.stringify(new URL("../dist/src/", import.meta.url).href)},${JSON.stringify(option)})`,
-      encoding: "utf8",
-      timeout: 15000,
-      env: {
-        ...process.env,
-        EGO_BROWSER_STATE_DIR: root,
-        EGO_BROWSER_PLUGIN_HOME: join(root, "plugins"),
-        EGO_BROWSER_PLUGIN_AUTO_UPDATE: "0",
-        EGO_BROWSER_PLUGIN_HINTS: "0",
+    const child = spawnSync(
+      process.execPath,
+      [...runtimeFlags(root), "--input-type=module"],
+      {
+        input: `await (${embedded.toString()})(${scenario.toString()},${JSON.stringify(new URL("../dist/src/", import.meta.url).href)},${JSON.stringify(option)})`,
+        encoding: "utf8",
+        timeout: 15000,
+        env: {
+          ...process.env,
+          EGO_BROWSER_STATE_DIR: root,
+          EGO_BROWSER_PLUGIN_HOME: join(root, "plugins"),
+          EGO_BROWSER_PLUGIN_AUTO_UPDATE: "0",
+          EGO_BROWSER_PLUGIN_HINTS: "0",
+        },
       },
-    });
+    );
     assert.equal(child.status, 0, child.stderr + (child.error ?? ""));
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -253,6 +257,7 @@ async function embedded(scenario, modules, option) {
       "round_deadline",
       "managed_file_limits",
       "managed_file_paths",
+      "managed_files_v2",
       "control_wait",
     ]);
     assert.equal(init.out + probe.out, "");
@@ -610,7 +615,7 @@ for (const exit of [
       assert.equal(result.execution.status, "stopped");
       assert.equal(result.error?.code, "EGO_MCP_OUTCOME_UNKNOWN");
       assert.equal(result.out, "[ego-mcp-v1]\n");
-      for (const key of ["pages", "artifacts", "notices"])
+      for (const key of ["pages", "artifacts", "file_saves", "notices"])
         assert.deepEqual(result[key], []);
       const later = await run(() => useTaskSpace());
       assert.equal(later.execution.entered, false);
@@ -1233,7 +1238,7 @@ test("only a successful explicit handoff completes, without releasing any output
     assert.equal(handoff.error, null);
     assert.equal(handoff.out, "[ego-mcp-v1]\n");
     assert.equal(handoff.err, "");
-    for (const key of ["artifacts", "pages", "notices"])
+    for (const key of ["artifacts", "file_saves", "pages", "notices"])
       assert.deepEqual(handoff[key], []);
     const before = calls.length;
     const blocked = await verify();
@@ -1270,9 +1275,12 @@ test("a same-round handback cannot resume actions or publish output", () =>
       process.stderr.write("private");
       registerRoundFinalizer(async () => ({ text: "private" }));
       const privateFile = join(paths.download_dir, "private.txt");
-      await assert.rejects(saveDownload(privateFile, Buffer.from("secret")), {
-        code: "EGO_TASK_SPACE_USER_IN_CONTROL",
-      });
+      const paused = { error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" };
+      assert.throws(() => downloadPath("private.txt"), paused);
+      await assert.rejects(
+        saveDownload(privateFile, Buffer.from("secret")),
+        paused,
+      );
       assert.ok(!fs.existsSync(privateFile));
       spaces.at(-1).ownership = "agent";
       await assert.rejects(task.waitForControl(), /handoff/);
@@ -1758,7 +1766,11 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
       );
       await assert.rejects(page.screenshot({ emit: 1 }), /boolean/);
       assert.equal(await page.screenshot({ path: file }), file);
-      await page.screenshot({ path: file, emit: false });
+      await assert.rejects(page.screenshot({ path: file, emit: false }), {
+        code: "FILE_ALREADY_EXISTS",
+        saved: false,
+      });
+      await page.screenshot({ path: downloadPath("second.png"), emit: false });
       await page.screenshot({ emit: false });
       await assert.rejects(
         page.screenshot({
@@ -1786,7 +1798,15 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
       [one, two, three].map((a) => a.width),
       [1, 2, 3],
     );
-    assert.equal(two.display_name, "report.png");
+    assert.equal(one.name, "report.png");
+    assert.equal(two.name, "second.png");
+    assert.deepEqual(
+      record.artifacts.map((a) => a.source),
+      ["downloads", "downloads", "screenshots", "downloads"],
+    );
+    assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [three.name]);
+    assert.equal(record.file_saves[1].stage, "before_capture");
+    assert.equal(record.file_saves[1].code, "FILE_ALREADY_EXISTS");
     assert.notEqual(one.name, two.name);
     assert.notEqual(one.sha256, two.sha256);
     assert.equal(one.page, "p1");
@@ -1794,7 +1814,7 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
     assert.equal(download.name, "reply.txt");
     for (const a of record.artifacts) {
       const path = join(
-        a.kind === "screenshot" ? paths.screenshot_dir : paths.download_dir,
+        a.source === "screenshots" ? paths.screenshot_dir : paths.download_dir,
         a.name,
       );
       const bytes = fs.readFileSync(path);
@@ -1803,6 +1823,468 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
     }
     assert.deepEqual((await run(() => {})).artifacts, []);
   }));
+
+test("MCP checks existing files before a POST and preserves a late winner even when the script catches the error", () =>
+  check(async ({ assert, run, fs, join, paths, calls }) => {
+    const url = "https://example.test/post";
+    const managed = join(paths.download_dir, "report.txt");
+    const external = join(paths.upload_dir, "..", "external.txt");
+    let page;
+    const post = (saveAs) =>
+      page.fetch(url, { saveAs, method: "POST", body: "once" });
+    const requests = () =>
+      calls.filter(
+        ([method, params]) =>
+          method === "Runtime.evaluate" &&
+          params.expression.includes("window.fetch"),
+      );
+    fs.writeFileSync(managed, "before");
+    const early = await run(async () => {
+      page = (await createTaskSpace("test")).page("p1");
+      await post(managed);
+    });
+    assert.equal(early.error.code, "FILE_ALREADY_EXISTS");
+    assert.equal(early.file_saves[0].stage, "before_request");
+    assert.equal(requests().length, 0);
+    assert.equal(fs.readFileSync(managed, "utf8"), "before");
+    fs.unlinkSync(managed);
+    for (const invalid of [managed + "/", external + "/", managed + "/."]) {
+      const rejected = await run(() => post(invalid));
+      assert.equal(rejected.error.code, "INVALID_FILE_NAME");
+      assert.equal(rejected.file_saves[0].target, "rejected");
+      assert.equal(rejected.file_saves[0].stage, "before_request");
+      assert.equal(requests().length, 0);
+    }
+    const send = ego.sendCDPMessage.bind(ego);
+    for (const [index, file] of [managed, external].entries()) {
+      ego.sendCDPMessage = (payload) => {
+        const { method, params } = JSON.parse(payload);
+        if (
+          method === "Runtime.evaluate" &&
+          params.expression.includes("window.fetch")
+        ) {
+          fs.writeFileSync(file, "winner", { flag: "wx" });
+        }
+        send(payload);
+      };
+      const result = await run(async () => {
+        if (index === 0) return post(file);
+        await assert.rejects(post(file), {
+          code: "FILE_ALREADY_EXISTS",
+          saved: false,
+        });
+      });
+      assert.equal(
+        result.execution.status,
+        index === 0 ? "failed" : "completed",
+      );
+      assert.equal(requests().length, index + 1);
+      assert.equal(fs.readFileSync(file, "utf8"), "winner");
+      assert.deepEqual(result.artifacts, []);
+      assert.deepEqual(result.file_saves, [
+        {
+          operation: "fetch",
+          target: index ? "external" : "downloads",
+          stage: "response_received",
+          ...(index ? {} : { name: "report.txt" }),
+          saved: false,
+          code: "FILE_ALREADY_EXISTS",
+        },
+      ]);
+    }
+    const saved = await run(async () => {
+      ego.sendCDPMessage = send;
+      fs.unlinkSync(external);
+      const response = await post(external);
+      assert.equal(response.savedPath, external);
+      assert.equal(response.body, undefined);
+    });
+    assert.equal(saved.execution.status, "completed", saved.error?.message);
+    assert.deepEqual(saved.artifacts, []);
+    assert.deepEqual(saved.file_saves, [
+      {
+        operation: "fetch",
+        target: "external",
+        stage: "response_received",
+        saved: true,
+      },
+    ]);
+    assert.equal(fs.readFileSync(external, "utf8"), "reply");
+  }));
+
+test("external screenshots only create a separate managed original when emitted and preserve partial success", () =>
+  check(async ({ assert, run, fs, join, paths }) => {
+    const external = (name) => join(paths.download_dir, "..", "shared", name);
+    let page;
+    const first = await run(async () => {
+      page = (await createTaskSpace("test")).page("p1");
+      await page.screenshot({ path: external("first.png"), emit: false });
+      await page.screenshot({ path: external("second.png") });
+      await assert.rejects(page.screenshot({ path: external("second.png") }), {
+        code: "FILE_ALREADY_EXISTS",
+        saved: false,
+      });
+      await assert.rejects(
+        page.screenshot({ path: join(paths.screenshot_dir, "explicit.png") }),
+        { code: "PATH_ESCAPE_BLOCKED" },
+      );
+    });
+    assert.equal(first.execution.status, "completed", first.error?.message);
+    assert.deepEqual(
+      first.file_saves.map((f) => [f.target, f.saved]),
+      [
+        ["external", true],
+        ["external", true],
+        ["screenshots", true],
+        ["external", false],
+        ["rejected", false],
+      ],
+    );
+    assert.deepEqual(first.file_saves.at(-1), {
+      operation: "screenshot",
+      target: "rejected",
+      stage: "before_capture",
+      saved: false,
+      code: "PATH_ESCAPE_BLOCKED",
+    });
+    assert.equal(first.artifacts.length, 1);
+    assert.equal(first.artifacts[0].source, "screenshots");
+    assert.deepEqual(fs.readdirSync(paths.screenshot_dir), [
+      first.artifacts[0].name,
+    ]);
+    assert.deepEqual(
+      fs.readFileSync(external("second.png")),
+      fs.readFileSync(join(paths.screenshot_dir, first.artifacts[0].name)),
+    );
+    const partial = await run(
+      async () => {
+        await assert.rejects(page.screenshot({ path: external("third.png") }), {
+          code: "FILE_SAVE_FAILED",
+          saved: true,
+          message: /external screenshot was saved/,
+        });
+      },
+      {
+        file_limits: {
+          max_artifacts: 128,
+          max_file_bytes: 1,
+          max_space_bytes: 1024,
+          max_space_files: 512,
+          used_bytes: 24,
+          used_files: 1,
+        },
+      },
+    );
+    assert.equal(partial.execution.status, "completed", partial.error?.message);
+    assert.deepEqual(partial.artifacts, []);
+    assert.equal(fs.statSync(external("third.png")).size, 24);
+    assert.deepEqual(
+      partial.file_saves.map((f) => [f.target, f.saved, f.code]),
+      [
+        ["external", true, undefined],
+        ["screenshots", false, "FILE_TOO_LARGE"],
+      ],
+    );
+  }));
+
+test("exclusive publication uses one complete winner, rolls back failed reservations and checks link identity", () =>
+  check(async ({ assert, run, fs, join, paths, modules }) => {
+    const { syncBuiltinESMExports } = await import("node:module");
+    const { saveDownload } = await import(modules + "mcp-artifacts.js");
+    const link = fs.promises.link;
+    const options = {
+      file_limits: {
+        max_artifacts: 128,
+        max_file_bytes: 64,
+        max_space_bytes: 64,
+        max_space_files: 1,
+        used_bytes: 0,
+        used_files: 0,
+      },
+    };
+    const denied = join(paths.download_dir, "denied");
+    const replaced = join(paths.download_dir, "replaced");
+    const ambiguous = join(paths.download_dir, "ambiguous");
+    const shared = join(paths.download_dir, "..", "shared.bin");
+    fs.promises.link = async (from, to) => {
+      if (to === denied)
+        throw Object.assign(new Error("no links"), { code: "EPERM" });
+      await link(from, to);
+      if (to === replaced) {
+        fs.unlinkSync(to);
+        fs.writeFileSync(to, "different", { flag: "wx" });
+      }
+      if (to === ambiguous)
+        throw Object.assign(new Error("lost reply"), { code: "EEXIST" });
+    };
+    syncBuiltinESMExports();
+    try {
+      const race = await run(async () => {
+        await assert.rejects(saveDownload(denied, Buffer.alloc(64)), {
+          code: "FILE_SAVE_FAILED",
+          saved: false,
+        });
+        await saveDownload(downloadPath("full.bin"), Buffer.alloc(64));
+        // Independent module instances have separate queues and race at link().
+        const writers = await Promise.all(
+          Array.from(
+            { length: 24 },
+            (_, i) => import(modules + "mcp-artifacts.js?writer=" + i),
+          ),
+        );
+        const outputs = await Promise.allSettled(
+          writers.map((writer, i) => {
+            writer.resetRoundFiles({ ...paths, run_id: "r_" + i });
+            return writer.saveDownload(shared, Buffer.alloc(8192, i));
+          }),
+        );
+        const success = outputs.findIndex((r) => r.status === "fulfilled");
+        assert.notEqual(success, -1);
+        assert.equal(
+          outputs.filter(
+            (r) =>
+              r.reason?.code === "FILE_ALREADY_EXISTS" &&
+              r.reason.saved === false,
+          ).length,
+          23,
+        );
+        assert.deepEqual(fs.readFileSync(shared), Buffer.alloc(8192, success));
+        assert.equal(fs.statSync(shared).nlink, 1);
+      }, options);
+      assert.equal(race.execution.status, "completed", race.error?.message);
+      assert.equal(race.artifacts.length, 1);
+      assert.equal(race.file_saves.filter((f) => f.saved).length, 1);
+      assert.deepEqual(fs.readdirSync(paths.download_dir), ["full.bin"]);
+      for (const file of [replaced, ambiguous]) {
+        const lost = await run(async () => {
+          await assert.rejects(saveDownload(file, Buffer.from("data")), {
+            code: "FILE_SAVE_UNCONFIRMED",
+            saved: null,
+          });
+          await assert.rejects(
+            saveDownload(downloadPath("more"), Buffer.alloc(1)),
+            { code: "DEVICE_FILE_QUOTA_EXCEEDED" },
+          );
+        }, options);
+        assert.equal(lost.execution.status, "completed", lost.error?.message);
+        assert.deepEqual(lost.artifacts, []);
+        assert.equal(lost.file_saves[0].saved, null);
+        assert.equal(
+          fs.readFileSync(file, "utf8"),
+          file === replaced ? "different" : "data",
+        );
+      }
+      assert.equal(
+        fs.readdirSync(paths.download_dir).some((n) => n.startsWith(".tmp-")),
+        false,
+      );
+    } finally {
+      fs.promises.link = link;
+      syncBuiltinESMExports();
+    }
+  }));
+
+for (const fault of ["stat", "unlink"]) {
+  test(`managed saves stop before another POST when temporary file ${fault} fails`, () =>
+    check(async ({ assert, run, fs, paths, join, calls }, fault) => {
+      const { syncBuiltinESMExports } = await import("node:module");
+      const { open, unlink } = fs.promises;
+      const published = fault === "unlink";
+      const fail = async () => {
+        throw Object.assign(new Error("I/O failure"), { code: "EIO" });
+      };
+      const file = join(paths.download_dir, "first");
+      const external = join(paths.download_dir, "..", "external.png");
+      const limits = {
+        max_artifacts: 128,
+        max_file_bytes: 128,
+        max_space_bytes: 512,
+        max_space_files: 2,
+        used_bytes: 0,
+        used_files: 0,
+      };
+      let page;
+      const post = (name) =>
+        page.fetch("/order", {
+          method: "POST",
+          saveAs: downloadPath(name),
+        });
+      const result = await run(
+        async () => {
+          page = (await createTaskSpace("test")).page("p1");
+          if (published) fs.promises.unlink = fail;
+          else
+            fs.promises.open = async (...args) => {
+              const handle = await open(...args);
+              handle.stat = fail;
+              return handle;
+            };
+          syncBuiltinESMExports();
+          try {
+            await assert.rejects(post("first"), {
+              code: "FILE_SAVE_UNCONFIRMED",
+              saved: published,
+            });
+          } finally {
+            Object.assign(fs.promises, { open, unlink });
+            syncBuiltinESMExports();
+          }
+          await assert.rejects(post("second"), {
+            code: "FILE_SAVE_FAILED",
+            saved: false,
+          });
+          await assert.rejects(page.screenshot(), { code: "FILE_SAVE_FAILED" });
+          await page.screenshot({ path: external, emit: false });
+        },
+        { file_limits: limits },
+      );
+      assert.equal(result.execution.status, "completed", result.error?.message);
+      assert.deepEqual(result.artifacts, []);
+      assert.deepEqual(
+        result.file_saves.map(({ stage, saved, code }) => [stage, saved, code]),
+        [
+          ["response_received", published, "FILE_SAVE_UNCONFIRMED"],
+          ["before_request", false, "FILE_SAVE_FAILED"],
+          ["before_capture", false, "FILE_SAVE_FAILED"],
+          ["captured", true, undefined],
+        ],
+      );
+      assert.equal(
+        calls.filter(
+          ([method, params]) =>
+            method === "Runtime.evaluate" &&
+            params.expression.includes("window.fetch"),
+        ).length,
+        1,
+      );
+      assert.ok(fs.existsSync(external));
+      const entries = fs.readdirSync(paths.download_dir);
+      assert.equal(entries.length, published ? 2 : 1);
+      const temp = join(
+        paths.download_dir,
+        entries.find((name) => name.startsWith(".tmp-")),
+      );
+      assert.equal(fs.existsSync(file), published);
+      if (published) {
+        assert.equal(fs.readFileSync(file, "utf8"), "reply");
+        assert.equal(fs.statSync(file).ino, fs.statSync(temp).ino);
+      } else assert.equal(fs.statSync(temp).size, 0);
+      // A fresh snapshot from the service includes every surviving name.
+      const next = await run(() => page.screenshot(), {
+        file_limits: {
+          ...limits,
+          max_space_files: 3,
+          used_files: entries.length,
+          used_bytes: published ? 10 : 0,
+        },
+      });
+      assert.equal(next.execution.status, "completed", next.error?.message);
+      assert.equal(next.artifacts.length, 1);
+    }, fault));
+}
+
+test("restricted Node cannot write an external file and can still save to an allowed directory", () => {
+  const denied = mkdtempSync(join(tmpdir(), "ego-denied-"));
+  try {
+    check(
+      async ({ assert, run, fs, join, paths, modules }, denied) => {
+        const { saveDownload } = await import(modules + "mcp-artifacts.js");
+        const result = await run(async () => {
+          await assert.rejects(
+            saveDownload(join(denied, "out"), Buffer.from("blocked")),
+            {
+              code: "FILE_SAVE_FAILED",
+              saved: false,
+            },
+          );
+          await saveDownload(downloadPath("out"), Buffer.from("allowed"));
+        });
+        assert.equal(
+          result.execution.status,
+          "completed",
+          result.error?.message,
+        );
+        assert.deepEqual(fs.readdirSync(denied), []);
+        assert.deepEqual(fs.readdirSync(paths.download_dir), ["out"]);
+        assert.deepEqual(
+          result.file_saves.map((f) => f.saved),
+          [false, true],
+        );
+        assert.equal(result.artifacts.length, 1);
+      },
+      denied,
+      (root) => [
+        process.allowedNodeEnvironmentFlags.has("--permission")
+          ? "--permission"
+          : "--experimental-permission",
+        "--allow-fs-read=*",
+        "--allow-fs-write=" + root,
+      ],
+    );
+  } finally {
+    rmSync(denied, { recursive: true, force: true });
+  }
+});
+
+test("save failures cannot overflow the receipt or suppress prior outputs", () =>
+  check(async ({ assert, run, modules }) => {
+    const { saveDownload } = await import(modules + "mcp-artifacts.js");
+    const result = await run(async () => {
+      const file = downloadPath("x");
+      await saveDownload(file, Buffer.from("first"));
+      for (let i = 1; i < 256; i++)
+        await assert.rejects(saveDownload(file, Buffer.from("blocked")), {
+          code: "FILE_ALREADY_EXISTS",
+        });
+      await assert.rejects(
+        saveDownload(downloadPath("last"), Buffer.from("last")),
+        { code: "ARTIFACT_LIMIT_EXCEEDED" },
+      );
+    });
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.equal(result.file_saves.length, 256);
+    assert.equal(result.artifacts.length, 1);
+    assert.equal(result.artifacts[0].name, "x");
+  }));
+
+test("MCP rejects relative paths with mode-specific upload and output guidance", () =>
+  check(async ({ assert, run }) => {
+    const result = await run(async () => {
+      const page = (await createTaskSpace("test")).page("p1");
+      await assert.rejects(
+        page.setInputFiles("input", ["x"]),
+        /uploadPath\(name\).*files\.import/,
+      );
+      await assert.rejects(
+        page.fetch("/file", { saveAs: "x" }),
+        /downloadPath\(name\)/,
+      );
+      await assert.rejects(
+        page.screenshot({ path: "x" }),
+        /downloadPath\(name\)/,
+      );
+    });
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.deepEqual(result.file_saves, []);
+  }));
+
+test("ordinary CLI download and fetch saves retain their overwrite behavior", async () => {
+  const { saveDownload } = await import("../dist/src/mcp-artifacts.js");
+  const fs = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "ego-cli-save-"));
+  try {
+    const output = join(root, "existing");
+    const input = join(root, "input");
+    fs.writeFileSync(output, "old");
+    fs.writeFileSync(input, "download");
+    await saveDownload(output, input);
+    assert.equal(fs.readFileSync(output, "utf8"), "download");
+    await saveDownload(output, Buffer.from("fetch"));
+    assert.equal(fs.readFileSync(output, "utf8"), "fetch");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("a rejected managed file name cannot suppress an earlier screenshot", () =>
   check(async ({ assert, run, paths, join, fs }) => {
@@ -1841,7 +2323,7 @@ test("a rejected managed file name cannot suppress an earlier screenshot", () =>
     ]);
   }));
 
-test("managed saves reserve both screenshot copies, count overwrites once and serialize parallel writers", () =>
+test("managed saves count a screenshot once, reject overwrites and serialize parallel writers", () =>
   check(async ({ assert, run, paths, join, fs, modules }) => {
     const { saveDownload } = await import(modules + "mcp-artifacts.js");
     const file = join(paths.download_dir, "reply.txt");
@@ -1851,19 +2333,24 @@ test("managed saves reserve both screenshot copies, count overwrites once and se
       async () => {
         const page = (await createTaskSpace("test")).page("p1");
         await page.fetch("https://example.test/a", { saveAs: file });
-        await saveDownload(file, source);
+        await assert.rejects(saveDownload(file, source), {
+          code: "FILE_ALREADY_EXISTS",
+          saved: false,
+        });
         await assert.rejects(
-          page.screenshot({ path: join(paths.download_dir, "extra.png") }),
-          { code: "DEVICE_FILE_QUOTA_EXCEEDED" },
+          saveDownload(downloadPath("large.bin"), Buffer.alloc(33)),
+          {
+            code: "FILE_TOO_LARGE",
+          },
         );
-        await assert.rejects(saveDownload(file, Buffer.alloc(33)), {
-          code: "FILE_TOO_LARGE",
-        });
-        await assert.rejects(saveDownload(file, Buffer.alloc(29)), {
-          code: "DEVICE_FILE_QUOTA_EXCEEDED",
-        });
+        await assert.rejects(
+          saveDownload(downloadPath("excess.bin"), Buffer.alloc(29)),
+          {
+            code: "DEVICE_FILE_QUOTA_EXCEEDED",
+          },
+        );
         const outcomes = await Promise.allSettled([
-          page.screenshot(),
+          page.screenshot({ path: downloadPath("extra.png") }),
           page.screenshot(),
         ]);
         assert.equal(
@@ -1879,7 +2366,7 @@ test("managed saves reserve both screenshot copies, count overwrites once and se
         file_limits: {
           max_artifacts: 128,
           max_file_bytes: 32,
-          max_space_bytes: 32,
+          max_space_bytes: 33,
           max_space_files: 3,
           used_bytes: 4,
           used_files: 1,
@@ -1887,10 +2374,14 @@ test("managed saves reserve both screenshot copies, count overwrites once and se
       },
     );
     assert.equal(result.execution.status, "completed", result.error?.message);
-    assert.equal(result.artifacts.length, 3);
-    assert.deepEqual(fs.readdirSync(paths.download_dir), ["reply.txt"]);
-    assert.equal(fs.readFileSync(file, "utf8"), "copy");
-    assert.equal(fs.readdirSync(paths.screenshot_dir).length, 1);
+    assert.equal(result.artifacts.length, 2);
+    assert.equal(fs.readFileSync(file, "utf8"), "reply");
+    const output = [
+      ...fs.readdirSync(paths.download_dir),
+      ...fs.readdirSync(paths.screenshot_dir),
+    ];
+    assert.equal(output.length, 2);
+    assert.equal(result.file_saves.filter((f) => f.saved).length, 2);
   }));
 
 test("520 capture attempts respect the per-round and actual device count before writing", () =>
@@ -2274,7 +2765,21 @@ test("downloads register saved bytes, discard temporary files and isolate same-p
         method: "Page.downloadProgress",
         params: { guid: "guid-1", state: "completed" },
       });
+      await assert.rejects(download.saveAs("private.pdf"), {
+        name: "TypeError",
+        message: /downloadPath\(name\)/,
+      });
+      await assert.rejects(download.saveAs(uploadPath("private.pdf")), {
+        code: "UPLOAD_READ_ONLY",
+      });
+      const existing = downloadPath("old.pdf");
+      fs.writeFileSync(existing, "keep me");
+      await assert.rejects(download.saveAs(existing), {
+        code: "FILE_ALREADY_EXISTS",
+        saved: false,
+      });
       await download.saveAs(file);
+      assert.equal(fs.readFileSync(existing, "utf8"), "keep me");
       assert.equal(markers().length, 1);
       assert.deepEqual(calls, ["allowAndName", "allowAndName"]);
       await two.dispose();
@@ -2284,6 +2789,33 @@ test("downloads register saved bytes, discard temporary files and isolate same-p
     assert.equal(report.artifacts.length, 1);
     assert.equal(report.artifacts[0].name, "report.pdf");
     assert.equal(report.artifacts[0].size_bytes, 3);
+    assert.deepEqual(
+      report.file_saves.map((f) => [
+        f.target,
+        f.stage,
+        f.saved,
+        f.code,
+        f.name,
+      ]),
+      [
+        [
+          "rejected",
+          "download_received",
+          false,
+          "INVALID_FILE_NAME",
+          undefined,
+        ],
+        ["rejected", "download_received", false, "UPLOAD_READ_ONLY", undefined],
+        [
+          "downloads",
+          "download_received",
+          false,
+          "FILE_ALREADY_EXISTS",
+          "old.pdf",
+        ],
+        ["downloads", "download_received", true, undefined, "report.pdf"],
+      ],
+    );
     assert.equal(markers().length, 0);
     assert.ok(!fs.existsSync(source));
     assert.equal(fs.readFileSync(file, "utf8"), "PDF");
@@ -2681,14 +3213,14 @@ for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
         const file = join(paths.download_dir, "same.png");
         const source = join(paths.upload_dir, "source");
         fs.writeFileSync(source, "old");
-        const method = mode === "copy" ? "copyFile" : "writeFile";
+        const method = "link";
         const original = fs.promises[method];
         const started = Promise.withResolvers();
         const cleaning = Promise.withResolvers();
         const release = Promise.withResolvers();
         let attempts = 0;
         fs.promises[method] = async (...args) => {
-          const target = args[method === "copyFile" ? 1 : 0];
+          const target = args[1];
           if (target !== file && !target.startsWith(paths.screenshot_dir))
             return original(...args);
           attempts++;
@@ -2759,9 +3291,18 @@ for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
           syncBuiltinESMExports();
           release.resolve();
         }
-        const next = await run(() => saveDownload(file, Buffer.from("new")));
+        assert.equal(
+          fs
+            .readdirSync(paths.download_dir)
+            .some((name) => name.startsWith(".tmp-")),
+          false,
+        );
+        const nextFile = join(paths.download_dir, "new.png");
+        const next = await run(() =>
+          saveDownload(nextFile, Buffer.from("new")),
+        );
         assert.equal(next.execution.status, "completed", next.error?.message);
-        assert.equal(fs.readFileSync(file, "utf8"), "new");
+        assert.equal(fs.readFileSync(nextFile, "utf8"), "new");
         assert.equal(next.artifacts.length, 1);
       },
       mode,

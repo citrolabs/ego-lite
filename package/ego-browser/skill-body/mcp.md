@@ -51,10 +51,13 @@ Setting `path` alone still sends the image. To save only, use
 await page.screenshot({ path: downloadPath("report.png"), emit: false });
 ```
 
-Omit `path` for automatic managed storage. An external save-only path has no file reference.
-For viewport clips use `getBoundingClientRect()` directly. Check scaled preview dimensions
-before using coordinates. Review the image when needed before exporting the original
-via `file_download`. On conflict, reuse the file reference with a new name.
+Omit `path` for a managed original even with `emit: false`. A new `downloadPath(name)`
+saves one managed original. With an authorized external absolute path, the default
+also saves a managed original, while `emit: false` writes only the external file.
+Choose an unused name. For viewport clips use `getBoundingClientRect()` directly.
+Check scaled preview dimensions before using coordinates. If the image was omitted,
+use `files.read` with the returned file reference. A preview does not deliver the
+original. See `help("download")` for transfer options.
 
 ## mouse
 
@@ -88,7 +91,8 @@ Check the result and verify one small edit before repeating it in bulk.
 
 The script budget includes all SDK waits and cleanup. A wait may end early to leave
 time for cleanup. For a known slow operation, set `timeout_ms` on `js_repl` to cover
-the whole sequence. Poll a running script by `run_id`. Polling does not extend its budget.
+the whole sequence. For a running script, wait with `js_repl({session:"<returned session>"})`.
+Waiting does not extend its budget.
 
 ## handoff
 
@@ -100,13 +104,15 @@ Then make this the last statement of the round.
 await task.handOff();
 ```
 
-MCP waits for control to return. If the result is `waiting_for_user`, use `code_poll`
-with the original `run_id`. A `wait_timeout` ends the wait and leaves control with the user.
+MCP waits for control to return. If the result is `waiting_for_user`, wait with
+`js_repl({session:"<returned session>"})`. A `wait_timeout` ends the wait and leaves control with the user.
 Never repeat the handoff. A chat reply alone does not restore control.
 
 If the user takes over, stop browser actions. Do not retry, reclaim control or finish.
 If a browser prompt is identified, ask the user to handle it and return control.
-For site permissions, see `help("permissions")`.
+After a takeover or an expired wait, wait for the user to say they returned control.
+Then request a tab check with `console.log(await task.tabs())` in the original session.
+Checking the session alone cannot verify a new handback. For site permissions, see `help("permissions")`.
 
 Only after the browser confirms control returned, check `console.log(await task.tabs())`
 in the original session. If the result says `executed=false`, the proposed operation did
@@ -130,10 +136,17 @@ Do not keep Pages for a possible follow-up. Once the task ends, stop using that 
 
 ## upload
 
-Use `file_upload` with the task's session. If you upload before running any script,
+Confirm the user authorized this file for this site. Selection can start the upload.
+For a file the browser can read, use its absolute path on the browser device,
+e.g. `await page.setInputFiles("input[type=file]", ["/absolute/path/report.pdf"])`.
+Verify the filename, size and the site's response. A successful selection alone
+cannot prove the site accepted the upload.
+
+Otherwise check `search({query:"files.import"})` for allowed inputs. Call the operation
+through `execute` with the task's session if known. If you import before any script,
 pass the returned `session` to `js_repl` when you run your first script.
 Use the filename returned when ready. Never write to the upload directory.
-For an uploaded file named `report.pdf`, set
+For an imported file named `report.pdf`, set
 
 ```js
 var report = uploadPath("report.pdf");
@@ -141,17 +154,32 @@ var report = uploadPath("report.pdf");
 
 ## download
 
-Use `file_download` with the same `session` and the `file` returned for this saved version.
-Check delivery. `inline` includes the content, `exported` confirms a copy at the
-authorized destination, and `device_only` means the file is still on the browser device.
-A transfer confirmation id, browser path or filename cannot identify a saved version.
+Use a new absolute path on the browser device for a shared destination, or
+`downloadPath("report.pdf")` for a managed copy. External saves have no file reference.
+Check that the recipient can read the output before reporting delivery.
+Prefer a download event for large files.
+
+Choose a new name before the click. If `download.saveAs()` throws
+`error.code === "FILE_ALREADY_EXISTS"` and `error.saved === false`, you may reuse
+the same Download under another authorized name in this round. For any uncertain
+save, verify what was written. Never repeat the click to recover a file.
+
+Use the same `session` and the `file` returned for this saved version, e.g.
+`execute({operation:"files.read",params:{session:"<session>",file:"<file>"}})`.
+Check delivery. `inline` may be a preview. `exported` confirms a copy at the authorized
+destination. `device_only` leaves the original on the browser device.
+Check `search({query:"files.export"})` for availability. If enabled, export the
+same file with an authorized relative `destination_path`. On conflict, choose a new
+destination for that reference. A path or filename cannot identify a saved version.
 
 ## saved response
 
 `page.fetch` with `saveAs` returns `savedPath` instead of `body` and can save error pages.
-Check `ok` and `headers["content-type"]`. Read saved text with the `file_download` tool
-using only `session` and `file`. Do not fetch it again. To export the same version,
-pass the same reference with `destination_path`.
+Check `ok` and `headers["content-type"]`. To keep a managed copy use
+`await page.fetch(url, { saveAs: downloadPath("image.png") })`.
+Read the same version with `files.read`. Do not fetch it again. A failed save,
+including a name conflict after a response, does not undo the website request.
+Check the request stage and save result separately.
 
 ## cdp
 
@@ -188,15 +216,16 @@ A profile-wide cookie clear can sign the user out of every site. This cannot be 
 
 ## recovery
 
-After context loss, find the original `session` and last run in the earlier tool results.
-Reuse that session. Never replay the opening script or identify the task by name.
+After context loss, find the original `session` in earlier tool results.
+Use `js_repl({session:"<returned session>"})` to check the latest operation.
+Never replay the opening script or identify the task by name.
 If the user has control or the original task is unavailable, stop browser actions.
-If a call reports `PREVIOUS_RUN`, the new script did not run. Read the interrupted
-result with `code_poll` and inspect the page before deciding what remains.
-With `PREVIOUS_RUN_EXPIRED`, the old result is unavailable. Verify the original task
-before proceeding. Never replay a script to recover missing output.
+For `PREVIOUS_RUN`, the new script did not run. Read the previous result with
+the session alone. Use a returned cursor only for further pages of that output.
+An old success cannot confirm an interrupted submission. With `PREVIOUS_RUN_EXPIRED`,
+stop and ask the user to check the outcome. Never replay a script to recover missing output.
 An `outcome_unknown` result is final. The action may have taken effect. The session is
-frozen. Do not poll again, replay the action, reset the session or finish the task.
+frozen. Do not wait again, replay the action, reset the session or finish the task.
 
 After `js_repl_reset` or lost bindings, check tabs only if the original task still exists
 and is confirmed under your control. In the same session, run

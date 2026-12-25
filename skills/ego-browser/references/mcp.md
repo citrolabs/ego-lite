@@ -15,12 +15,15 @@ action. The normal flow needs no manual config edits or separate terminal.
 
 1. Discover the **ego-browser** server's `js_repl` tool. Check the server name.
    If available, follow its description. For an existing task, check the
-   original session and run before acting. Never replay earlier actions
+   original session with `js_repl({session:"<returned session>"})` before acting. Never replay earlier actions
    through a new interface. For remote or cloud work keep the requested
    device. A standalone server can list authorized devices without a local
-   ego lite. Check `device_list`. If execution is unavailable, report the
+   ego lite. Check `execute({operation:"devices.list",params:{}})`. If execution is unavailable, report the
    limitation and stop.
-   If the tool is missing, check client tool permissions and filters.
+   If a tool is missing, check client tool permissions and filters. A hidden
+   `search` or `execute` alone does not imply the service is missing.
+   Registering the server does not grant tool permissions or authorize
+   directories for file transfers.
    If the server exposes only older tools such as `space_open` and `code_run`,
    upgrade the server and reconnect. For a bundled server see
    [upgrading ego lite](install.md). Restart an already updated server
@@ -93,7 +96,7 @@ has not loaded the configuration, refresh its tools in this conversation
 when possible. Only if required, ask the user to reload the client or open
 a new session and check again. Do not repeat registration. Before a reload
 or a new session, preserve the goal, last confirmed action, unconfirmed steps,
-and known `session`, `run_id` or `request_id` in a short handoff. Verify any
+and known `session`, file references or `request_id` in a short handoff. Verify any
 existing session after reconnecting. If the host blocks calls with an approval
 error, explain which permission it requires. Preserve the user's approval settings.
 Registration and reloading cannot resolve a policy denial.

@@ -197,7 +197,7 @@ test("dedicated MCP reference guides client setup through the browser CLI", () =
   );
   assert.match(
     collapsed,
-    /unconfirmed steps.*`session`.*`run_id`.*`request_id`/,
+    /unconfirmed steps.*`session`.*file references.*`request_id`/,
   );
   assert.match(install, /outdated bundled server or SDK/);
   // Only the installed browser's MCP interface and CLI transport are documented here.

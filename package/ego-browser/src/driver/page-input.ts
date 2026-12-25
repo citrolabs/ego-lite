@@ -1,4 +1,4 @@
-import { isAbsolute } from "node:path";
+import { assertDevicePath } from "./file-path.js";
 
 import { resolveElementObjectId } from "../element-resolver.js";
 import { type RefMap } from "../ref-map.js";
@@ -95,13 +95,12 @@ export function normalizeFilePaths(
   methodName: string,
 ): string[] {
   const files = Array.isArray(path) ? path : [path];
-  if (
-    files.some(
-      (file) =>
-        typeof file !== "string" || file.length === 0 || !isAbsolute(file),
-    )
-  ) {
-    throw new TypeError(`${methodName} requires absolute file paths`);
+  for (const file of files) {
+    assertDevicePath(
+      file,
+      "input",
+      `${methodName} requires absolute file paths`,
+    );
   }
   return files;
 }

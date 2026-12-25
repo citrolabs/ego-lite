@@ -312,7 +312,7 @@ test("the entry Skill prefers the active ego-browser server and keeps the local 
     /Prefer the ego-browser MCP server's `js_repl` tool when available in the current session\. For new local browser tasks, follow the CLI guide if ego-browser MCP is unavailable\./,
   );
   assert.doesNotMatch(body, /node_repl\.js|configured but not loaded/);
-  assert.match(body, /another device.*ego-browser MCP.*device_list/);
+  assert.match(body, /another device.*ego-browser MCP.*execute.*devices\.list/);
   assert.match(
     body,
     /original interface.*original `session`.*Do not replay actions/,

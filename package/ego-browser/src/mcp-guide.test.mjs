@@ -18,7 +18,7 @@ const guide = await readFile(
   "utf8",
 );
 const hidden =
-  /\b(?!createTaskSpace\(|useTaskSpace\(\))\w*TaskSpaces?\(|\b(?:taskSpace|waitForAgentControl|waitForControl|task\.open)\(|\begoRepl\b|ego-browser (?:nodejs|skill)|ego-browser:skill|references\/|\bheredoc\b|last line of output|\/absolute\/path\//;
+  /\b(?!createTaskSpace\(|useTaskSpace\(\))\w*TaskSpaces?\(|\b(?:taskSpace|waitForAgentControl|waitForControl|task\.open)\(|\begoRepl\b|ego-browser (?:nodejs|skill)|ego-browser:skill|references\/|\bheredoc\b|last line of output|\b(?:file_upload|file_download|code_poll|code_kill|run_id|device_list)\b/;
 const unavailable = [
   "listTaskSpaces",
   "claimTaskSpace",
@@ -187,11 +187,11 @@ test("MCP page and file indexes stay scoped, compact and composable", (t) => {
   );
   assert.match(
     file,
-    /^Upload +file_upload → uploadPath\(name\) · help\("upload"\)$/m,
+    /^Upload +absolute path or files\.import → uploadPath\(name\) · help\("upload"\)$/m,
   );
   assert.match(
     file,
-    /^Download +downloadPath\(name\) → file_download · help\("download"\)$/m,
+    /^Download +absolute path or downloadPath\(name\) → files\.read · help\("download"\)$/m,
   );
   assert.doesNotMatch(file, /page\.click|page\.goto|profiles/);
   assert.equal(
@@ -239,13 +239,13 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
     pages:
       /first navigation[\s\S]+Reuse that Page[\s\S]+five Pages[\s\S]+task\.tabs\(\)[\s\S]+always truthy/,
     handoff:
-      /tell the user[\s\S]*return control[\s\S]*last statement[\s\S]*task\.handOff\(\)[\s\S]*waiting_for_user[\s\S]*code_poll[\s\S]*run_id[\s\S]*stop browser actions[\s\S]*confirms control returned[\s\S]*task\.tabs\(\)/,
+      /tell the user[\s\S]*return control[\s\S]*last statement[\s\S]*task\.handOff\(\)[\s\S]*waiting_for_user[\s\S]*js_repl\(\{session:[\s\S]*stop browser actions[\s\S]*confirms control returned[\s\S]*task\.tabs\(\)/,
     popups: /waitForEvent[\s\S]*click\([\s\S]*receipt\.popups/,
     dialogs: /receipt\.dialog[\s\S]*page\.acceptDialog/,
     upload:
-      /file_upload[\s\S]*returned `session` to `js_repl` when you run your first script[\s\S]*uploadPath\("report.pdf"\)[\s\S]*waitForFileChooser[\s\S]*click\([\s\S]*setFiles\(report\)/,
+      /files\.import[\s\S]*returned `session` to `js_repl` when you run your first script[\s\S]*uploadPath\("report.pdf"\)[\s\S]*waitForFileChooser[\s\S]*click\([\s\S]*setFiles\(report\)/,
     download:
-      /waitForEvent[\s\S]*click\([\s\S]*saveAs\(downloadPath\([\s\S]*deleted[\s\S]*file_download/,
+      /waitForEvent[\s\S]*click\([\s\S]*saveAs\("\/absolute\/path\/[\s\S]*deleted[\s\S]*downloadPath[\s\S]*files\.read/,
     evaluate: /JSON-serializable/,
     network: /Service Worker[\s\S]*downloadPath\(/,
     cdp: /page\.cdp[\s\S]*task\.cdp[\s\S]*snapshot[\s\S]*sessionId/,
@@ -294,7 +294,7 @@ test("js_repl covers the first decision before any help call", (t) => {
   assert.match(guide, /created no session.*js_repl\(\{ code:/);
   assert.match(
     guide,
-    /If a profile lookup, SDK `help\(\)` query or upload came first/,
+    /If a profile lookup, SDK `help\(\)` query or file import came first/,
   );
   assert.match(guide, /busy session declines new scripts/);
   assert.match(guide, /Calling `goto` again can discard work/);
@@ -302,7 +302,7 @@ test("js_repl covers the first decision before any help call", (t) => {
   assert.match(guide, /Never repeat a submission whose outcome is unclear/);
   assert.match(guide, /current viewport.*full_page.*subtree/);
   assert.match(guide, /inspect the current tabs.*fresh snapshot/);
-  assert.match(guide, /recover the original session.*last run/);
+  assert.match(guide, /recover the original session.*js_repl\(\{session:/);
   assert.match(guide, /outcome_unknown.*final.*frozen/);
   assert.match(guide, /finish the open task in a separate call/);
   // Every pointer in the static guide must resolve in the bundled SDK,
@@ -327,7 +327,7 @@ test("js_repl describes local execution and protects Pages with unknown ownershi
   assert.match(guide, /persistent Node\.js session with top-level await/);
   assert.match(
     guide,
-    /Only the local browser.*device_list.*Do not switch devices/,
+    /Only the local browser.*devices\.list.*Do not switch devices/,
   );
   assert.doesNotMatch(guide, /device_id/);
   assert.match(
@@ -352,7 +352,7 @@ test("js_repl describes local execution and protects Pages with unknown ownershi
   );
   assert.match(
     help("recovery"),
-    /outcome_unknown.*final.*frozen.*Do not poll again.*reset the session/,
+    /outcome_unknown.*final.*frozen.*Do not wait again.*reset the session/,
   );
   assert.match(
     help("recovery"),
@@ -497,10 +497,32 @@ test("MCP transfer and popup samples can be repeated without redeclaring top-lev
   for (const topic of ["page.fetch", "download", "network"]) {
     assert.match(
       help(topic),
-      /savedPath.*instead of .*body[\s\S]*file_download[\s\S]*Do not fetch it again/,
+      /savedPath.*instead of .*body[\s\S]*files\.read[\s\S]*Do not fetch it again/,
     );
   }
-  assert.match(help("waiting"), /cleanup[\s\S]*timeout_ms/);
+  assert.match(help("waiting"), /cleanup[\s\S]*timeout_ms.*js_repl/);
+  assert.match(
+    help("upload"),
+    /authorized.*selection.*absolute path[\s\S]*files\.import/i,
+  );
+  assert.match(
+    help("download"),
+    /FILE_ALREADY_EXISTS.*saved === false.*same Download/,
+  );
+  assert.match(
+    help("network"),
+    /\/absolute\/path\/image.png[\s\S]*downloadPath/,
+  );
+  assert.match(
+    help("page.screenshot"),
+    /one managed original.*external.*files\.read/,
+  );
+  assert.match(
+    help("page.setInputFiles"),
+    /browser-readable absolute path.*uploadPath/,
+  );
+  assert.match(guide, /same round.*absolute path.*downloadPath/);
+  assert.match(guide, /running.*waiting_for_user.*js_repl\(\{session:/);
   assert.match(help("recovery"), /PREVIOUS_RUN/);
 });
 
@@ -628,7 +650,7 @@ test("MCP first round, recovery and file examples run against their advertised h
     "download",
     "button.download",
     { url: "url", suggestedFilename: "report.pdf" },
-    "out/report.pdf",
+    "/absolute/path/report.pdf",
   ]);
   assert.deepEqual(await run(...samples("page.screenshot")), [
     ["out/report.png", false],

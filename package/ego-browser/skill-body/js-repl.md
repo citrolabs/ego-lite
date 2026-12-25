@@ -8,7 +8,7 @@ Batch steps you can plan from the current page state into one `js_repl` call.
 Each script runs as one round. Create one task space to hold the tabs for your goal. Each tab is a Page
 with a label such as `p2`. Variables, Pages and the task survive between rounds.
 Only the local browser can run scripts. If the user requests another device,
-check `device_list` and report unavailable execution even if the device is online.
+check `execute({operation:"devices.list",params:{}})`. An online device can still be unavailable for execution.
 Do not switch devices or replay the script.
 
 ## Quick start
@@ -32,9 +32,10 @@ console.log(await page.snapshot())
 });
 ```
 
-If a profile lookup, SDK `help()` query or upload came first, include its returned `session`
+If a profile lookup, SDK `help()` query or file import came first, include its returned `session`
 even on this first navigation. Run calls on the same session in sequence.
-A busy session declines new scripts.
+A busy session declines new scripts. For `running` or `waiting_for_user`, wait with
+`js_repl({session:"<returned session>"})`. Do not resubmit the script.
 
 ## Operating rules
 
@@ -129,17 +130,16 @@ Confirm the label first. See `help("pages")`.
 }
 ```
 
-Save downloads before this round ends. For a known file URL, use
-`var result = await page.fetch(fileUrl, { saveAs: downloadPath("report.pdf") })`.
-Check `result.ok` and `result.headers["content-type"]` because error pages can be saved too.
-`saveAs` returns metadata only. To read saved text, call `file_download` with the
-returned `session` and `file` reference only. Do not fetch it again.
-Only `inline` includes the content. `exported` confirms a copy at the destination.
-`device_only` leaves it on the browser device.
+Save a download in the same round. For a shared directory, use an authorized,
+unused absolute path on the browser device. For a managed copy, use `downloadPath(name)`
+as above. Keep the returned `file` for `files.read` or, if enabled, `files.export`.
+Do not repeat a click or fetch to recover a file.
 
-For uploads, use `file_upload` and its returned filename in the same session, e.g.
-`await page.setInputFiles("@32", [uploadPath("report.pdf")])`.
-For other cases, check `help("popups")`, `help("upload")` or `help("download")` before the click.
+Before selecting a file, verify the user authorized it for this site. Selection can trigger
+an upload. Use a browser-readable absolute path with `page.setInputFiles()` or the chooser.
+For a file staged by `files.import`, use `uploadPath(name)` in the same session.
+Verify the website received it. Use `search({query:"files"})` for transfer options.
+See `help("popups")`, `help("upload")` or `help("download")` before the click.
 
 ## User control and permissions
 
@@ -155,14 +155,14 @@ the site and change. Both can affect other sessions sharing the profile.
 
 ## Interruptions and recovery
 
-After context loss, recover the original session and last run from earlier tool results.
-If you cannot identify the session, stop. Never start a replacement task to resume work.
-If bindings are missing, see `help("recovery")` in the original session.
+After context loss, recover the original session from earlier tool results. Check
+`js_repl({session:"<returned session>"})` before continuing. An earlier success cannot
+confirm an interrupted call. If you cannot identify the session, stop. Never start
+a replacement task to resume work. For lost bindings, see `help("recovery")`.
 
-Use `code_poll` with the original `run_id` for a running script or `waiting_for_user`.
-Polling does not extend the script budget. For known slow work, set `timeout_ms` on
-`js_repl` to cover the whole round. After an interruption, check what ran before continuing.
-`outcome_unknown` is final. The session is frozen. Do not poll, repeat, reset or finish.
+For known slow work, set `timeout_ms` to cover the whole round. Waiting does not extend it.
+If the user asks to stop, stop submitting actions. Earlier actions may have taken effect.
+`outcome_unknown` is final. The session is frozen. Do not wait, repeat, reset or finish.
 
 ## Finish
 

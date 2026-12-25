@@ -12,11 +12,11 @@ metadata:
 Prefer the ego-browser MCP server's `js_repl` tool when available in the current session.
 For new local browser tasks, follow the CLI guide if ego-browser MCP is unavailable.
 
-- For another device, use ego-browser MCP and check `device_list`. If the tool is
-  unavailable, see [setup and troubleshooting](references/mcp.md). Keep the requested device.
+- For another device, use ego-browser MCP's `execute({operation:"devices.list",params:{}})`.
+  If unavailable, see [setup and troubleshooting](references/mcp.md). Keep the requested device.
 - Resume an existing task through its original interface, even after context
   compaction. For ego-browser MCP, recover the original `session` and check
-  the last run. If disconnected, restore the service. Do not replay actions
+  `js_repl({session:"<returned session>"})`. If disconnected, restore the service. Do not replay actions
   or switch to the CLI.
 
 ## Local CLI guide

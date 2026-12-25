@@ -58,9 +58,23 @@ is still available, recover it with `var task = await useTaskSpace()` and
 inspect `await task.tabs()`. MCP accepts no task selector. Run `help()` for
 the available methods and topics.
 
-The MCP-only helpers `uploadPath(name)` and `downloadPath(name)` return paths
-synchronously. Pass a single filename. SDK writes to the upload directory
-are rejected. Use `downloadPath("report.png")` for managed output.
+Wait for a running script or handoff by calling `js_repl` with the session alone.
+After an interruption, check the last operation before continuing. Read more output
+with the returned cursor. A prior success cannot confirm a later submission.
+
+For a shared file, use an authorized absolute path on the browser device.
+For managed files, use `search({query:"files"})` to check available transfers and
+`execute` to run one. After `files.import`, reuse the returned session and pass
+the returned name to `uploadPath(name)`. The upload directory is read-only.
+Save downloads before the round ends. Use `downloadPath(name)` for a managed
+original and its returned file reference for `files.read` or, if enabled,
+`files.export`. Both path helpers return synchronously and take one filename.
+
+The MCP SDK requires an unused destination for downloads, fetch saves and
+screenshots. It uses an exclusive temporary file and a same-directory hard
+link. Unsupported destinations fail without overwriting existing files. A
+failed save cannot undo a website request. Check its stage before proceeding.
+The server requires the matching SDK capability `managed_files_v2`.
 
 End the round with `await task.handOff()` when the user needs to act. Once
 the browser confirms the return of control, inspect the tabs and page state

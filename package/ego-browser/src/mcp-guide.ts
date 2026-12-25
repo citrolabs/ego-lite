@@ -87,9 +87,12 @@ function index(scope?: "Page" | "Files"): string {
       'help("selectors")',
     ]);
   } else if (scope === "Files") {
-    groups.set("Upload", ["file_upload → uploadPath(name)", 'help("upload")']);
+    groups.set("Upload", [
+      "absolute path or files.import → uploadPath(name)",
+      'help("upload")',
+    ]);
     groups.set("Download", [
-      "downloadPath(name) → file_download",
+      "absolute path or downloadPath(name) → files.read",
       'help("download")',
     ]);
   } else {
@@ -108,10 +111,10 @@ function index(scope?: "Page" | "Files"): string {
 function detail(name: string): string | undefined {
   if (Object.hasOwn(mcpTopics, name)) return mcpTopics[name];
   if (name.startsWith("Download.")) {
-    return 'Start waiting before the triggering action. To keep a download, call await download.saveAs(downloadPath("report.pdf")) before the round ends. Temporary downloads expire at round end. See help("download").';
+    return 'Start waiting before the triggering action. Call await download.saveAs(path) before the round ends. Use a new authorized absolute path or downloadPath("report.pdf"). Only after FILE_ALREADY_EXISTS with saved=false can you reuse the same Download with another name in this round. Temporary downloads expire at round end. See help("download").';
   }
   if (name.startsWith("FileChooser.") || name === "Page.waitForFileChooser") {
-    return 'Start waiting before the click that creates the input. Use the uploaded file in the same session. See help("upload").';
+    return 'Start waiting before the click that creates the input. Select an authorized absolute path on the browser device or uploadPath(name) after files.import. Selection may upload immediately. See help("upload").';
   }
   if (name.startsWith("Page.mouse."))
     return 'Use CSS pixels. See help("mouse").';
@@ -120,15 +123,15 @@ function detail(name: string): string | undefined {
     case "useTaskSpace":
       return 'After a reset or lost binding, verify the original task is active and under your control. Run console.log(await (await useTaskSpace()).tabs()). See help("recovery").';
     case "uploadPath":
-      return 'Use the filename returned by file_upload without adding directories, e.g. uploadPath("report.pdf"). Never write to the upload directory. See help("upload").';
+      return 'Use the filename returned by files.import without adding directories, e.g. uploadPath("report.pdf"). Never write to the upload directory. See help("upload").';
     case "downloadPath":
-      return 'Use a single filename without directories, e.g. downloadPath("report.pdf"). Save the file before the round ends. Use the resulting file reference with file_download. See help("download").';
+      return 'Use a single filename without directories, e.g. downloadPath("report.pdf"). Save the file before the round ends. Choose an unused name. Use the resulting file reference with files.read. See help("download").';
     case "Page.snapshot":
       return 'Use console.log(await page.snapshot()). Refresh refs after the page changes. See help("selectors").';
     case "Page.waitForEvent":
       return 'Start waiting before the click. Save downloads before this round ends. See help("popups") or help("download").';
     case "Page.setInputFiles":
-      return 'Use uploadPath(name) with the filename returned by file_upload. See help("upload").';
+      return 'Verify user approval for this site before selecting files. Use a browser-readable absolute path or uploadPath(name) after files.import. See help("upload").';
     case "TaskSpace.handOff":
       return mcpTopics.handoff;
     case "TaskSpace.userPage":
@@ -148,7 +151,7 @@ function detail(name: string): string | undefined {
     case "Page.evaluate":
       return 'See help("evaluate").';
     case "Page.fetch":
-      return 'Use await page.fetch(url, { saveAs: downloadPath("report.pdf") }). The result has savedPath instead of body. Read saved text with the file_download tool using only session and file. Do not fetch it again. See help("network").';
+      return 'Use await page.fetch(url, { saveAs: downloadPath("report.pdf") }). The result has savedPath instead of body. Read a managed version with files.read. Do not fetch it again. A failed save does not undo the request. See help("network").';
     case "TaskSpace.cdp":
     case "Page.cdp":
       return 'See help("cdp"). Before clearing browser data, read help("clearing-state"). For permission requests see help("permissions").';
