@@ -2,22 +2,29 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   type BigIntStats,
   createReadStream,
+  fstatSync,
   lstatSync,
   realpathSync,
   unlinkSync,
 } from "node:fs";
 import {
-  copyFile,
+  type FileHandle,
   link,
   lstat,
   mkdir,
   open,
-  stat,
-  unlink,
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { assertDownloadPath } from "./driver/file-path.js";
+import {
+  type DownloadSource,
+  DownloadChanged,
+  copyDownload,
+  readFlags,
+  sameFileVersion,
+  withDownloadSource,
+} from "./download-source.js";
 import {
   assertCurrentRound,
   assertMcpOperation,
@@ -29,6 +36,9 @@ export type RoundFiles = {
   upload_dir: string;
   download_dir: string;
   screenshot_dir: string;
+  // Ordered as uploads, downloads, screenshots. Decimal strings avoid lossy
+  // conversion of the host's device and inode numbers through JSON.
+  directory_ids?: [string, string][];
   usageUncertain?: boolean;
   file_limits?: {
     max_artifacts: number;
@@ -58,7 +68,8 @@ type Artifact = {
   height?: number;
 };
 
-let current: RoundFiles | undefined;
+type ActiveFiles = RoundFiles & { directories: Map<string, BigIntStats> };
+let current: ActiveFiles | undefined;
 let sequence = 0;
 let saves = Promise.resolve();
 // Record stages independently from script exceptions. A script can catch a
@@ -74,6 +85,8 @@ type FileSave = {
     | "captured"
     | "download_received";
   saved: boolean | null;
+  sha256?: string;
+  size_bytes?: number;
   name?: string;
   code?: string;
 };
@@ -82,6 +95,7 @@ const ended = new Error("This SDK round has ended.");
 let writeStop: Error | undefined;
 let artifacts: Artifact[] = [];
 type PrivateCapture = {
+  fact: FileSave;
   path: string;
   directory: BigIntStats;
   file: BigIntStats;
@@ -90,16 +104,38 @@ type PrivateCapture = {
 let privateCaptures: PrivateCapture[] = [];
 
 export function resetRoundFiles(files?: RoundFiles): void {
-  current = files;
+  current = undefined;
   saves = Promise.resolve();
   fileSaves = [];
   writeStop = files ? undefined : ended;
   artifacts = [];
   privateCaptures = [];
   sequence = 0;
+  if (!files) return;
+  const dirs = [files.upload_dir, files.download_dir, files.screenshot_dir];
+  const ids = files.directory_ids;
+  if (ids !== undefined && (!Array.isArray(ids) || ids.length !== dirs.length))
+    blockedPath();
+  const directories = new Map<string, BigIntStats>();
+  for (const [index, dir] of dirs.entries()) {
+    const info = lstatSync(dir, { bigint: true });
+    const id = ids?.[index];
+    if (
+      !info.isDirectory() ||
+      !info.ino ||
+      (ids !== undefined &&
+        (!Array.isArray(id) ||
+          id.length !== 2 ||
+          id[0] !== String(info.dev) ||
+          id[1] !== String(info.ino)))
+    )
+      blockedPath();
+    directories.set(dir, info);
+  }
+  current = { ...files, directories };
 }
 
-export function roundFiles(): RoundFiles {
+export function roundFiles(): ActiveFiles {
   assertCurrentRound();
   if (!current) throw new Error("No active MCP run.");
   return current;
@@ -144,7 +180,9 @@ function sessionPath(
   const name = args.length === 1 ? args[0] : undefined;
   // Validate the original argument before join() can normalize ../ or a/b.
   assertFileName(name);
-  return join(roundFiles()[dir], name);
+  const files = roundFiles();
+  verifyDirectory(files[dir], files.directories.get(files[dir]));
+  return join(files[dir], name);
 }
 
 export const mcpFileHelpers = Object.freeze({
@@ -157,6 +195,17 @@ function contains(dir: string, path: string): boolean {
   return !isAbsolute(name) && name !== ".." && !name.startsWith(".." + sep);
 }
 
+// Both direct file inputs and intercepted choosers can await a page after
+// uploadPath() resolved. Check again in the turn that sends the selection.
+export function verifyManagedFileInputs(paths: string[]): void {
+  if (!isMcpMode() || !paths.length) return;
+  assertMcpOperation();
+  for (const [dir, identity] of roundFiles().directories) {
+    if (paths.some((path) => contains(dir, path)))
+      verifyDirectory(dir, identity);
+  }
+}
+
 class SaveError extends Error {
   constructor(
     readonly code: string,
@@ -164,6 +213,15 @@ class SaveError extends Error {
     readonly saved: boolean | null = false,
   ) {
     super(message);
+  }
+}
+
+class DirectoryChanged extends SaveError {
+  constructor() {
+    super(
+      "PATH_ESCAPE_BLOCKED",
+      "The file directory changed or is unavailable.",
+    );
   }
 }
 
@@ -183,7 +241,7 @@ function blockedPath(): never {
 
 // The private screenshot directory is exclusively for generated originals.
 // Explicit managed names must be direct children of the download directory.
-function destinationType(files: RoundFiles, path: string): FileSave["target"] {
+function destinationType(files: ActiveFiles, path: string): FileSave["target"] {
   // dirname and basename both discard a trailing separator. Reject it
   // before a fetch can send a request to the website.
   if (
@@ -205,11 +263,16 @@ function destinationType(files: RoundFiles, path: string): FileSave["target"] {
         "INVALID_FILE_NAME",
         "Use a single portable filename in downloadPath(name).",
       );
-    if (!lstatSync(files.download_dir).isDirectory()) blockedPath();
+    verifyDirectory(
+      files.download_dir,
+      files.directories.get(files.download_dir),
+    );
     return "downloads";
   }
 
   let parent = dirname(path);
+  for (const [dir, identity] of files.directories)
+    verifyDirectory(dir, identity);
   while (
     !lstatSync(parent, { throwIfNoEntry: false }) &&
     dirname(parent) !== parent
@@ -333,12 +396,20 @@ function collision(fact: FileSave): SaveError {
 }
 
 function failed(fact: FileSave, error: unknown): never {
+  if (
+    error instanceof DirectoryChanged &&
+    (fact.stage === "response_received" || fact.stage === "download_received")
+  )
+    error.message +=
+      " A browser action may have taken effect. Do not repeat the request to retrieve the file.";
   const failure =
     error instanceof SaveError
       ? error
       : new SaveError(
           "FILE_SAVE_FAILED",
-          'Could not save to this destination. Check write permissions and hard-link support. See help("download").',
+          error instanceof DownloadChanged
+            ? error.message
+            : 'Could not save to this destination. Check write permissions and hard-link support. See help("download").',
           fact.saved,
         );
   fact.code = failure.code;
@@ -353,7 +424,7 @@ function failed(fact: FileSave, error: unknown): never {
 }
 
 function prepare(
-  files: RoundFiles,
+  files: ActiveFiles,
   path: string,
   operation: FileSave["operation"],
   stage: FileSave["stage"],
@@ -377,6 +448,11 @@ function prepare(
   fileSaves.push(fact);
   if (operation === "download") assertDownloadPath(path);
   try {
+    if (privateCapture)
+      verifyDirectory(
+        files.screenshot_dir,
+        files.directories.get(files.screenshot_dir),
+      );
     const target = privateCapture
       ? "screenshots"
       : destinationType(files, path);
@@ -398,10 +474,21 @@ function prepare(
 // Resolution and activation can fail before the page has seen any request.
 export function prepareFetchSave(path: string) {
   if (!isMcpMode()) return;
-  const fact = prepare(roundFiles(), path, "fetch", "before_request");
+  const files = roundFiles();
+  const fact = prepare(files, path, "fetch", "before_request");
   return {
     start() {
       checkWrite();
+      if (fact.target === "downloads") {
+        try {
+          verifyDirectory(
+            files.download_dir,
+            files.directories.get(files.download_dir),
+          );
+        } catch (error) {
+          failed(fact, error);
+        }
+      }
       fact.stage = "request_started";
       fact.code = "REQUEST_UNCONFIRMED";
     },
@@ -417,78 +504,107 @@ function sameFile(a: BigIntStats, b: BigIntStats): boolean {
   return a.isFile() && a.dev === b.dev && a.ino === b.ino;
 }
 
-function stillOwned({ path, directory, file }: PrivateCapture): boolean {
-  const parent = lstatSync(dirname(path), { bigint: true });
+function verifyDirectory(path: string, expected: BigIntStats): void {
+  let actual: BigIntStats;
+  try {
+    actual = lstatSync(path, { bigint: true });
+  } catch {
+    // Never include the managed path in a diagnostic.
+  }
   if (
-    !parent.isDirectory() ||
-    parent.ino === 0n ||
-    parent.dev !== directory.dev ||
-    parent.ino !== directory.ino
+    !expected ||
+    !actual?.isDirectory() ||
+    !actual.ino ||
+    actual.dev !== expected.dev ||
+    actual.ino !== expected.ino ||
+    actual.birthtimeNs !== expected.birthtimeNs
   )
-    return false;
-  const actual = lstatSync(path, { bigint: true });
-  return (
-    actual.ino !== 0n &&
-    sameFile(actual, file) &&
-    actual.nlink === 1n &&
-    actual.size === file.size &&
-    actual.ctimeNs === file.ctimeNs &&
-    actual.mtimeNs === file.mtimeNs &&
-    actual.birthtimeNs === file.birthtimeNs
-  );
+    throw new DirectoryChanged();
 }
 
-async function verifyCapture(
-  path: string,
+async function discardCapture(
+  files: ActiveFiles,
+  capture: PrivateCapture,
   signal: AbortSignal,
-): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path, { signal }))
-    hash.update(chunk);
-  return hash.digest("hex");
+  deadline: number,
+): Promise<void> {
+  const { path, directory, file, sha256, fact } = capture;
+  verifyDirectory(dirname(path), directory);
+  if (!sameFileVersion(lstatSync(path, { bigint: true }), file)) return;
+  const handle = await open(path, readFlags);
+  try {
+    if (!sameFileVersion(fstatSync(handle.fd, { bigint: true }), file)) return;
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(path, {
+      fd: handle,
+      autoClose: false,
+      signal,
+    }))
+      hash.update(chunk);
+    if (
+      hash.digest("hex") !== sha256 ||
+      signal.aborted ||
+      files !== current ||
+      Date.now() >= deadline
+    )
+      return;
+    // Keep the verified descriptor open through the final same-turn checks.
+    if (
+      sameFileVersion(fstatSync(handle.fd, { bigint: true }), file) &&
+      unlinkOwned(path, directory, (actual) => sameFileVersion(actual, file))
+    )
+      fileSaves = fileSaves.filter((save) => save !== fact);
+  } finally {
+    await handle.close();
+  }
 }
 
-// Only after closeRoundWrites settled and the entire manifest was withheld.
-// An uncertain identity or a slow disk leaves the copy for normal TTL cleanup.
-export async function discardPrivateCaptures(deadline: number): Promise<void> {
+// Only after closeRoundWrites settles. A sibling can fail between publication
+// on disk and recording the artifact. Never collect an explicit save or a
+// private capture in the outgoing manifest, even on a failed script.
+export async function discardPrivateCaptures(
+  deadline: number,
+  published: Artifact[],
+): Promise<void> {
   const files = current;
   const remaining = deadline - Date.now();
   if (!files || !writeStop || !privateCaptures.length || remaining <= 0) return;
+  const keep = new Set(
+    published
+      .filter((a) => a.source === "screenshots" && a.run_id === files.run_id)
+      .map((a) => a.name),
+  );
+  const pending = privateCaptures.filter((c) => !keep.has(c.fact.name));
+  if (!pending.length) return;
   const signal = AbortSignal.timeout(remaining);
   // Aborting a stream cannot interrupt a read already in the OS.
   const expired = new Promise<void>((resolve) =>
     signal.addEventListener("abort", () => resolve(), { once: true }),
   );
-  for (const capture of privateCaptures) {
+  for (const capture of pending) {
     if (files !== current || signal.aborted || Date.now() >= deadline) return;
     try {
-      if (!stillOwned(capture)) continue;
-      const digest = await Promise.race([
-        verifyCapture(capture.path, signal),
+      await Promise.race([
+        discardCapture(files, capture, signal, deadline),
         expired,
       ]);
-      // Keep the last identity check and unlink in the same JS turn.
-      if (
-        digest === capture.sha256 &&
-        files === current &&
-        Date.now() < deadline &&
-        stillOwned(capture)
-      )
-        unlinkSync(capture.path);
     } catch {
-      // Never change the outcome or expose a private path on cleanup failure.
+      // An uncertain identity or slow disk leaves the copy for TTL cleanup.
     }
   }
 }
 
-async function removeOwnedTemp(
+// Avoid queuing a second filesystem job between validation and removal.
+// An external process may still rename an entry at the system-call boundary.
+function unlinkOwned(
   path: string,
-  owned?: BigIntStats,
-): Promise<boolean> {
-  if (!owned) return false;
+  directory: BigIntStats,
+  matches: (actual: BigIntStats) => boolean,
+): boolean {
   try {
-    if (!sameFile(await lstat(path, { bigint: true }), owned)) return false;
-    await unlink(path);
+    verifyDirectory(dirname(path), directory);
+    if (!matches(lstatSync(path, { bigint: true }))) return false;
+    unlinkSync(path);
     return true;
   } catch {
     return false;
@@ -498,56 +614,64 @@ async function removeOwnedTemp(
 // Link publishes a closed file without replacing a concurrent winner. Never
 // fall back to rename or a direct copy when a volume cannot provide this.
 async function writeNew(
-  files: RoundFiles,
+  files: ActiveFiles,
   path: string,
-  source: Buffer | string,
+  source: Buffer | { handle: FileHandle; verify: () => void; size: number },
   fact: FileSave,
 ): Promise<{ size_bytes: number; sha256: string }> {
   const managed = fact.target !== "external";
-  const temp = join(dirname(path), ".tmp-" + randomBytes(16).toString("hex"));
+  let temp: string;
   const hash = createHash("sha256");
   let created = false;
   let owned: BigIntStats | undefined;
   let directory: BigIntStats | undefined;
   let size = 0;
   try {
-    size =
-      typeof source === "string" ? (await stat(source)).size : source.length;
+    size = Buffer.isBuffer(source) ? source.length : source.size;
     if (managed) {
       checkQuota(files, size, fact.target);
-      directory = await lstat(dirname(path), { bigint: true });
-      if (!directory.isDirectory()) blockedPath();
+      directory = files.directories.get(dirname(path));
     } else {
       await mkdir(dirname(path), { recursive: true });
+      // External paths such as /tmp on macOS can have a symlink parent.
+      // Pin the existing destination directory before staging and publication.
+      path = join(realpathSync.native(dirname(path)), basename(path));
       if (destinationType(files, path) !== "external") blockedPath();
+      directory = lstatSync(dirname(path), { bigint: true });
     }
+    temp = join(dirname(path), ".tmp-" + randomBytes(16).toString("hex"));
     checkWrite();
+    verifyDirectory(dirname(path), directory);
     const handle = await open(temp, "wx", 0o600);
     created = true;
     try {
       owned = await handle.stat({ bigint: true });
+      verifyDirectory(dirname(path), directory);
+      if (!sameFileVersion(lstatSync(temp, { bigint: true }), owned))
+        blockedPath();
       let written = 0;
-      const chunks =
-        typeof source === "string" ? createReadStream(source) : [source];
+      const chunks = Buffer.isBuffer(source)
+        ? [source]
+        : source.handle.createReadStream({ autoClose: false });
       for await (const chunk of chunks) {
         checkWrite();
+        if (!written) verifyDirectory(dirname(path), directory);
         written += chunk.length;
-        if (written > size) throw new Error("Source changed during save.");
+        if (written > size) throw new DownloadChanged();
         hash.update(chunk);
         await handle.writeFile(chunk);
       }
-      if (written !== size) throw new Error("Source changed during save.");
+      if (written !== size) throw new DownloadChanged();
+      owned = await handle.stat({ bigint: true });
     } finally {
       await handle.close();
     }
-    const staged = await lstat(temp, { bigint: true });
-    if (
-      !sameFile(staged, owned) ||
-      staged.nlink !== 1n ||
-      staged.size !== BigInt(size)
-    )
-      blockedPath();
     checkWrite();
+    if (!Buffer.isBuffer(source)) source.verify();
+    verifyDirectory(dirname(path), directory);
+    const staged = lstatSync(temp, { bigint: true });
+    if (!sameFileVersion(staged, owned) || staged.size !== BigInt(size))
+      blockedPath();
     try {
       await link(temp, path);
       fact.saved = true;
@@ -573,12 +697,23 @@ async function writeNew(
   } finally {
     // The server counts directory entries, including both names after link().
     // If even the first fstat failed, never delete by name or guess usage.
-    if (created && !(await removeOwnedTemp(temp, owned))) {
+    if (
+      created &&
+      (!owned ||
+        !unlinkOwned(
+          temp,
+          directory,
+          (actual) =>
+            sameFile(actual, owned) &&
+            actual.birthtimeNs === owned.birthtimeNs &&
+            actual.nlink <= 2n,
+        ))
+    ) {
       if (managed) files.usageUncertain = true;
       fact.code = "FILE_SAVE_UNCONFIRMED";
       throw new SaveError(
         fact.code,
-        "Could not verify temporary file cleanup. Check the destination before continuing.",
+        "Could not verify temporary file cleanup. Check the destination and do not repeat the browser action.",
         fact.saved,
       );
     }
@@ -594,12 +729,19 @@ async function writeNew(
       }
     }
   }
-  const result = await lstat(path, { bigint: true }).catch(() => undefined);
+  let result: BigIntStats;
+  try {
+    verifyDirectory(dirname(path), directory);
+    result = lstatSync(path, { bigint: true });
+  } catch {
+    // A link may already have succeeded in a directory we can no longer verify.
+  }
   if (
     !result ||
     !sameFile(result, owned) ||
     result.nlink !== 1n ||
-    result.size !== BigInt(size)
+    result.size !== BigInt(size) ||
+    result.mtimeNs !== owned.mtimeNs
   ) {
     fact.saved = null;
     fact.code = "FILE_SAVE_UNCONFIRMED";
@@ -611,9 +753,13 @@ async function writeNew(
   }
   delete fact.code;
   const sha256 = hash.digest("hex");
-  // A handoff can stop record() immediately after an in-flight link succeeds.
+  if (managed) {
+    fact.sha256 = sha256;
+    fact.size_bytes = size;
+  }
+  // A handoff or a failed sibling can stop record() after link succeeds.
   if (fact.target === "screenshots" && current === files)
-    privateCaptures.push({ path, directory, file: result, sha256 });
+    privateCaptures.push({ path, directory, file: result, sha256, fact });
   return { size_bytes: size, sha256 };
 }
 
@@ -694,21 +840,40 @@ export function reserveScreenshot(
 
 export async function saveDownload(
   destination: string,
-  source: Buffer | string,
+  source: Buffer | DownloadSource | string,
   request?: FileSave,
 ): Promise<void> {
+  // A Download carries the identity captured at completion. Internal callers
+  // with a path must also pin its version before joining the write queue.
+  const input =
+    typeof source === "string"
+      ? { path: source, identity: lstatSync(source, { bigint: true }) }
+      : source;
   if (!isMcpMode()) {
     await mkdir(dirname(destination), { recursive: true });
-    return typeof source === "string"
-      ? copyFile(source, destination)
-      : writeFile(destination, source);
+    return Buffer.isBuffer(input)
+      ? writeFile(destination, input)
+      : copyDownload(input, destination);
   }
   checkWrite();
   const files = roundFiles();
   const fact =
     request ?? prepare(files, destination, "download", "download_received");
   await save(files, async () => {
-    const result = await writeNew(files, destination, source, fact);
+    const result = Buffer.isBuffer(input)
+      ? await writeNew(files, destination, input, fact)
+      : await withDownloadSource(input, (handle, verify) =>
+          writeNew(
+            files,
+            destination,
+            { handle, verify, size: Number(input.identity.size) },
+            fact,
+          ),
+        ).catch((error) => {
+          // writeNew already records and formats failures after opening.
+          if (error instanceof DownloadChanged) failed(fact, error);
+          throw error;
+        });
     if (fact.target !== "downloads") return;
     checkWrite();
     artifacts.push({

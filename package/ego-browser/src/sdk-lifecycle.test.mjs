@@ -20,7 +20,7 @@ test("disposeEgoSdk releases native callbacks and rejects pending CDP work", () 
       respond: true,
       sendCDPMessage(payload) {
         const request = JSON.parse(payload);
-        if (!this.respond) return;
+        if (!this.respond && request.method === "Target.getTargets") return;
         queueMicrotask(() => this.onCDPMessage(JSON.stringify({
           id: request.id,
           result: { targetInfos: [] },
@@ -36,11 +36,14 @@ test("disposeEgoSdk releases native callbacks and rejects pending CDP work", () 
     }
     ego.respond = false;
     const pending = runtime.browserCdp("Target.getTargets", {}, undefined, 10_000);
-    let downloadPath;
+    let downloadPath, restored = false;
     const downloadWait = downloads.preparePageDownload({
-      async cdp(method, params) {
+      async verifyOwner() { await new Promise(setImmediate); },
+      async cdp(method, params, sessionId, timeoutMs) {
         if (params.downloadPath) downloadPath = params.downloadPath;
-        return {};
+        const response = await runtime.browserCdp(method, params, sessionId, timeoutMs);
+        if (params.behavior === "default") restored = true;
+        return response;
       },
       subscribePageEvents() { return () => {}; },
     }, "target-download", { timeoutMs: 10_000 });
@@ -50,6 +53,7 @@ test("disposeEgoSdk releases native callbacks and rejects pending CDP work", () 
     const waiterMarker = join(downloadPath, "waiters", String(process.pid));
     if (!existsSync(waiterMarker)) throw new Error("download waiter marker was not created");
     await sdk.disposeEgoSdk();
+    if (!restored) throw new Error("disposeEgoSdk did not await the download reset");
     if (ego.onCDPMessage !== undefined || ego.onSendCDPMessageError !== undefined) {
       throw new Error("disposeEgoSdk left native callbacks installed");
     }
@@ -131,6 +135,7 @@ test("the embedded SDK removes owned download files when the process exits witho
     const downloads = await import(${JSON.stringify(downloadsUrl)});
     let listener;
     const interception = downloads.preparePageDownload({
+      async verifyOwner() {},
       async cdp() { return {}; },
       subscribePageEvents(_targetId, next) {
         listener = next;

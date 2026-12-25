@@ -1,4 +1,5 @@
 import { assertDevicePath } from "./file-path.js";
+import { verifyManagedFileInputs } from "../mcp-artifacts.js";
 
 import { resolveElementObjectId } from "../element-resolver.js";
 import { type RefMap } from "../ref-map.js";
@@ -94,7 +95,7 @@ export function normalizeFilePaths(
   path: string | string[],
   methodName: string,
 ): string[] {
-  const files = Array.isArray(path) ? path : [path];
+  const files = Array.isArray(path) ? [...path] : [path];
   for (const file of files) {
     assertDevicePath(
       file,
@@ -113,6 +114,7 @@ export async function setFilesOnBackendNode(
   backendNodeId?: number,
   objectId?: string,
 ): Promise<void> {
+  verifyManagedFileInputs(files);
   await services.cdp(
     "DOM.setFileInputFiles",
     {

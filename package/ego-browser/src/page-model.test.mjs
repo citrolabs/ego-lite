@@ -22,8 +22,10 @@ import { PageLedgerStore } from "../dist/src/page-ledger.js";
 import {
   finalizeRoundStatus,
   flushSink,
+  hardStop,
   resetSink,
 } from "../dist/src/output-sink.js";
+import { buildEgoError } from "../dist/src/ego-errors.js";
 import { refreshRoundStatus } from "../dist/src/round-status.js";
 import {
   captureTaskSpaceUserBoundary,
@@ -7238,6 +7240,53 @@ test("separate handles of one Page share its file chooser wait", async () => {
     assert.equal(prepared[0][2].cancel, false);
   });
 });
+
+for (const mode of ["direct", "after-click", "unobserved"]) {
+  test(`CLI keeps a download takeover as a hard stop without an early unhandled rejection (${mode})`, async () => {
+    resetSink();
+    try {
+      await withFixture(async (fixture) => {
+        const event = Promise.withResolvers();
+        const takeover = () =>
+          event.reject(
+            buildEgoError({ error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" }),
+          );
+        const task = taskForRound(fixture, "round-a", {
+          prepareDownload() {
+            return {
+              async ready() {
+                if (mode === "direct") setImmediate(takeover);
+              },
+              event: event.promise,
+              async dispose() {},
+            };
+          },
+          async cdp(method, params, ...args) {
+            if (
+              method === "Input.dispatchMouseEvent" &&
+              params.type === "mouseReleased"
+            ) {
+              takeover();
+              await new Promise(setImmediate);
+            }
+            return fixture.services.cdp(method, params, ...args);
+          },
+        });
+        const page = await openTestPage(task, "https://example.test/source");
+        const pending = page.waitForEvent("download");
+        if (mode !== "direct") await page.click("#download");
+        if (mode !== "unobserved")
+          await assert.rejects(pending, {
+            error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+          });
+        await new Promise(setImmediate);
+        assert.equal(hardStop()?.code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+      });
+    } finally {
+      resetSink();
+    }
+  });
+}
 
 test("separate handles of one Page share its download wait", async () => {
   await withFixture(async (fixture) => {

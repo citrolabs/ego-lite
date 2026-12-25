@@ -2,6 +2,7 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { inspect } from "node:util";
 
 import { appendPageMethodHint } from "./page-method-hint.js";
 import { isMcpMode } from "./mcp-context.js";
@@ -28,7 +29,10 @@ import { installStaleEgoBrowserGuard } from "./skill-migration.js";
 import { emitUpdateNotice } from "./update-notice.js";
 import { installBackgroundMaintenance } from "./plugins/background.js";
 import { installPageContextGuard } from "./page-context-guard.js";
-import { disposeDownloadArtifacts } from "./driver/downloads.js";
+import {
+  disposeDownloadArtifacts,
+  drainDownloadArtifacts,
+} from "./driver/downloads.js";
 
 type HelperFunction = (...args: unknown[]) => unknown;
 type EgoRuntime = Record<string, unknown> & {
@@ -52,8 +56,11 @@ export { runMain } from "./run.js";
 
 /** Release native callbacks before the host discards an embedded Node context. */
 export async function disposeEgoSdk(target: InstallTarget = globalThis) {
-  disposeDownloadArtifacts();
-  disposeBrowserRuntime(target.ego);
+  try {
+    await drainDownloadArtifacts();
+  } finally {
+    disposeBrowserRuntime(target.ego);
+  }
 }
 
 // Marks an ego runtime whose mutating methods have already been wrapped, so a
@@ -186,7 +193,7 @@ if (isDirectCli()) {
     console.error(error?.stack || error?.message || String(error));
     process.exitCode = 1;
   } finally {
-    disposeDownloadArtifacts();
+    await drainDownloadArtifacts();
   }
 } else {
   installEgoSdk();
@@ -202,17 +209,46 @@ if (isDirectCli()) {
     process.on("uncaughtExceptionMonitor", onFatal);
     process.prependListener("unhandledRejection", onFatal);
     // The host removes its preload handlers before REPL or session input.
-    // A remaining rejection listener would suppress Node's REPL diagnostics.
     process.on("removeListener", function detach(event, listener) {
       if (event !== "unhandledRejection" || listener !== hostRejection) return;
       process.off("removeListener", detach);
       process.off("unhandledRejection", onFatal);
       process.off("uncaughtExceptionMonitor", onFatal);
+      reportDetachedTerminalErrors();
     });
   }
   // Ordinary heredocs may exit without disposeEgoSdk(). Final cleanup is
   // synchronous and idempotent, which `exit` requires.
   process.once("exit", disposeDownloadArtifacts);
+}
+
+// The embedded host treats displayPrompt() as evaluation completion. Use
+// its Node auxiliary callback for detached failures in the interactive REPL
+// only. A timer throwing during an await must not advance queued input.
+function reportDetachedTerminalErrors() {
+  const terminal = process.getBuiltinModule("node:repl");
+  if (
+    !("repl" in terminal) ||
+    !(terminal.repl instanceof terminal.REPLServer) ||
+    terminal.repl.context !== globalThis ||
+    !("addUncaughtExceptionCaptureCallback" in process) ||
+    typeof process.addUncaughtExceptionCaptureCallback !== "function"
+  )
+    return;
+  const server = terminal.repl;
+  process.addUncaughtExceptionCaptureCallback((reason: unknown) => {
+    if (hardStop()) return true;
+    if (
+      "lastError" in server &&
+      "underscoreErrAssigned" in server &&
+      !server.underscoreErrAssigned
+    )
+      Reflect.set(server, "lastError", reason);
+    process.stdout.write(
+      "Uncaught " + inspect(reason, { customInspect: false }) + "\n",
+    );
+    return true;
+  });
 }
 
 function createCliLog() {

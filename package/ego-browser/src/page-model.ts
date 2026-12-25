@@ -2754,7 +2754,10 @@ class Page {
     const timeoutMs = options.timeout ?? 10_000;
     if (event === "download") {
       const waiter = this.#waitForDownload(timeoutMs);
-      if (isMcpMode()) void waiter.catch(() => {});
+      // The download can fail while its caller still awaits the click. Observe
+      // this gap in CLI too. Awaiting the original still throws, and a takeover
+      // still sets the round's hard stop independently of promise handling.
+      void waiter.catch(() => {});
       return waiter;
     }
 

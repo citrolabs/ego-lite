@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   accessSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -176,6 +177,11 @@ async function checkRepl() {
       "-c",
       '/bin/cat | /usr/bin/script -q /dev/null "$@"',
       "ego-repl",
+      // Keep the echo of pasted commands out of the actual evaluation output.
+      "/bin/sh",
+      "-c",
+      'stty -echo && exec "$@"',
+      "ego-tty",
       cli,
       ...args,
     ],
@@ -227,6 +233,22 @@ async function checkRepl() {
         'label+"-"+(n+4)',
         'await Promise.reject(new Error("caught")).catch(error => error.message)',
         "void (await task.finish({keep:[]}))",
+        // A detached failure may refresh the prompt during a different await.
+        // Queue input immediately. A later expression must observe the write.
+        "let proof=0",
+        'void new Promise((_,reject)=>setTimeout(()=>reject(new Error("same")),20)); await new Promise(resolve=>setTimeout(()=>resolve(proof=731),120))',
+        "proof+1000",
+        'void new Promise((_,reject)=>setTimeout(()=>reject(new Error("prior")),50))',
+        "await new Promise(resolve=>setTimeout(()=>resolve(proof=732),160))",
+        "proof+1000",
+        ".cell",
+        'void new Promise((_,reject)=>setTimeout(()=>reject(new Error("cell")),20))',
+        "await new Promise(resolve=>setTimeout(()=>resolve(proof=733),120))",
+        ".end",
+        "proof+1000",
+        'void setTimeout(()=>{throw new Error("timer")},20); await new Promise(resolve=>setTimeout(()=>resolve(proof=734),120))',
+        "proof+1000",
+        "_error.message",
         'throw new Error("repl-error")',
         "label",
         ".exit",
@@ -247,11 +269,19 @@ async function checkRepl() {
     "Uncaught Error: x",
     "Uncaught TypeError: page URL must be a non-empty string",
     "Uncaught Error: repl-await",
+    "Uncaught Error: same",
+    "Uncaught Error: prior",
+    "Uncaught Error: cell",
+    "Uncaught Error: timer",
     "Uncaught Error: repl-error",
   ]);
   assert.match(
     transcript,
     /'value-43'[\s\S]*'value-44'[\s\S]*'value-45'\s+repl> 'caught'/,
+  );
+  assert.match(
+    transcript,
+    /731\s+repl> 1731[\s\S]*732\s+repl> 1732[\s\S]*733\s+repl> 1733[\s\S]*734\s+repl> 1734\s+repl> 'timer'/,
   );
   assert.match(transcript, /Uncaught Error: repl-error\s+repl> 'value'/);
   assert.doesNotMatch(transcript, /\[ego-mcp-v1\]/);
@@ -294,6 +324,17 @@ async function checkMcpDialog() {
     used_bytes: 0,
     used_files: 0,
   };
+  const directory_ids = Object.values(paths).map((path) => {
+    const { dev, ino } = lstatSync(path, { bigint: true });
+    return [String(dev), String(ino)];
+  });
+  const begin = (verification = false) => ({
+    ...generation,
+    ...paths,
+    task,
+    run_id: randomUUID(),
+    ...(verification ? {} : { directory_ids, file_limits }),
+  });
   let round = record("probe").round_id;
   function run(
     code,
@@ -302,19 +343,7 @@ async function checkMcpDialog() {
     checkStderr,
     verification = false,
   ) {
-    const out = call(
-      "begin",
-      {
-        ...generation,
-        ...paths,
-        task,
-        run_id: randomUUID(),
-        file_limits: verification ? undefined : file_limits,
-      },
-      code,
-      checkStderr,
-      0,
-    );
+    const out = call("begin", begin(verification), code, checkStderr, 0);
     const result = record(++round + ".ended");
     assert.equal(result.execution.status, status, JSON.stringify(result.error));
     assert.deepEqual(result.control, control);
@@ -328,6 +357,15 @@ async function checkMcpDialog() {
     task = result.task;
     return out;
   }
+  const stale = { ...begin(), directory_ids: [] };
+  call("begin", stale, 'throw Error("should not run")', (stderr) =>
+    assert.match(stderr, /managed directories could not be verified/),
+  );
+  const refused = record(++round + ".ended");
+  assert.equal(refused.run_id, stale.run_id);
+  assert.equal(refused.execution.entered, false);
+  assert.equal(refused.error.code, "EGO_MCP_FILE_UNAVAILABLE");
+
   const verifyReturn = (ms) =>
     run(
       `void (await globalThis.__egoMcp.verifyTask(${ms}))`,
@@ -345,12 +383,7 @@ async function checkMcpDialog() {
     ),
     /string string/,
   );
-  call(
-    "begin",
-    { ...generation, ...paths, task, run_id: randomUUID(), file_limits },
-    'await page.locator("button")',
-    checkLocatorHint,
-  );
+  call("begin", begin(), 'await page.locator("button")', checkLocatorHint);
   const failed = record(++round + ".ended");
   assert.equal(failed.execution.status, "failed");
   assert.equal(failed.error.message, "page.locator is not a function");

@@ -46,6 +46,10 @@ async function embedded(scenario, modules, option) {
     download_dir: dir("download"),
     screenshot_dir: dir("screenshots"),
   };
+  const directory_ids = Object.values(paths).map((path) => {
+    const { dev, ino } = fs.lstatSync(path, { bigint: true });
+    return [String(dev), String(ino)];
+  });
   const control_dir = dir("control");
   const read = (name) =>
     JSON.parse(fs.readFileSync(join(control_dir, name + ".json"), "utf8"));
@@ -202,6 +206,7 @@ async function embedded(scenario, modules, option) {
         ...paths,
         task,
         run_id: "r_" + current,
+        directory_ids,
         file_limits: {
           max_artifacts: 128,
           max_file_bytes: 1024 ** 3,
@@ -257,7 +262,7 @@ async function embedded(scenario, modules, option) {
       "round_deadline",
       "managed_file_limits",
       "managed_file_paths",
-      "managed_files_v2",
+      "managed_files_v3",
       "control_wait",
     ]);
     assert.equal(init.out + probe.out, "");
@@ -268,6 +273,7 @@ async function embedded(scenario, modules, option) {
         verify: (waitMs = 0) =>
           run(() => globalThis.__egoMcp.verifyTask(waitMs), {
             file_limits: undefined,
+            directory_ids: undefined,
           }),
         fs,
         join,
@@ -294,8 +300,12 @@ async function embedded(scenario, modules, option) {
 test("round cancellation before begin blocks user code and does not poison later runs", () =>
   check(async ({ assert, fs, join, run, control_dir, calls }) => {
     fs.writeFileSync(join(control_dir, "3.cancel"), "");
-    const early = await run(() => createTaskSpace("test"));
+    const early = await run(() => assert.fail("cancelled script ran"));
     assert.equal(early.error.code, "EGO_MCP_CANCELLED");
+    assert.equal(early.execution.entered, false);
+    assert.match(early.error.message, /script did not start/);
+    assert.equal(early.run_id, "r_3");
+    assert.equal(fs.existsSync(join(control_dir, "3.entered.json")), false);
     assert.equal(early.execution.status, "failed");
     assert.equal(early.task, null);
     assert.equal(calls.length, 0);
@@ -315,6 +325,7 @@ test("round cancellation aborts SDK waits, preserves the task and releases the n
       await task.page("p1").keyboard.press("Enter");
     });
     assert.equal(cancelled.error.code, "EGO_MCP_CANCELLED");
+    assert.equal(cancelled.execution.entered, true);
     assert.equal(cancelled.execution.status, "failed");
     assert.deepEqual(cancelled.task, created.task);
     assert.deepEqual(input, []);
@@ -451,6 +462,30 @@ test("host cancellation still waits for a command that timed out locally", () =>
     assert.deepEqual(interrupted.artifacts, []);
   }));
 
+test("a failed directory preflight does not enter JS or change the bound task", () =>
+  check(async ({ assert, run, calls }) => {
+    const initial = await run(() => createTaskSpace("original"));
+    const before = calls.length;
+    for (const directory_ids of [
+      undefined,
+      [
+        ["0", "0"],
+        ["0", "0"],
+        ["0", "0"],
+      ],
+    ]) {
+      const refused = await run(() => assert.fail("script ran"), {
+        directory_ids,
+      });
+      assert.equal(refused.error.code, "EGO_MCP_FILE_UNAVAILABLE");
+      assert.equal(refused.execution.entered, false);
+      assert.equal(refused.run_id, "r_" + refused.round_id);
+      assert.equal(refused.task, null);
+      assert.equal(calls.length, before);
+    }
+    assert.equal((await run(() => useTaskSpace())).task.id, initial.task.id);
+  }));
+
 test("invalid and expired round deadlines never reach user statements", () =>
   check(async ({ assert, run, calls }) => {
     for (const deadline_ms of [
@@ -469,6 +504,9 @@ test("invalid and expired round deadlines never reach user statements", () =>
       deadline_ms: Date.now() - 1,
     });
     assert.equal(expired.error.code, "EGO_MCP_TIMEOUT");
+    assert.equal(expired.execution.entered, false);
+    assert.match(expired.error.message, /script did not start/);
+    assert.equal(expired.run_id, "r_" + expired.round_id);
     assert.equal(expired.execution.status, "failed");
     assert.equal(expired.task, null);
     assert.deepEqual(calls, []);
@@ -2378,9 +2416,10 @@ for (const fault of ["stat", "unlink"]) {
   test(`managed saves stop before another POST when temporary file ${fault} fails`, () =>
     check(async ({ assert, run, fs, paths, join, calls }, fault) => {
       const { syncBuiltinESMExports } = await import("node:module");
-      const { open, unlink } = fs.promises;
+      const { open } = fs.promises;
+      const { unlinkSync } = fs.default;
       const published = fault === "unlink";
-      const fail = async () => {
+      const fail = () => {
         throw Object.assign(new Error("I/O failure"), { code: "EIO" });
       };
       const file = join(paths.download_dir, "first");
@@ -2402,7 +2441,7 @@ for (const fault of ["stat", "unlink"]) {
       const result = await run(
         async () => {
           page = (await createTaskSpace("test")).page("p1");
-          if (published) fs.promises.unlink = fail;
+          if (published) fs.default.unlinkSync = fail;
           else
             fs.promises.open = async (...args) => {
               const handle = await open(...args);
@@ -2416,7 +2455,8 @@ for (const fault of ["stat", "unlink"]) {
               saved: published,
             });
           } finally {
-            Object.assign(fs.promises, { open, unlink });
+            fs.promises.open = open;
+            fs.default.unlinkSync = unlinkSync;
             syncBuiltinESMExports();
           }
           await assert.rejects(post("second"), {
@@ -3125,6 +3165,7 @@ test("downloads register saved bytes, discard temporary files and isolate same-p
     const calls = [];
     let listener;
     const services = {
+      async verifyOwner() {},
       async browserContextId() {
         return "context-a";
       },
@@ -3223,6 +3264,63 @@ test("downloads register saved bytes, discard temporary files and isolate same-p
     assert.equal(fs.readFileSync(file, "utf8"), "PDF");
   }));
 
+test("an expired ownership read cannot claim the file or freeze a verified reset", () =>
+  check(async ({ assert, run, calls, notify, fs, join, modules }) => {
+    const { downloadDirectory } = await import(modules + "driver/downloads.js");
+    const path = join(downloadDirectory(), "delayed");
+    let page;
+    const first = await run(async () => {
+      page = (await createTaskSpace("test")).page("p1");
+      const list = ego.listTaskSpaces;
+      const release = Promise.withResolvers();
+      const send = ego.sendCDPMessage;
+      ego.sendCDPMessage = function (payload) {
+        send.call(this, payload);
+        const { method, params, sessionId } = JSON.parse(payload);
+        if (
+          method !== "Page.setDownloadBehavior" ||
+          params.behavior !== "allowAndName"
+        )
+          return;
+        ego.listTaskSpaces = async () => {
+          ego.listTaskSpaces = list;
+          const response = list.call(ego);
+          await release.promise;
+          return response;
+        };
+        fs.writeFileSync(path, "unclaimed");
+        notify(
+          "Page.downloadWillBegin",
+          {
+            guid: "delayed",
+            suggestedFilename: "test.txt",
+            url: "https://example.test/file",
+          },
+          sessionId,
+        );
+      };
+      try {
+        await assert.rejects(
+          page.waitForEvent("download", { timeout: 100 }),
+          /verifying ownership/,
+        );
+      } finally {
+        release.resolve();
+        ego.listTaskSpaces = list;
+        ego.sendCDPMessage = send;
+      }
+    });
+    assert.equal(first.execution.status, "completed", first.error?.message);
+    assert.deepEqual(
+      calls
+        .filter(([method]) => method === "Page.setDownloadBehavior")
+        .map(([, params]) => params.behavior),
+      ["allowAndName", "default"],
+    );
+    assert.equal(fs.readFileSync(path, "utf8"), "unclaimed");
+    assert.equal((await run(() => page.info())).execution.status, "completed");
+  }));
+
 test("different Profiles restore download behavior independently across Runtimes", () =>
   check(async ({ assert, run, modules }) => {
     const same = await import(modules + "driver/downloads.js");
@@ -3231,6 +3329,7 @@ test("different Profiles restore download behavior independently across Runtimes
     const waiter = (driver, id, context) =>
       driver.preparePageDownload(
         {
+          async verifyOwner() {},
           async browserContextId() {
             return context;
           },
@@ -3607,6 +3706,7 @@ for (const mode of [
   "copy",
   "screenshot",
   "private-handoff",
+  "private-error",
   "io-error",
   "timeout",
 ]) {
@@ -3645,12 +3745,13 @@ for (const mode of [
             async () => {
               onAmbientCleanup(() => cleaning.resolve());
               console.log("private");
-              if (mode === "private-handoff") {
+              if (mode === "private-handoff" || mode === "private-error") {
                 const task = await createTaskSpace("test");
                 void reserveScreenshot("p1", undefined).record(
                   Buffer.from("pending"),
                 );
                 await started.promise;
+                if (mode === "private-error") throw new Error("sibling failed");
                 await task.handOff();
               } else if (mode === "screenshot") {
                 const page = (await createTaskSpace("test")).page("p1");
@@ -3686,8 +3787,10 @@ for (const mode of [
           const result = await first;
           assert.equal(attempts, 1);
           assert.deepEqual(result.artifacts, []);
-          if (mode === "private-handoff") {
-            assert.equal(result.control?.kind, "handed_off");
+          if (mode === "private-handoff" || mode === "private-error") {
+            if (mode === "private-error")
+              assert.equal(result.error.message, "sibling failed");
+            else assert.equal(result.control?.kind, "handed_off");
             assert.deepEqual(result.file_saves, []);
             assert.deepEqual(fs.readdirSync(paths.screenshot_dir), []);
             return;

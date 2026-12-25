@@ -100,7 +100,7 @@ const capabilities = [
   "round_deadline",
   "managed_file_limits",
   "managed_file_paths",
-  "managed_files_v2",
+  "managed_files_v3",
   "control_wait",
 ];
 let session: Init | undefined;
@@ -236,9 +236,12 @@ function watchCancellation(round: Round): void {
     }
     const reason = Object.assign(
       new Error(
-        cancelled
-          ? "This round was cancelled. Earlier actions may have taken effect."
-          : "The round time budget ran out. Earlier actions may have taken effect. Check the page before continuing.",
+        (cancelled
+          ? "This round was cancelled."
+          : "The round time budget ran out.") +
+          (round.phase !== "entered" && !round.verification
+            ? " The script did not start."
+            : " Earlier actions may have taken effect. Check the page before continuing."),
       ),
       { code: cancelled ? "EGO_MCP_CANCELLED" : "EGO_MCP_TIMEOUT" },
     );
@@ -303,37 +306,54 @@ const control = Object.freeze({
         "MCP deadline_ms must be a positive Unix millisecond timestamp.",
       );
     round.deadline = input.deadline_ms;
-    const files = {
-      upload_dir: requireDirectory(input.upload_dir),
-      download_dir: requireDirectory(input.download_dir),
-      screenshot_dir: requireDirectory(input.screenshot_dir),
-      file_limits: input.file_limits && { ...input.file_limits },
-      run_id: input.run_id,
-    };
-    if (
-      new Set([
-        files.upload_dir,
-        files.download_dir,
-        files.screenshot_dir,
-        session.control_dir,
-      ]).size !== 4
-    )
-      throw new Error("MCP directories must be distinct.");
+    round.run_id = input.run_id;
+    // Only a fixed host probe omits the file budget and never writes files.
+    round.verification = input.task !== null && input.file_limits === undefined;
+    try {
+      if (!round.verification && !input.directory_ids)
+        throw new Error("Missing managed directory identities.");
+      const files = {
+        upload_dir: requireDirectory(input.upload_dir),
+        download_dir: requireDirectory(input.download_dir),
+        screenshot_dir: requireDirectory(input.screenshot_dir),
+        directory_ids: input.directory_ids,
+        file_limits: input.file_limits && { ...input.file_limits },
+        run_id: input.run_id,
+      };
+      if (
+        new Set([
+          files.upload_dir,
+          files.download_dir,
+          files.screenshot_dir,
+          session.control_dir,
+        ]).size !== 4
+      )
+        throw new Error("MCP directories must be distinct.");
+      resetRoundFiles(files);
+    } catch (cause) {
+      // A path can change after the server's preflight. Confirm this specific
+      // refusal before entry without treating arbitrary missing records as safe.
+      throw Object.assign(
+        new Error(
+          "The managed directories could not be verified. Check storage before continuing.",
+          { cause },
+        ),
+        { code: "EGO_MCP_FILE_UNAVAILABLE" },
+      );
+    }
     beginTaskRound(input.task);
-    resetRoundFiles(files);
     resetHints();
     resetPluginMaintenanceRequest();
     installBackgroundMaintenance(globalThis.ego);
     round.abort = new AbortController();
+    watchCancellation(round);
+    // A pre-existing stop can throw synchronously. Only acknowledge entry
+    // after that check, immediately before handing off to user statements.
     publish(round.id + ".entered", round, {
       phase: "entered",
       run_id: input.run_id,
     });
     round.phase = "entered";
-    // Only a host probe omits the file budget and starts with an existing task.
-    round.verification = input.task !== null && input.file_limits === undefined;
-    round.run_id = input.run_id;
-    watchCancellation(round);
   },
   async verifyTask(waitMs: number): Promise<void> {
     if (
@@ -461,11 +481,10 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
         ? "failed"
         : "completed";
   const notices = stop || thrown ? [] : roundNotices();
-  if (stop) {
-    if (clean) await discardPrivateCaptures(deadline);
-    if (!isCurrentRound()) return;
-    discardMcpStreams(OUTPUT_MARKER);
-  }
+  const published = stop ? [] : roundArtifacts();
+  if (clean) await discardPrivateCaptures(deadline, published);
+  if (!isCurrentRound()) return;
+  if (stop) discardMcpStreams(OUTPUT_MARKER);
   flushSink(process.stdout, !!thrown || handedOff, process.stderr);
   publish(round.id + ".ended", round, {
     phase: "ended",
@@ -480,7 +499,7 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
           title: p.title && summaryText(p.title, 128),
         })),
     notices: notices.slice(0, 8).map((note) => summaryText(note, 512)),
-    artifacts: stop ? [] : roundArtifacts(),
+    artifacts: published,
     file_saves: stop ? [] : roundFileSaves(),
     error: handedOff
       ? null

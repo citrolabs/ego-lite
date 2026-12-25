@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import fs, { mkdtempSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   access,
   mkdir,
@@ -21,8 +22,12 @@ import { tmpdir } from "node:os";
 const stateDir = mkdtempSync(join(tmpdir(), "ego-download-state-"));
 process.env.EGO_BROWSER_STATE_DIR = stateDir;
 
-const { disposeDownloadArtifacts, downloadDirectory, preparePageDownload } =
-  await import("../../dist/src/driver/downloads.js");
+const {
+  disposeDownloadArtifacts,
+  downloadDirectory,
+  drainDownloadArtifacts,
+  preparePageDownload,
+} = await import("../../dist/src/driver/downloads.js");
 
 const sharedDirectory = join(stateDir, "downloads");
 const waiterMarker = (pid) => join(sharedDirectory, "waiters", String(pid));
@@ -31,6 +36,7 @@ function recordingServices(calls = [], listeners = new Map()) {
   return {
     calls,
     listeners,
+    async verifyOwner() {},
     async cdp(method, params, sessionId) {
       calls.push({ method, params, sessionId });
       return {};
@@ -135,7 +141,10 @@ test("a download observed after takeover is never exposed or deleted", async () 
 test("a late ownership check cannot claim a file after disposal", async () => {
   const services = recordingServices();
   const gate = Promise.withResolvers();
-  services.verifyOwner = () => gate.promise;
+  services.verifyOwner = async () => {
+    services.verifyOwner = async () => {};
+    await gate.promise;
+  };
   const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
   await waiter.ready("session-A");
   const path = join(sharedDirectory, "late-guid");
@@ -146,6 +155,112 @@ test("a late ownership check cannot claim a file after disposal", async () => {
   await assert.rejects(waiter.event, /disposed/);
   disposeDownloadArtifacts();
   assert.equal(await readFile(path, "utf8"), "unattributed");
+  assert.equal(behaviorCalls(services.calls).at(-1).behavior, "default");
+});
+
+test("a takeover after the event but before completion protects the original", async () => {
+  const services = recordingServices();
+  const waiter = preparePageDownload(services, "A", { timeoutMs: 1000 });
+  await waiter.ready("session-A");
+  beginDownload(services, "A", "taken-in-flight", "personal.txt");
+  const download = await waiter.event;
+  services.verifyOwner = async () => {
+    throw new Error("User took control");
+  };
+  const path = join(sharedDirectory, "taken-in-flight");
+  await writeFile(path, "private");
+  completeDownload(services, "A", "taken-in-flight");
+  await assert.rejects(download.path(), /ownership/);
+  await assert.rejects(download.saveAs(path + ".copy"), /ownership/);
+  await download.delete();
+  disposeDownloadArtifacts();
+  assert.equal(await readFile(path, "utf8"), "private");
+  assert.deepEqual(
+    behaviorCalls(services.calls).map((call) => call.behavior),
+    ["allowAndName"],
+  );
+});
+
+test("download redirection requires an explicit ownership verifier", () => {
+  const services = recordingServices();
+  delete services.verifyOwner;
+  assert.throws(
+    () => preparePageDownload(services, "A", { timeoutMs: 5 }),
+    /ownership verification/,
+  );
+  assert.deepEqual(services.calls, []);
+});
+
+for (const mode of ["agent", "takeover", "new-waiter"]) {
+  test(`a timed-out ownership read cannot claim a file or reset another wait (${mode})`, async () => {
+    const services = recordingServices();
+    const firstRead = Promise.withResolvers();
+    const restoring = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let checks = 0;
+    services.verifyOwner = async () => {
+      if (++checks === 1) return firstRead.promise;
+      restoring.resolve();
+      await release.promise;
+      if (mode === "takeover") throw new Error("User took control");
+    };
+    const waiter = preparePageDownload(services, "A", { timeoutMs: 15 });
+    await waiter.ready("session-A");
+    const name = "delayed-" + mode;
+    const path = join(sharedDirectory, name);
+    beginDownload(services, "A", name, "pending.txt");
+    await writeFile(path, "unclaimed");
+    await restoring.promise;
+    await access(waiterMarker(process.pid));
+    let newer;
+    if (mode === "new-waiter") {
+      newer = preparePageDownload(services, "B", { timeoutMs: 1000 });
+      await newer.ready("session-B");
+    }
+    release.resolve();
+    await assert.rejects(
+      waiter.event,
+      /timed out.*verifying ownership.*Do not repeat/,
+    );
+    firstRead.resolve();
+    await new Promise(setImmediate);
+    const resets = () =>
+      behaviorCalls(services.calls)
+        .filter(({ behavior }) => behavior === "default")
+        .map(({ sessionId }) => sessionId);
+    assert.deepEqual(resets(), mode === "agent" ? ["session-A"] : []);
+    if (newer) {
+      await access(waiterMarker(process.pid));
+      await newer.dispose();
+      assert.deepEqual(resets(), ["session-B"]);
+    }
+    await assert.rejects(access(waiterMarker(process.pid)));
+    disposeDownloadArtifacts();
+    assert.equal(await readFile(path, "utf8"), "unclaimed");
+  });
+}
+
+test("an owner read that exceeds the ambient cleanup deadline cannot send a late reset", async () => {
+  const { runWithAbortSignal, runAmbientCleanups } =
+    await import("../../dist/src/plugin-hooks.js");
+  const services = recordingServices();
+  const gate = Promise.withResolvers();
+  services.verifyOwner = () => gate.promise;
+  const controller = new AbortController();
+  const waiter = runWithAbortSignal(controller.signal, () =>
+    preparePageDownload(services, "A", { timeoutMs: 1000 }),
+  );
+  await waiter.ready("session-A");
+  beginDownload(services, "A", "slow-owner", "pending.txt");
+  controller.abort();
+  await runAmbientCleanups(controller.signal, 25);
+  await assert.rejects(waiter.event, /cancelled/);
+  gate.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(behaviorCalls(services.calls), [
+    { behavior: "allowAndName", sessionId: "session-A" },
+  ]);
+  await assert.rejects(access(waiterMarker(process.pid)));
 });
 
 test("ownership verification uses a snapshot of the matching event", async () => {
@@ -538,6 +653,45 @@ test("a download wait times out and restores the Page default", async () => {
   disposeDownloadArtifacts();
 });
 
+for (const owner of ["agent", "user"]) {
+  test(`SDK shutdown joins an ongoing reset and checks the last waiter (${owner})`, async () => {
+    const services = recordingServices();
+    const checking = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const first = preparePageDownload(
+      {
+        ...services,
+        async verifyOwner() {
+          checking.resolve();
+          await reply.promise;
+          if (owner === "user") throw new Error("User took control");
+        },
+      },
+      "ending",
+      { timeoutMs: 5 },
+    );
+    const other = preparePageDownload(services, "other", { timeoutMs: 1000 });
+    await first.ready("session-ending");
+    await other.ready("session-other");
+    await checking.promise;
+    const done = drainDownloadArtifacts();
+    assert.equal(drainDownloadArtifacts(), done);
+    await assert.rejects(other.event, /disposed/);
+    await access(waiterMarker(process.pid));
+    assert.equal(behaviorCalls(services.calls).length, 2);
+    reply.resolve();
+    await done;
+    await assert.rejects(first.event, /timed out/);
+    await assert.rejects(access(waiterMarker(process.pid)));
+    assert.deepEqual(
+      behaviorCalls(services.calls).slice(2),
+      owner === "agent"
+        ? [{ behavior: "default", sessionId: "session-ending" }]
+        : [],
+    );
+  });
+}
+
 test("the target stays reserved until its Page behavior is restored", async () => {
   let restoreDefault;
   let markRestoreStarted;
@@ -753,6 +907,117 @@ async function completedDownload(guid) {
   return download;
 }
 
+for (const mode of ["cli", "mcp"]) {
+  for (const phase of [
+    "open",
+    "rename-during-copy",
+    "edit-during-copy",
+    ...(mode === "mcp" ? ["queued"] : []),
+  ]) {
+    test(`${mode} refuses a changed source during saveAs (${phase})`, async (t) => {
+      const artifacts = await import("../../dist/src/mcp-artifacts.js");
+      const context = await import("../../dist/src/mcp-context.js");
+      const download = await completedDownload("save-" + mode + "-" + phase);
+      const source = await download.path();
+      const root = mkdtempSync(join(stateDir, "save-"));
+      const dir = (name) => fs.mkdirSync(join(root, name), { recursive: true });
+      const out = dir("downloads");
+      const target = join(out, "saved.txt");
+      if (mode === "cli") fs.writeFileSync(target, "previous");
+      else {
+        context.setMcpMode(true);
+        context.enterMcpRound(1);
+        artifacts.resetRoundFiles({
+          run_id: "r_test",
+          download_dir: out,
+          upload_dir: dir("uploads"),
+          screenshot_dir: dir("captures"),
+          file_limits: {
+            max_artifacts: 4,
+            max_file_bytes: 128,
+            max_space_bytes: 1024,
+            max_space_files: 10,
+            used_files: 0,
+            used_bytes: 0,
+          },
+        });
+      }
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+        artifacts.resetRoundFiles();
+        context.leaveMcpRound();
+        context.setMcpMode(false);
+        disposeDownloadArtifacts();
+      });
+      const change = () => {
+        if (phase !== "edit-during-copy")
+          fs.renameSync(source, source + ".original");
+        fs.writeFileSync(source, "personal");
+        if (phase === "edit-during-copy") fs.utimesSync(source, 1, 1);
+      };
+      const open = fs.promises.open;
+      t.mock.method(fs.promises, "open", async (name, ...args) => {
+        if (phase === "open" && name === source) change();
+        const handle = await open(name, ...args);
+        if (
+          phase.endsWith("-during-copy") &&
+          String(args[0]).startsWith("wx")
+        ) {
+          const write = handle.writeFile.bind(handle);
+          handle.writeFile = async (chunk) => {
+            await write(chunk);
+            change();
+          };
+        }
+        return handle;
+      });
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const link = fs.promises.link;
+      if (phase === "queued")
+        t.mock.method(fs.promises, "link", async (...args) => {
+          started.resolve();
+          await release.promise;
+          return link(...args);
+        });
+      syncBuiltinESMExports();
+      let other;
+      if (phase === "queued") {
+        other = artifacts.saveDownload(
+          join(out, "first"),
+          Buffer.from("earlier"),
+        );
+        await started.promise;
+      }
+      const saving = download.saveAs(target);
+      if (phase === "queued") {
+        await new Promise(setImmediate);
+        change();
+        release.resolve();
+        await other;
+      }
+      await assert.rejects(saving, /changed/);
+      if (mode === "cli")
+        assert.equal(fs.readFileSync(target, "utf8"), "previous");
+      else {
+        assert.equal(fs.existsSync(target), false);
+        const fact = artifacts.roundFileSaves().at(-1);
+        assert.equal(fact.saved, false);
+        assert.equal(fact.sha256, undefined);
+        assert.equal(
+          artifacts.roundArtifacts().length,
+          phase === "queued" ? 1 : 0,
+        );
+      }
+      assert.ok(!fs.readdirSync(out).some((name) => name.startsWith(".tmp-")));
+      await download.delete();
+      disposeDownloadArtifacts();
+      assert.equal(fs.readFileSync(source, "utf8"), "personal");
+    });
+  }
+}
+
 test("a replaced temporary file is never returned, saved or deleted", async () => {
   for (const cleanup of ["explicit", "disposal"]) {
     const download = await completedDownload("replaced-" + cleanup);
@@ -768,6 +1033,47 @@ test("a replaced temporary file is never returned, saved or deleted", async () =
     assert.equal(await readFile(path + ".moved", "utf8"), "original");
   }
 });
+
+test(
+  "CLI saveAs preserves copyFile permissions and symlink and hard link semantics",
+  { skip: process.platform === "win32" },
+  async () => {
+    const root = mkdtempSync(join(stateDir, "overwrite-"));
+    const download = await completedDownload("copy-target");
+    const source = await download.path();
+    const file = join(root, "existing");
+    const alias = join(root, "alias");
+    const hard = join(root, "hard");
+    const missing = join(root, "missing");
+    const dangling = join(root, "dangling");
+    const locked = join(root, "readonly");
+    fs.writeFileSync(file, "before", { mode: 0o600 });
+    fs.linkSync(file, hard);
+    fs.symlinkSync(file, alias);
+    fs.symlinkSync(missing, dangling);
+    fs.writeFileSync(locked, "keep", { mode: 0o400 });
+    const inode = fs.statSync(file).ino;
+    await download.saveAs(alias);
+    assert.equal(fs.lstatSync(alias).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(hard, "utf8"), "original");
+    assert.equal(fs.statSync(file).ino, inode);
+    assert.equal(
+      fs.statSync(file).mode & 0o777,
+      fs.statSync(source).mode & 0o777,
+    );
+    await download.saveAs(dangling);
+    assert.equal(fs.lstatSync(dangling).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(missing, "utf8"), "original");
+    if (process.getuid() !== 0) {
+      await assert.rejects(download.saveAs(locked), { code: "EACCES" });
+      assert.equal(fs.readFileSync(locked, "utf8"), "keep");
+    }
+    assert.ok(
+      !fs.readdirSync(sharedDirectory).some((name) => name.startsWith(".tmp-")),
+    );
+    await download.delete();
+  },
+);
 
 test("an expired handle cannot act on another download using the same name", async () => {
   const old = await completedDownload("reused-name");
@@ -857,6 +1163,7 @@ test("a download waiter disposed inside a cancelled plugin still restores the be
   const services = {
     calls,
     listeners,
+    async verifyOwner() {},
     // Like rawCdp(): a cancelled plugin's commands are refused.
     async cdp(method, params, sessionId) {
       if (ambientAbortSignal()?.aborted) throw ambientAbortSignal().reason;

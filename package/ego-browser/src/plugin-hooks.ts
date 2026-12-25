@@ -153,7 +153,7 @@ export function abortableWait<T>(promise: Promise<T>): Promise<T> {
   });
 }
 
-type AbortCleanup = (reason?: Error) => unknown;
+type AbortCleanup = (reason?: Error, deadline?: number) => unknown;
 const abortCleanups = new WeakMap<AbortSignal, Set<AbortCleanup>>();
 const cleanedUp = new WeakSet<AbortSignal>();
 
@@ -193,12 +193,13 @@ export async function runAmbientCleanups(
   const cleanups = abortCleanups.get(signal);
   if (!cleanups) return true;
   abortCleanups.delete(signal);
+  const deadline = Date.now() + timeoutMs;
   const results = await runWithoutAbortSignal(() =>
     Promise.allSettled(
       [...cleanups].map((cleanup) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         return Promise.race([
-          Promise.resolve().then(() => cleanup(reason)),
+          Promise.resolve().then(() => cleanup(reason, deadline)),
           new Promise((_, reject) => {
             timer = setTimeout(
               () => reject(new Error("SDK cleanup timed out")),

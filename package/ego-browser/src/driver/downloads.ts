@@ -14,7 +14,13 @@ import { createHash, randomBytes } from "node:crypto";
 import { runtimeInstanceId } from "../page-ledger.js";
 import { saveDownload } from "../mcp-artifacts.js";
 import {
+  DownloadChanged,
+  sameFileVersion,
+  type DownloadSource,
+} from "../download-source.js";
+import {
   isMcpMode,
+  isStaleRound,
   markMcpCleanupFailure,
   mcpUserInControl,
 } from "../mcp-context.js";
@@ -23,7 +29,7 @@ import { onAmbientCleanup, runWithoutAbortSignal } from "../plugin-hooks.js";
 
 type DownloadServices = {
   browserContextId?(): Promise<string>;
-  verifyOwner?(): Promise<void>;
+  verifyOwner(): Promise<void>;
   cdp(
     method: string,
     params?: Record<string, unknown>,
@@ -68,28 +74,24 @@ const WAITERS_DIRECTORY = "waiters";
 const STALE_WAITER_MS = 60 * 60 * 1_000;
 const WAITER_REFRESH_MS = 10 * 60 * 1_000;
 const FILE_POLL_INTERVAL_MS = 50;
+const RESTORE_BUDGET_MS = 1_000;
 
 let sharedDirectory: string | undefined;
 let waiterRefreshTimer: ReturnType<typeof setInterval> | undefined;
 // A GUID reserves a name. Only a completed regular file can be read or removed.
 const downloads = new Map<string, DownloadFile>();
 const armedInterceptions = new Map<string, Set<symbol>>();
-const activeInterceptions = new Set<() => void>();
+// Keep both waiting and settling interceptions visible until their final
+// ownership check and any reset have completed.
+const activeInterceptions = new Map<DownloadInterception, () => void>();
+let draining: Promise<void> | undefined;
 const activeDownloadTargets = new Set<string>();
 
-function isOriginal(file: DownloadFile): boolean {
+function isOriginal(file: DownloadFile): file is DownloadSource {
   const { path, identity } = file;
   if (!identity || downloads.get(path) !== file) return false;
   const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  return (
-    current !== undefined &&
-    current.isFile() &&
-    current.dev === identity.dev &&
-    current.ino === identity.ino &&
-    current.birthtimeNs === identity.birthtimeNs &&
-    current.size === identity.size &&
-    current.mtimeNs === identity.mtimeNs
-  );
+  return sameFileVersion(current, identity);
 }
 
 function releaseDownload(file: DownloadFile): void {
@@ -120,6 +122,9 @@ export function preparePageDownload(
   targetId: string,
   { timeoutMs }: { timeoutMs: number },
 ): DownloadInterception {
+  if (draining) throw new Error("The SDK is shutting down.");
+  if (typeof services.verifyOwner !== "function")
+    throw new Error("Download interception requires ownership verification.");
   if (activeDownloadTargets.has(targetId)) {
     throw new Error(`${targetId} is already waiting for a download`);
   }
@@ -129,7 +134,9 @@ export function preparePageDownload(
   const configuredSessions = new Set<string>();
   let guid: string | undefined;
   let file: DownloadFile | undefined;
-  let ownershipUnverified = false;
+  let ownershipDenied = false;
+  const waitBy = Date.now() + timeoutMs;
+  let cleanupBy = Infinity;
   let canceledBeforeClaim = false;
   let disposed = false;
   let settled = false;
@@ -146,21 +153,45 @@ export function preparePageDownload(
     resolveCompletion = resolve;
   });
 
-  // Decide synchronously whether this waiter was the last one, and send the
-  // reset in the same tick, so a `ready()` that follows in this process always
-  // sends its setting after the reset.
-  // Runs outside a cancelled site plugin's context: the restore is
-  // housekeeping for every task space, and its bookkeeping is cleared here,
-  // so a rejected reset could not be retried later.
+  // A slow event check can outlive the wait. A fresh ownership read can
+  // authorize cleanup only, never a late claim. Keep the marker until that
+  // read finishes so a newer waiter always participates in the last-waiter
+  // decision. One budget covers the read, reset and any cross-process repair.
+  const canRestore = () =>
+    !ownershipDenied &&
+    !mcpUserInControl() &&
+    !isStaleRound() &&
+    Date.now() < cleanupBy;
+  const verifyRestoreOwner = async () => {
+    if (!canRestore()) return false;
+    let timer: ReturnType<typeof setTimeout>;
+    try {
+      return await Promise.race([
+        services.verifyOwner().then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), cleanupBy - Date.now());
+        }),
+      ]);
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   const restoreBehavior = () => runWithoutAbortSignal(restoreBehaviorNow);
   const restoreBehaviorNow = async () => {
+    if (scope === undefined || !configuredSessions.size) return;
+    cleanupBy = Math.min(cleanupBy, Date.now() + RESTORE_BUDGET_MS);
     const sessions = [...configuredSessions];
     configuredSessions.clear();
-    if (scope === undefined || !releaseSharedBehavior(scope, token)) return;
-    if (ownershipUnverified || mcpUserInControl()) {
+    const verified = await verifyRestoreOwner();
+    if (!verified || !canRestore()) ownershipDenied = true;
+    // Decide and send in the same turn as the last marker check.
+    if (!releaseSharedBehavior(scope, token)) return;
+    if (!canRestore()) {
       // The last waiter cannot reset a shared setting through a user-owned
       // page. Record the unconfirmed cleanup without issuing another command.
-      if (sessions.length) markMcpCleanupFailure();
+      markMcpCleanupFailure();
       return;
     }
     const restored = await Promise.all(
@@ -170,7 +201,7 @@ export function preparePageDownload(
             "Page.setDownloadBehavior",
             { behavior: "default" },
             sessionId,
-            1_000,
+            Math.max(1, cleanupBy - Date.now()),
           )
           .then(
             () => sessionId,
@@ -192,12 +223,17 @@ export function preparePageDownload(
     ) {
       return;
     }
+    if (!(await verifyRestoreOwner()) || !canRestore()) {
+      markMcpCleanupFailure();
+      return;
+    }
+    if (armedInterceptions.has(scope) || !hasOtherLiveWaiter(scope)) return;
     await services
       .cdp(
         "Page.setDownloadBehavior",
         { behavior: "allowAndName", downloadPath: downloadDirectory() },
         session,
-        1_000,
+        Math.max(1, cleanupBy - Date.now()),
       )
       .catch(markMcpCleanupFailure);
   };
@@ -205,16 +241,29 @@ export function preparePageDownload(
   // dispose() awaits it, so a caller that disposes knows the Page is free and
   // the download behavior restored once its call returns.
   let teardown: Promise<void> | undefined;
-  const finish = (result: DownloadCompletion): Promise<void> => {
+  const finish = (
+    result: DownloadCompletion,
+    identity?: BigIntStats,
+  ): Promise<void> => {
     if (settled) return teardown ?? Promise.resolve();
     settled = true;
     clearTimeout(timer);
     if (filePollTimer) clearTimeout(filePollTimer);
     unsubscribe();
-    activeInterceptions.delete(disposeSynchronously);
     teardown = (async () => {
       await restoreBehavior();
       activeDownloadTargets.delete(targetId);
+      if (identity) {
+        // The user may have taken over while the file was in flight. Do not
+        // authorize even disposal until the final ownership check has passed.
+        if (ownershipDenied || mcpUserInControl() || isStaleRound()) {
+          resolveCompletion({
+            failure: "Cannot verify ownership of this download.",
+          });
+          return;
+        }
+        file.identity = identity;
+      }
       resolveCompletion(result);
     })();
     return teardown;
@@ -229,13 +278,13 @@ export function preparePageDownload(
       await finish({ failure: "The current task has stopped." });
       return;
     }
+    let identity: BigIntStats;
     try {
-      const identity = await lstat(file.path, { bigint: true });
+      identity = await lstat(file.path, { bigint: true });
       if (disposed || settled) return;
       if (mcpUserInControl()) throw new Error("The current task has stopped.");
-      if (!identity.isFile())
+      if (!identity.isFile() || identity.nlink !== 1n || !identity.ino)
         throw new Error("The download is not a regular file.");
-      file.identity = identity;
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
         scheduleFileCheck();
@@ -244,7 +293,7 @@ export function preparePageDownload(
       await finish({ failure: asError(error).message });
       return;
     }
-    await finish({ failure: null });
+    await finish({ failure: null }, identity);
   };
   const scheduleFileCheck = () => {
     if (disposed || settled || filePollTimer) return;
@@ -260,12 +309,15 @@ export function preparePageDownload(
   }) => {
     // A matching target can already belong to the user. Until control has
     // been checked, keep the file out of both the script and SDK cleanup.
-    if (services.verifyOwner) {
-      ownershipUnverified = true;
+    try {
       await services.verifyOwner();
-      ownershipUnverified = false;
+    } catch (error) {
+      ownershipDenied = true;
+      throw error;
     }
     if (disposed || settled) return;
+    // A busy JS thread can deliver the ownership reply before an overdue timer.
+    if (Date.now() >= waitBy) return expire();
     if (mcpUserInControl()) throw new Error("The current task has stopped.");
     const path = join(downloadDirectory(), params.guid);
     if (downloads.has(path))
@@ -333,40 +385,39 @@ export function preparePageDownload(
   };
   const unsubscribe = services.subscribePageEvents(targetId, onEvent);
   const disposeSynchronously = () => {
+    // No new browser work is safe from process.exit or after the host's
+    // cleanup deadline. An outstanding ownership check cannot authorize it.
+    cleanupBy = 0;
     if (disposed || settled) return;
     disposed = true;
     clearTimeout(timer);
     if (filePollTimer) clearTimeout(filePollTimer);
     unsubscribe();
     activeDownloadTargets.delete(targetId);
-    teardown = restoreBehavior();
-    void teardown.catch(() => {});
+    if (configuredSessions.size) markMcpCleanupFailure();
     rejectEvent(new Error("download waiter was disposed"));
     resolveCompletion({ failure: "download waiter was disposed" });
   };
-  activeInterceptions.add(disposeSynchronously);
   // A cancelled site plugin must not leave the Page waiting for a download or
   // the shared download behavior changed.
-  const unregister = onAmbientCleanup((reason) =>
-    interception.dispose(reason ?? new Error("the site plugin was cancelled")),
-  );
-  void completion.then(unregister);
-  const timer = setTimeout(() => {
+  const unregister = onAmbientCleanup((reason, deadline) => {
+    cleanupBy = Math.min(cleanupBy, deadline ?? Infinity);
+    return interception.dispose(
+      reason ?? new Error("the site plugin was cancelled"),
+    );
+  });
+  const expire = () => {
     if (file || disposed || settled) return;
-    disposed = true;
-    unsubscribe();
-    activeInterceptions.delete(disposeSynchronously);
-    teardown = (async () => {
-      await restoreBehavior();
-      activeDownloadTargets.delete(targetId);
-      rejectEvent(
-        new Error(
-          `page.waitForEvent("download") timed out after ${timeoutMs}ms`,
-        ),
-      );
-      resolveCompletion({ failure: "download did not start" });
-    })();
-  }, timeoutMs);
+    void interception.dispose(
+      new Error(
+        `page.waitForEvent("download") timed out after ${timeoutMs}ms` +
+          (guid
+            ? " while verifying ownership. The download may have started. Do not repeat the action."
+            : ""),
+      ),
+    );
+  };
+  const timer = setTimeout(expire, timeoutMs);
 
   const interception: DownloadInterception = {
     async ready(sessionId: string) {
@@ -401,7 +452,6 @@ export function preparePageDownload(
       clearTimeout(timer);
       if (filePollTimer) clearTimeout(filePollTimer);
       unsubscribe();
-      activeInterceptions.delete(disposeSynchronously);
       teardown = (async () => {
         await restoreBehavior();
         activeDownloadTargets.delete(targetId);
@@ -411,6 +461,11 @@ export function preparePageDownload(
       return teardown;
     },
   };
+  activeInterceptions.set(interception, disposeSynchronously);
+  void completion.then(() => {
+    activeInterceptions.delete(interception);
+    unregister();
+  });
   return interception;
 }
 
@@ -453,18 +508,15 @@ class PageDownloadArtifact implements DownloadArtifact {
   }
 
   async path(): Promise<string> {
-    return this.#source(await this.#completion);
+    return this.#source(await this.#completion).path;
   }
 
-  #source(result: DownloadCompletion): string {
+  #source(result: DownloadCompletion): DownloadSource {
     if (result.failure !== null) {
       throw new Error(`download failed: ${result.failure}`);
     }
-    if (!isOriginal(this.#file))
-      throw new Error(
-        "The temporary download file changed or is no longer available.",
-      );
-    return this.#file.path;
+    if (!isOriginal(this.#file)) throw new DownloadChanged();
+    return this.#file;
   }
 
   async failure(): Promise<string | null> {
@@ -591,9 +643,22 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-/** Remove this process's download files and stop pending waits during SDK disposal. */
+/** While native callbacks are still live, let the last verified waiter reset
+ * each Profile. Reuse any teardown already started by completion or timeout. */
+export function drainDownloadArtifacts(): Promise<void> {
+  if (draining) return draining;
+  const waiters = [...activeInterceptions.keys()];
+  draining = Promise.allSettled(waiters.map((waiter) => waiter.dispose()))
+    .then(disposeDownloadArtifacts)
+    .finally(() => {
+      draining = undefined;
+    });
+  return draining;
+}
+
+/** Synchronous fallback for process exit or after bounded round cleanup. */
 export function disposeDownloadArtifacts(): void {
-  for (const dispose of [...activeInterceptions]) dispose();
+  for (const dispose of activeInterceptions.values()) dispose();
   activeInterceptions.clear();
   activeDownloadTargets.clear();
   for (const scope of armedInterceptions.keys()) stopWaiterMarker(scope);
