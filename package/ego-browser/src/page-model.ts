@@ -1,12 +1,10 @@
 import {
   isMcpMode,
-  checkMcpSpace,
+  assertMcpOperation,
   mcpFinishing,
   mcpHandOff,
-  probeMcpControl,
   atMcpUserBoundary,
   clearMcpUserBoundary,
-  assertCurrentRound,
   isStaleRound,
 } from "./mcp-context.js";
 import { observeMissingPageMethods } from "./page-method-hint.js";
@@ -18,7 +16,6 @@ import {
 import { isAbsolute } from "node:path";
 
 import {
-  ambientAbortSignal,
   notifyPageTouched,
   onAmbientCleanup,
   onAmbientInputPressed,
@@ -1021,7 +1018,17 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     const result = await invokeEgo("task.listTabs", () =>
       browserEgo().listTabs(),
     );
-    return result?.tabs || result?.targetInfos || [];
+    const tabs = result?.tabs || result?.targetInfos;
+    // A missing inventory is not evidence that closing the window is safe.
+    if (
+      isMcpMode() &&
+      (!Array.isArray(tabs) ||
+        tabs.some((tab) => typeof tab?.targetId !== "string" || !tab.targetId))
+    )
+      throw new Error(
+        "Cannot verify the current tabs. Stop and check the original task.",
+      );
+    return tabs || [];
   },
   async probeAgentControl() {
     // Do not route this through invokeEgo: observing user control is the
@@ -1207,10 +1214,6 @@ class TaskSpace {
   #popupDiscovery: Promise<void> = Promise.resolve();
   #backgroundDiscoveryInitialized = false;
   #finished = false;
-  // Only the MCP handle gets this method. The initial tab is eligible during
-  // its creation round, before any Page use or handoff, and at most once.
-  declare readonly open?: (url: string) => Promise<Page>;
-  #start?: { targetId: string; signal: AbortSignal };
 
   constructor(descriptor: TaskSpaceDescriptor, services: PageModelServices) {
     this.taskId = descriptor.taskId;
@@ -1220,7 +1223,6 @@ class TaskSpace {
     this.ownership = descriptor.ownership;
     this.recentTabTitles = descriptor.recentTabTitles;
     this.#services = services;
-    if (isMcpMode()) this.open = this.#open.bind(this);
   }
 
   /** Stable task-space identifier. `id` remains as a compatibility alias. */
@@ -1325,9 +1327,6 @@ class TaskSpace {
         tab.targetId,
         isMcpMode() && !start ? "unknown" : "agent",
       );
-      const signal = ambientAbortSignal();
-      if (isMcpMode() && signal && start)
-        this.#start = { targetId: page.targetId, signal };
       this.#services.setPreferredTarget(page.targetId);
     });
   }
@@ -1399,7 +1398,6 @@ class TaskSpace {
       );
     }
     // Control came back to the agent: an earlier terminal status is stale.
-    this.#start = undefined;
     forgetRoundSpaceStatus(this.id);
     this[touchRoundToken]();
     await this.#services.gate.withSpace(this.id, async () => {
@@ -1470,27 +1468,23 @@ class TaskSpace {
 
   /** Wait until this space is controllable without taking control from the user. */
   async waitForControl(options: WaitForControlOptions = {}): Promise<void> {
+    if (isMcpMode())
+      throw new Error(
+        'End this round after task.handOff(). See help("handoff") for returning control.',
+      );
     validatePublicApiOptions("TaskSpace.waitForControl", options);
     const intervalMs = options.interval ?? CONTROL_POLL_INTERVAL_MS;
     const timeoutMs = options.timeout ?? CONTROL_WAIT_TIMEOUT_MS;
     const deadline = this.#services.now() + timeoutMs;
 
     while (true) {
-      const available = isMcpMode()
-        ? await probeMcpControl(this.id)
-        : await this.#sharedSpace(() => this.#services.probeAgentControl());
+      const available = await this.#sharedSpace(() =>
+        this.#services.probeAgentControl(),
+      );
       if (available) {
         // Control is back: an earlier user_control status no longer holds.
         forgetRoundSpaceStatus(this.id);
         this[touchRoundToken]();
-        if (isMcpMode()) {
-          await runDialogRecovery(() =>
-            this.captureUserBoundary(captureUserBoundaryToken),
-          );
-          await this.initializeBackgroundPageDiscovery(
-            initializeTaskSpaceToken,
-          );
-        }
         return;
       }
 
@@ -1868,59 +1862,6 @@ class TaskSpace {
     });
   }
 
-  async #open(url: string, ...extra: unknown[]): Promise<Page> {
-    assertCurrentRound();
-    assertUrl(url);
-    if (extra.length || !url.trim())
-      throw new TypeError("task.open expects one non-empty URL.");
-    this[touchRoundToken]();
-    return this.#services.gate.withSpace(this.id, async () => {
-      const start = this.#start;
-      this.#start = undefined;
-      let page: Page | undefined;
-      if (start && start.signal === ambientAbortSignal()) {
-        const { ledger, tabs } = await this.#reconcilePages();
-        const first = ledger.pages.p1;
-        if (
-          first?.openedBy === "agent" &&
-          first.createdInTask &&
-          first.targetId === start.targetId &&
-          tabs.length === 1 &&
-          isNewTab(tabs[0])
-        ) {
-          // Probe attachment separately. Once goto starts, no error (including
-          // another attachment failure) may issue a second navigation.
-          try {
-            await this.#services.ensureSession(start.targetId);
-            page = new Page(this, "p1", this.#services, {
-              label: "p1",
-              ...first,
-            });
-          } catch (error) {
-            if (error?.extensionPageBlocked !== true) throw error;
-          }
-          // The user may have taken control while attachment was pending.
-          await checkMcpSpace(this.id);
-          const live = await this.#services.listTabs();
-          if (
-            live.length !== 1 ||
-            live[0].targetId !== start.targetId ||
-            !isNewTab(live[0])
-          )
-            throw new Error(
-              "The start page changed. Check await task.tabs() before continuing.",
-            );
-        }
-      }
-      if (!page) {
-        page = await this.newPage();
-        await checkMcpSpace(this.id);
-      }
-      await page.goto(url);
-      return page;
-    });
-  }
-
   async newPage(...args: unknown[]): Promise<Page> {
     if (args.length > 0) {
       throw new TypeError("task.newPage does not accept arguments");
@@ -1978,7 +1919,6 @@ class TaskSpace {
     ledger: PageLedger;
     tabs: RuntimeTab[];
   }> {
-    this.#start = undefined;
     // Some embedders provide a minimal ledger port. Adoption still works
     // without the optional before-image; only the round notice is skipped.
     const before =
@@ -3560,7 +3500,7 @@ class Page {
   }
 
   async #resolve(mode?: "snapshot"): Promise<PageTarget> {
-    assertCurrentRound();
+    assertMcpOperation();
     if (this.#task[finishedTaskToken]) {
       throw new Error(
         isMcpMode()
@@ -3575,7 +3515,7 @@ class Page {
       .catch(async (error) => {
         throw await this.#task[describeMissingPageToken](this.label, error);
       });
-    assertCurrentRound();
+    assertMcpOperation();
     this.#targetId = entry.targetId;
     this.#openedBy = entry.openedBy;
     markPageObserved(this.spaceId, entry.targetId);

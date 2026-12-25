@@ -1,52 +1,27 @@
 # MCP help
 
-## egoRepl.task
+## createTaskSpace
 
-Use `await egoRepl.task()` to get this session's task. A new task starts with Page `p1`.
-If the user specifies a profile, run `console.log(await profiles())` before creating the task.
-On creation you can supply a display name, the matching profile id, or both. Use non-empty strings.
-
-```js
-var task = await egoRepl.task({
-  name: "Check orders",
-  profileId: "Profile 2",
-});
-```
-
-Names are for display only. An omitted name is generated. A duplicate name may get a suffix.
-A session can hold only one task. Reuse its `session` and existing bindings for follow-ups.
-The name and profile cannot be changed. See `help("recovery")` if a binding is missing.
-
-## TaskSpace.open
-
-`await task.open(url)` returns the Page after navigation. Use it at the start of a new task.
+Use `await createTaskSpace("Check orders")` by default. Only if the user specifies
+a profile, first call `console.log(await profiles())` and use the matching id.
+See `help("profiles")`. For example, if its id is `Profile 2`, run
 
 ```js
-var page = await task.open("https://example.com");
+var task = await createTaskSpace("Check orders", { profileId: "Profile 2" });
+var page = await task.newPage();
+await page.goto("https://example.com");
 ```
 
-It uses the untouched start page when possible. If an extension blocks attachment
-to that page, it leaves it open and navigates a fresh Page once. Later calls
-open new Pages. To navigate an existing Page, use `await page.goto(url)`.
-After an error, check `await task.tabs()` only if the task is active and you have
-control. Never repeat an action whose outcome is unknown.
-
-## egoRepl.uploadDir
-
-`egoRepl.uploadDir` is the read-only path to this session's uploaded files.
-Use the name returned by `file_upload`. See `help("upload")`.
-
-## egoRepl.downloadDir
-
-`egoRepl.downloadDir` is the read-only path to this session's output directory.
-Save downloads there before the current round ends. See `help("download")`.
+Names are for display only. On a confirmed name conflict, the SDK may add a suffix.
+Reuse the same `session`, task and Page for follow-ups. If a binding is missing,
+see `help("recovery")`. Never create a replacement task to resume work.
 
 ## profiles
 
 Only if the user specifies a profile, run `console.log(await profiles())` before creating the task.
 This leaves the browser task unopened. Match exactly one returned `{ id, name, isDefault }`.
 Display names may repeat. Ask if the choice is ambiguous.
-Use the returned `id` in the same session, e.g. `await egoRepl.task({ profileId: "Profile 2" })`.
+Use the returned `id` in the same session, e.g. `await createTaskSpace("Check orders", { profileId: "Profile 2" })`.
 Sessions on the same profile can share sign-ins, cookies and site permissions.
 
 ## workflow
@@ -66,14 +41,15 @@ For a session that has never opened a task, see `help("profiles")` first if the 
 specified a profile. Otherwise use this example with the user's target URL.
 
 ```js
-var task = await egoRepl.task();
-var page = await task.open("https://example.com");
+var task = await createTaskSpace("Inspect example page");
+var page = await task.newPage();
+await page.goto("https://example.com");
 console.log(await page.snapshot());
 ```
 
-Run tool calls on the same session in sequence. A parallel tool failure can cancel a
-script. Keep one-off `const` or `let` declarations inside `{ ... }`. Top-level names
-can stay reserved even if an `await` fails.
+Run tool calls on the same session in sequence. A busy session declines new scripts.
+Keep one-off `const` or `let` declarations inside `{ ... }`. Top-level names can stay
+reserved even if an `await` fails.
 
 Reuse bindings in later rounds. Do not replay the opening script. If the Page is already
 at the target URL, calling `goto` again can discard work in progress.
@@ -111,29 +87,17 @@ Before clicking, arm any popup, file chooser or download wait. See
 
 ## Page.screenshot
 
-`await page.screenshot()` includes the image with the result. JavaScript receives the saved
-path on the browser device. Read multiple images in call order using their Page labels.
-To save without sending the image to the model, use
+JavaScript receives the saved path. Images arrive in call order with Page labels.
+Setting `path` alone still sends the image. To save only, use
 
 ```js
-await page.screenshot({
-  path: egoRepl.downloadDir + "/report.png",
-  emit: false,
-});
+await page.screenshot({ path: downloadPath("report.png"), emit: false });
 ```
 
-Setting `path` alone still sends the image. With `emit: false` and no path,
-the file goes to a managed directory. An external save-only path
-does not produce a managed file reference.
-In MCP, `clip` takes viewport CSS pixels by default. You can pass `x`, `y`, `width`
-and `height` from `getBoundingClientRect()` directly after scrolling. For document
-coordinates use `clip.origin: "document"`, the default with `fullPage: true`.
-Use `raw: true` for device-pixel output. Input coordinates stay in CSS pixels.
-
-A large image may appear as a scaled preview. Check the dimensions before using CSS pixel
-coordinates. Use `file_download` with the session and file reference if you need the original.
-If a screenshot needs visual review, review it before exporting. On a destination
-conflict, keep the file reference and choose a new name. No recapture is needed.
+Omit `path` for automatic managed storage. An external save-only path has no file reference.
+For viewport clips use `getBoundingClientRect()` directly. Check scaled preview dimensions
+before using coordinates. Review the image when needed before exporting the original
+via `file_download`. On conflict, reuse the file reference with a new name.
 
 ## mouse
 
@@ -171,14 +135,25 @@ the whole sequence. Poll a running script by `run_id`. Polling does not extend i
 
 ## handoff
 
-After a successful handoff, ask the user to return control in the browser when ready.
-If a browser prompt is identified, tell the user which prompt needs attention.
-If the user takes over, stop browser actions. Do not retry, reclaim control or finish.
+For sign-in, two-factor authentication, a CAPTCHA or another manual step, first
+tell the user what to do and ask them to return control in the browser when ready.
+Then make this the last statement of the round.
 
-A chat reply alone does not restore control. `task.waitForControl()` can time out.
-Do not assume automatic resumption. Only after the browser confirms control returned,
-check `console.log(await task.tabs())` in the original session. Identify the active Page
-and take a fresh snapshot before continuing.
+```js
+await task.handOff();
+```
+
+MCP waits for control to return. If the result is `waiting_for_user`, use `code_poll`
+with the original `run_id`. A `wait_timeout` ends the wait and leaves control with the user.
+Never repeat the handoff. A chat reply alone does not restore control.
+
+If the user takes over, stop browser actions. Do not retry, reclaim control or finish.
+If a browser prompt is identified, ask the user to handle it and return control.
+For site permissions, see `help("permissions")`.
+
+Only after the browser confirms control returned, check `console.log(await task.tabs())`
+in the original session. If the result says `executed=false`, the proposed operation did
+not run. Identify the active Page and take a fresh snapshot before continuing.
 
 ## TaskSpace.finish
 
@@ -200,10 +175,10 @@ Do not keep Pages for a possible follow-up. Once the task ends, stop using that 
 
 Use `file_upload` with the same session. If upload is the first call, use its
 returned session for the first `js_repl` call. Use the actual file name returned
-when ready. For an uploaded file named `report.pdf`, set
+when ready. Never write to the upload directory. For an uploaded file named `report.pdf`, set
 
 ```js
-var report = egoRepl.uploadDir + "/report.pdf";
+var report = uploadPath("report.pdf");
 ```
 
 ## download
@@ -241,8 +216,10 @@ permissions omitted from its list. `Browser.resetPermissions` clears overrides
 for the whole context. Use these broader operations only if the user has
 explicitly authorized that scope. Never use reset as routine cleanup.
 
-For an existing prompt, a device chooser or uncertain scope, call
-`await task.handOff()` and let the user act in the browser. See `help("handoff")`.
+If the permission scope is unclear, leave the choice to the user.
+For an existing prompt or device chooser, ask the user to handle it and return control.
+If you still have control, make `await task.handOff()` the last statement of the round.
+See `help("handoff")`.
 
 ## clearing-state
 
@@ -256,6 +233,8 @@ A profile-wide cookie clear can sign the user out of every site. This cannot be 
 If the user has control or the original task is unavailable, stop browser actions.
 If a call reports `PREVIOUS_RUN`, the new script did not run. Read the interrupted
 result with `code_poll` and inspect the page before deciding what remains.
+With `PREVIOUS_RUN_EXPIRED`, the old result is unavailable. Verify the original task
+before proceeding. Never replay a script to recover missing output.
 An `outcome_unknown` result is final. The action may have taken effect. The session is
 frozen. Do not poll again, replay the action, reset the session or finish the task.
 
@@ -263,10 +242,10 @@ After `js_repl_reset` or lost bindings, check tabs only if the original task sti
 and is confirmed under your control. In the same session, run
 
 ```js
-console.log(await (await egoRepl.task()).tabs());
+console.log(await (await useTaskSpace()).tabs());
 ```
 
-Check the labels before fetching a Page. The original `p1` may have closed.
+Check the labels before fetching a Page. The original Page may have closed.
 Reuse live variables. Even a failed top-level `await` can leave a declared name
 occupied. If a binding is unusable, choose a fresh variable name or use the
 expression above without a declaration. Never open a task just to recover state.

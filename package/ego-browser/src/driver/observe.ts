@@ -13,7 +13,7 @@ import {
   ensureSession,
   isBrowserRuntime,
 } from "../browser-runtime.js";
-import { invokeEgo } from "../ego-errors.js";
+import { assertCliHelper, invokeEgo } from "../ego-errors.js";
 import { resolveElementCenter } from "../element-resolver.js";
 import { resolveInPageFrames } from "./element-ops.js";
 import {
@@ -153,6 +153,9 @@ export async function captureScreenshot(
   path?: string,
   options: CaptureScreenshotOptions = {},
 ) {
+  // A direct SDK import bypasses helperContext. MCP captures must use Page
+  // so that the destination and file budget are checked before any write.
+  assertCliHelper("captureScreenshot");
   assertScreenshotScale(options.scale);
   const sessionId = isBrowserRuntime() ? await ensureSession() : undefined;
   return captureScreenshotForSession(path, options, sessionId);

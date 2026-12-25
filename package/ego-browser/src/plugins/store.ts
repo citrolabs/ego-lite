@@ -17,6 +17,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { pluginHomeDir } from "../env.js";
+import { assertMcpOperation, isMcpMode } from "../mcp-context.js";
+import { ambientAbortSignal } from "../plugin-hooks.js";
 import { PluginError } from "./errors.js";
 import {
   assertPluginId,
@@ -220,7 +222,13 @@ let storeLockDepth = 0;
  */
 export function withStoreLock<T>(
   fn: () => T,
-  { waitMs = STORE_LOCK_WAIT_MS }: { waitMs?: number } = {},
+  {
+    waitMs = STORE_LOCK_WAIT_MS,
+    check,
+  }: {
+    waitMs?: number;
+    check?: () => void;
+  } = {},
 ): T {
   if (storeLockDepth > 0) {
     storeLockDepth += 1;
@@ -234,6 +242,9 @@ export function withStoreLock<T>(
   const path = `${pluginPaths().lock}.lock`;
   const deadline = Date.now() + waitMs;
   for (;;) {
+    // A lock wait blocks timers. Check before each attempt, never halfway
+    // through a synchronous commit or after it has already succeeded.
+    check?.();
     try {
       mkdirSync(path);
       break;
@@ -262,6 +273,10 @@ export function withStoreLock<T>(
     storeLockDepth = 0;
     rmSync(path, { recursive: true, force: true });
   }
+}
+
+function withPluginChange<T>(fn: () => T): T {
+  return withStoreLock(fn, { check: assertMcpOperation });
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +339,7 @@ export async function refreshOfficialIndex(
   // successful index (it may list newer versions or fewer plugins).
   const update = (change: (cache: IndexCache) => IndexCache) => {
     try {
-      withStoreLock(() => {
+      withPluginChange(() => {
         const current = readIndexCache();
         writeJsonFile(
           pluginPaths().indexCache,
@@ -333,6 +348,7 @@ export async function refreshOfficialIndex(
       });
     } catch {
       // A read-only home only loses the retry throttle.
+      assertMcpOperation();
     }
   };
   try {
@@ -348,6 +364,8 @@ export async function refreshOfficialIndex(
     );
     return { ok: true };
   } catch (error) {
+    // A stopped round says nothing about whether the index is available.
+    assertMcpOperation();
     const message = (error as Error)?.message || String(error);
     update((current) => ({
       ...current,
@@ -483,6 +501,7 @@ export function installBundleIf(
   { source, origin }: { source: LockEntry["source"]; origin?: string },
   expect: ExpectedEntry | null | undefined,
 ): LockEntry | undefined {
+  assertMcpOperation();
   ensureHome();
   const { id, version } = bundle.manifest;
   const integrity = bundleIntegrity(bundle);
@@ -499,11 +518,12 @@ export function installBundleIf(
   rmSync(staging, { recursive: true, force: true });
   try {
     writeStaging(staging, bundle);
+    return withPluginChange(commit);
   } catch (error) {
     rmSync(staging, { recursive: true, force: true });
     throw error;
   }
-  return withStoreLock(() => {
+  function commit(): LockEntry | undefined {
     if (expect !== undefined) {
       const lock = readLock();
       const current = lock.plugins[id];
@@ -560,7 +580,7 @@ export function installBundleIf(
         installedDirName(entry.previous.version, entry.previous.integrity),
     ]);
     return entry;
-  });
+  }
 }
 
 function installedDirIntact(dir: string, integrity: string): boolean {
@@ -728,7 +748,7 @@ export function uninstallDelisted(id: string, examined: LockEntry): boolean {
   if (dirname(dir) !== root) {
     throw new TypeError(`uninstallDelisted refuses to delete ${dir}`);
   }
-  return withStoreLock(() => {
+  return withPluginChange(() => {
     const lock = readLock();
     const current = lock.plugins[id];
     if (
@@ -981,7 +1001,11 @@ export async function bundleFromOrigin(
     const args = ["clone", "--depth", "1"];
     if (origin.ref) args.push("--branch", origin.ref);
     args.push(origin.url, join(work, "repo"));
-    await promisify(execFile)("git", args, { timeout: timeoutMs });
+    assertMcpOperation();
+    await promisify(execFile)("git", args, {
+      timeout: timeoutMs,
+      signal: isMcpMode() ? ambientAbortSignal() : undefined,
+    });
     return bundleFromDirectory(join(work, "repo", origin.subdir || ""));
   } finally {
     rmSync(work, { recursive: true, force: true });
@@ -991,10 +1015,13 @@ export async function bundleFromOrigin(
 // ---------------------------------------------------------------------------
 
 async function readUrlText(url: string, timeoutMs: number): Promise<string> {
+  assertMcpOperation();
   if (url.startsWith("file:")) return readFileSync(fileURLToPath(url), "utf8");
   if (isAbsolute(url)) return readFileSync(url, "utf8");
+  const stop = isMcpMode() && ambientAbortSignal();
+  const timeout = AbortSignal.timeout(timeoutMs);
   const response = await fetch(url, {
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: stop ? AbortSignal.any([stop, timeout]) : timeout,
     headers: { accept: "application/json" },
   });
   if (!response.ok) {

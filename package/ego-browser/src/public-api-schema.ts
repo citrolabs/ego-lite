@@ -23,6 +23,11 @@ export type PublicApiEntry = {
   name: string;
   signature: string;
   summary: string;
+  /**
+   * Globals opt in to MCP. Object methods are shared unless hidden.
+   * Recovery helpers are available by name but omitted from the MCP index.
+   */
+  mcp?: "shared" | "only" | "recovery" | "hidden";
   options?: Record<string, PublicApiOption>;
   /**
    * Accept a `label` option and do nothing with it. Only pointer actions show
@@ -107,6 +112,7 @@ const mcpScreenshotOptions = {
 export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   {
     name: "profiles",
+    mcp: "shared",
     signature: "await profiles()",
     summary: "List browser profiles available for new task spaces.",
   },
@@ -118,9 +124,13 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "createTaskSpace",
+    mcp: "shared",
     signature: "await createTaskSpace(name, { profileId? })",
-    summary:
-      "Create a new Agent-owned task space starting with managed Page p1; fails with EGO_TASK_SPACE_NAME_IN_USE if a space with that name already exists.",
+    get summary() {
+      return isMcpMode()
+        ? "Create and bind this session's only task space. Supply a non-empty display name."
+        : "Create a new Agent-owned task space starting with managed Page p1; fails with EGO_TASK_SPACE_NAME_IN_USE if a space with that name already exists.";
+    },
     options: {
       profileId: option(
         "nonEmptyString",
@@ -130,9 +140,30 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "useTaskSpace",
-    signature: "await useTaskSpace(nameOrId)",
+    mcp: "recovery",
+    get signature() {
+      return isMcpMode()
+        ? "await useTaskSpace()"
+        : "await useTaskSpace(nameOrId)";
+    },
+    get summary() {
+      return isMcpMode()
+        ? "Recover this session's original task handle without creating a task or taking control. Pass no arguments."
+        : "Return the TaskSpace handle for an existing Agent-owned task space. Never creates a new space; fails with EGO_TASK_SPACE_NOT_FOUND if the space does not exist.";
+    },
+  },
+  {
+    name: "uploadPath",
+    mcp: "only",
+    signature: "uploadPath(name)",
+    summary: "Return the read-only path for a file uploaded to this session.",
+  },
+  {
+    name: "downloadPath",
+    mcp: "only",
+    signature: "downloadPath(name)",
     summary:
-      "Return the TaskSpace handle for an existing Agent-owned task space. Never creates a new space; fails with EGO_TASK_SPACE_NOT_FOUND if the space does not exist.",
+      "Return a path for saving a file in this session's download directory.",
   },
   {
     name: "taskSpace",
@@ -161,30 +192,35 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "plugins",
+    mcp: "shared",
     signature: "await plugins(urlOrHost? | { query?, url? })",
     summary:
       "List site plugins (local, installed, and official ones still downloading in the background) with their page.runPlugin calls, arguments, and result shapes.",
   },
   {
     name: "installPlugin",
+    mcp: "shared",
     signature: "await installPlugin(source, { allowThirdParty? })",
     summary:
       "Install an official plugin id, or a third-party directory, bundle URL, .git URL, or github:owner/repo[/path][#ref]. Third-party plugins run with your script's full access: install one only when the user explicitly asked, with allowThirdParty: true.",
   },
   {
     name: "updatePlugin",
+    mcp: "shared",
     signature: "await updatePlugin(id?)",
     summary:
       "Update installed plugins to their newest version now; third-party plugins update only this way.",
   },
   {
     name: "runPluginMaintenance",
+    mcp: "shared",
     signature: "await runPluginMaintenance()",
     summary:
       "Download and update official plugins now, and uninstall ones the official index no longer lists. Ego runs this in the background on its own; call it only when the user asks to refresh plugins.",
   },
   {
     name: "removePlugin",
+    mcp: "shared",
     signature: "await removePlugin(id)",
     summary:
       "Remove an installed plugin; background maintenance does not reinstall an official one until you install it again.",
@@ -213,8 +249,11 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   {
     name: "TaskSpace.userPage",
     signature: "task.userPage()",
-    summary:
-      "Return the Page active at the claim/takeover boundary, when one was captured.",
+    get summary() {
+      return isMcpMode()
+        ? "Return the Page active when the user returned control, if captured."
+        : "Return the Page active at the claim/takeover boundary, when one was captured.";
+    },
   },
   {
     name: "TaskSpace.pages",
@@ -235,6 +274,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "TaskSpace.waitForControl",
+    mcp: "hidden",
     signature: "await task.waitForControl({ interval?, timeout? })",
     summary: "Wait for Agent control without taking it from the user.",
     options: {
@@ -248,7 +288,11 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   {
     name: "TaskSpace.handOff",
     signature: "await task.handOff()",
-    summary: "Give control of this space to the user.",
+    get summary() {
+      return isMcpMode()
+        ? "First explain what the user should do. Hand off control as the last statement of the round."
+        : "Give control of this space to the user.";
+    },
   },
   {
     name: "TaskSpace.finish",
@@ -755,6 +799,18 @@ const entriesByName = new Map(
 
 export function publicApiEntry(name: string): PublicApiEntry | undefined {
   return entriesByName.get(name);
+}
+
+// The SDK installs globals before mode selection. Never base the allowlist on
+// the mode at install time or on which helpers the host happens to provide.
+export function isMcpGlobal(name: string): boolean {
+  const entry = publicApiEntry(name);
+  return (
+    !!entry?.mcp &&
+    entry.mcp !== "hidden" &&
+    !entry.deprecated &&
+    !name.includes(".")
+  );
 }
 
 /** Validate an option object using the same schema shown in help and docs. */

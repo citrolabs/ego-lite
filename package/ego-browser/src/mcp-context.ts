@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { throwIfAmbientAborted } from "./plugin-hooks.js";
 
 /** Private to one embedded Node Runtime. The native script id is local to it. */
 let enabled = false;
@@ -44,7 +45,6 @@ type TaskGuard = {
   userInControl(): boolean;
   lostControl(): void;
   select(spaceId: number): Promise<void>;
-  probe(spaceId: number): Promise<boolean>;
   handOff(): void;
   finishing(spaceId: number, completed: boolean): void;
 };
@@ -54,7 +54,7 @@ export function setMcpTaskGuard(value: TaskGuard): void {
   guard = value;
 }
 
-/** A handoff and verified return can both occur in one program. */
+/** Includes an explicit handoff, even if the browser returns control immediately. */
 export function mcpUserInControl(): boolean {
   return enabled && !!guard?.userInControl();
 }
@@ -77,9 +77,22 @@ export function mcpFinishing(spaceId: number, completed: boolean): void {
   if (enabled && isCurrentRound()) guard?.finishing(spaceId, completed);
 }
 
-export async function probeMcpControl(spaceId: number): Promise<boolean> {
+/** Fast check for business operations, including helpers outside a native lease.
+ * Keep the stop record separate: catching this rejection must not turn a
+ * successful handoff into a takeover or interfere with SDK cleanup. */
+export function assertMcpOperation(): void {
+  if (!enabled) return;
   assertCurrentRound();
-  return guard.probe(spaceId);
+  throwIfAmbientAborted();
+  if (mcpUserInControl())
+    throw Object.assign(
+      new Error(
+        "Browser actions are paused. End this round and wait for control to return.",
+      ),
+      {
+        error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+      },
+    );
 }
 
 export function mcpHandOff(): void {

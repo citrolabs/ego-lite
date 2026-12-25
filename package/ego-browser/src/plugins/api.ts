@@ -1,3 +1,4 @@
+import { assertMcpOperation } from "../mcp-context.js";
 import { setPageTouchedListener, setPluginRunner } from "../plugin-hooks.js";
 import {
   describePlugin,
@@ -7,6 +8,7 @@ import {
 } from "./catalog.js";
 import { PluginError } from "./errors.js";
 import {
+  checkPluginUpdates,
   maintainPlugins,
   nextOfficialStep,
   type MaintenanceResult,
@@ -48,7 +50,9 @@ export function installPluginRuntime(
 ): void {
   setPluginHelperContext(helperContext);
   setPluginRunner(async (page, task, ref, args, options) => {
+    assertMcpOperation();
     await requireSitePlugins();
+    assertMcpOperation();
     return runPluginCommand(page as never, task as never, ref, args, options);
   });
   setPageTouchedListener(notePageTouched);
@@ -92,6 +96,7 @@ export async function installPlugin(
     }
   }
   const refresh = await refreshOfficialIndex(INDEX_REFRESH_MS);
+  assertMcpOperation();
   const catalog = loadOfficialCatalog();
   if (catalog.plugins.has(source)) {
     const version = pickOfficialVersion(catalog, source);
@@ -107,6 +112,7 @@ export async function installPlugin(
         source: "official",
       });
     } catch (error) {
+      assertMcpOperation();
       throw installFailure(source, error);
     }
     return infoFor(source);
@@ -143,8 +149,10 @@ export async function installPlugin(
   try {
     bundle = await bundleFromOrigin(origin, INSTALL_TIMEOUT_MS);
   } catch (error) {
+    assertMcpOperation();
     throw installFailure(source, error);
   }
+  assertMcpOperation();
   const id = bundle.manifest.id;
   if (catalog.plugins.has(id)) {
     throw new PluginError(
@@ -222,6 +230,7 @@ const CHANGED_WHILE_DOWNLOADING =
 
 export async function updatePlugin(id?: string) {
   const refresh = await refreshOfficialIndex(INDEX_REFRESH_MS);
+  assertMcpOperation();
   const catalog = loadOfficialCatalog();
   const lock = readLock();
   const ids = id ? [id] : Object.keys(lock.plugins);
@@ -318,6 +327,7 @@ export async function updatePlugin(id?: string) {
         });
       }
     } catch (error) {
+      checkPluginUpdates(results);
       results.push({
         id: pluginId,
         from: entry.version,
@@ -373,7 +383,9 @@ function gated<A extends unknown[], R>(
   helper: (...args: A) => Promise<R>,
 ): (...args: A) => Promise<R> {
   return async (...args: A) => {
+    assertMcpOperation();
     await requireSitePlugins();
+    assertMcpOperation();
     return helper(...args);
   };
 }

@@ -6,7 +6,11 @@ import {
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { isMcpMode, markMcpCleanupFailure } from "../mcp-context.js";
+import {
+  assertMcpOperation,
+  isMcpMode,
+  markMcpCleanupFailure,
+} from "../mcp-context.js";
 import { createRoundConsole } from "../output-sink.js";
 import { validatePublicApiOptions } from "../public-api-schema.js";
 import {
@@ -22,6 +26,7 @@ import {
   ambientAbortSignal,
   onAmbientCleanup,
   resetAmbientInput,
+  roundAbortReason,
   runAmbientCleanups,
   runWithAbortSignal,
   runWithoutAbortSignal,
@@ -358,7 +363,8 @@ async function executeCommand(
   // is cancelled, the inner one must stop too.
   const parent = pluginRuns.getStore();
   const parentSignal = parent?.signal ?? ambientAbortSignal();
-  if (parentSignal?.aborted) throw cancelled();
+  const parentError = () => roundAbortReason(parentSignal) ?? cancelled();
+  if (parentSignal?.aborted) throw parentError();
   let rejectOnParentAbort: (error: Error) => void = () => {};
   const parentAborted = new Promise<never>((_, reject) => {
     rejectOnParentAbort = reject;
@@ -374,8 +380,9 @@ async function executeCommand(
     !parent && parentSignal ? onAmbientCleanup(() => cleanup) : undefined;
   const onParentAbort = () => {
     parent?.childCleanups.add(cleanup);
-    controller.abort(cancelled());
-    rejectOnParentAbort(cancelled());
+    const error = parentError();
+    controller.abort(error);
+    rejectOnParentAbort(error);
   };
   parentSignal?.addEventListener("abort", onParentAbort, { once: true });
   try {
@@ -395,6 +402,7 @@ async function executeCommand(
             if (controller.signal.aborted || Date.now() >= deadline) {
               throw cancelled();
             }
+            assertMcpOperation();
             return run(args, context);
           }),
         ),
@@ -456,6 +464,9 @@ async function executeCommand(
     // Nested runs cancelled with this one release their input too; settle
     // only once they have (each cleanup is bounded).
     await Promise.allSettled([...liveness.childCleanups]);
+    // MCP distinguishes a cancelled round from a plugin's own timeout.
+    // Only propagate the original reason, not an error with a matching code.
+    if (error && error === roundAbortReason(parentSignal)) throw error;
     throw attributePluginError(error, ref);
   } finally {
     finishChildCleanup();

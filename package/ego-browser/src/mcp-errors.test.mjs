@@ -23,7 +23,11 @@ import {
   resetSink,
 } from "../dist/src/output-sink.js";
 import { installPageContextGuard } from "../dist/src/page-context-guard.js";
-import { PluginError } from "../dist/src/plugins/errors.js";
+import {
+  PluginError,
+  PLUGIN_ERROR_CODES,
+  attributePluginError,
+} from "../dist/src/plugins/errors.js";
 import { emitUpdateNotice } from "../dist/src/update-notice.js";
 
 function enable(t) {
@@ -45,7 +49,6 @@ test("only the native extension attach denial gets MCP guidance", (t) => {
   function untouched(method, reply) {
     const error = cdpReplyError(method, reply);
     assert.equal(error.message, reply.message);
-    assert.equal(error.extensionPageBlocked, undefined);
   }
   untouched(attach, native);
   enable(t);
@@ -53,8 +56,13 @@ test("only the native extension attach denial gets MCP guidance", (t) => {
   untouched(attach, { ...native, code: -32602 });
   untouched(attach, { ...native, message: "Not allowed" });
   const error = cdpReplyError(attach, native, "s1");
-  assert.equal(error.extensionPageBlocked, true);
-  assert.equal(describeCdpReplyError(error).extensionPageBlocked, true);
+  for (const { message } of [error, describeCdpReplyError(error)]) {
+    assert.match(
+      message,
+      /If an extension replaced the start page[\s\S]*Do not replay[\s\S]*newPage\(\)/,
+    );
+    assert.doesNotMatch(message, /egoRepl|task\.open|createTaskSpace/);
+  }
   assert.equal(error.code, native.code);
   assert.equal(error.method, attach);
   assert.equal(error.sessionId, "s1");
@@ -73,9 +81,15 @@ test("MCP diagnostics use stable native codes and never list other spaces", (t) 
     const error = buildEgoError(native, "task.tabs", 23);
     assert.equal(error.error_code, error_code);
     assert.equal(error.operation, "task.tabs");
+    if (error_code === "EGO_TASK_SPACE_NAME_IN_USE") {
+      assert.match(
+        error.message,
+        /No new task was created.*help\("createTaskSpace"\)/,
+      );
+    }
     assert.doesNotMatch(
       error.message,
-      /another named|23|\w+TaskSpace|listTask|takeOver/,
+      /another named|23|useTaskSpace|listTask|claimTaskSpace|takeOver|egoRepl/,
     );
   }
   assert.deepEqual(
@@ -136,7 +150,10 @@ test("an expected control probe waits but a caught takeover discards output", as
     },
   };
   flushSink(writer, false);
-  assert.match(output, /camera access.*Stop browser actions/);
+  assert.match(
+    output,
+    /camera access.*handle the prompt and return control.*Stop browser actions/,
+  );
   assert.doesNotMatch(output, /private|more|takeOverTaskSpace|continue/);
 });
 
@@ -167,6 +184,33 @@ test("MCP hides CLI update and heredoc hints and gives safe plugin next steps", 
   assert.match(new PluginError("TIMEOUT", "timeout").nextStep, /Inspect/);
   assert.match(
     new PluginError("NOT_LOGGED_IN", "sign in").nextStep,
-    /help\("handoff"\)/,
+    /Ask the user.*sign in.*return control.*await task\.handOff\(\).*last statement.*help\("handoff"\)/,
   );
+});
+
+test("MCP plugin failures never infer that a command had no effects from its code", (t) => {
+  const retry = "Run it again.";
+  assert.match(
+    new PluginError("INVALID_ARGS", "bad").nextStep,
+    /call the plugin again/,
+  );
+  assert.equal(
+    new PluginError("TIMEOUT", "late", { nextStep: retry }).nextStep,
+    retry,
+  );
+  enable(t);
+  for (const code of PLUGIN_ERROR_CODES) {
+    const reported = attributePluginError(
+      { code, message: "after changes" },
+      "demo/edit",
+    );
+    const overridden = new PluginError(code, "after changes", {
+      nextStep: retry,
+    });
+    for (const error of [reported, overridden]) {
+      assert.equal(error.code, code);
+      assert.doesNotMatch(error.nextStep, /retry|again|fall back|did not run/i);
+      assert.match(error.nextStep, /already happened|may have taken effect/);
+    }
+  }
 });

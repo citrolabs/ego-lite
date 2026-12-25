@@ -1,3 +1,4 @@
+import { assertMcpOperation, isCurrentRound } from "../mcp-context.js";
 import { compareVersions } from "./manifest.js";
 import {
   downloadOfficialBundle,
@@ -41,6 +42,29 @@ export type MaintenanceResult = {
   error?: string;
 };
 
+/** Stop a batch before further changes. Earlier plugins commit independently. */
+export function checkPluginUpdates(results: { id: string; status: string }[]) {
+  try {
+    assertMcpOperation();
+  } catch (error) {
+    if (error.code !== "EGO_MCP_CANCELLED" && error.code !== "EGO_MCP_TIMEOUT")
+      throw error;
+    const changed = results.filter(({ status }) =>
+      ["installed", "updated", "repaired", "removed"].includes(status),
+    );
+    if (!changed.length) throw error;
+    const summary = changed
+      .map(({ id, status }) => `${id} ${status}`)
+      .join(", ");
+    throw Object.assign(
+      new Error(`${error.message} Completed plugin changes: ${summary}.`, {
+        cause: error,
+      }),
+      { code: error.code, details: { changed } },
+    );
+  }
+}
+
 export function readMaintenanceState(): MaintenanceState {
   return readJsonFile<MaintenanceState>(pluginPaths().maintenance) || {};
 }
@@ -67,6 +91,7 @@ export async function maintainPlugins(): Promise<MaintenanceResult[]> {
   let error: string | undefined;
   try {
     const refreshed = await refreshOfficialIndex(INDEX_TIMEOUT_MS);
+    assertMcpOperation();
     if (!refreshed.ok) error = refreshed.error;
     const catalog = loadOfficialCatalog();
     const local = new Set(
@@ -97,6 +122,7 @@ export async function maintainPlugins(): Promise<MaintenanceResult[]> {
           });
         }
       } catch (installError) {
+        assertMcpOperation();
         results.push({
           id,
           from: entry?.version,
@@ -112,6 +138,7 @@ export async function maintainPlugins(): Promise<MaintenanceResult[]> {
           results.push({ id, from: entry.version, status: "removed" });
         }
       } catch (removeError) {
+        assertMcpOperation();
         results.push({
           id,
           from: entry.version,
@@ -122,13 +149,16 @@ export async function maintainPlugins(): Promise<MaintenanceResult[]> {
     }
   } catch (unexpected) {
     error = (unexpected as Error)?.message || String(unexpected);
+    checkPluginUpdates(results);
   } finally {
-    writeMaintenanceState({
-      startedAt,
-      finishedAt: Date.now(),
-      results,
-      error,
-    });
+    if (isCurrentRound()) {
+      writeMaintenanceState({
+        startedAt,
+        finishedAt: Date.now(),
+        results,
+        error,
+      });
+    }
   }
   return results;
 }

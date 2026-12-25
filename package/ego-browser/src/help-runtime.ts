@@ -40,9 +40,9 @@ export function help(
   if (isMcpMode()) return mcpHelp(helpers, names);
   const docs = getDocsMap();
   if (names.length === 0) {
-    return PUBLIC_API_SCHEMA.filter((entry) => !entry.deprecated).map(
-      publicEntryToHelpDoc,
-    );
+    return PUBLIC_API_SCHEMA.filter(
+      (entry) => !entry.deprecated && entry.mcp !== "only",
+    ).map(publicEntryToHelpDoc);
   }
   if (names[0] === "legacy") {
     if (names.length === 1) {
@@ -66,7 +66,10 @@ export function help(
     return {
       name,
       signature: name,
-      description: `Legacy helper hidden from default help. Use help("legacy", "${name}").`,
+      description:
+        publicApiEntry(name)?.mcp === "only"
+          ? `Unknown helper: ${name}`
+          : `Legacy helper hidden from default help. Use help("legacy", "${name}").`,
       params: [],
       returns: null,
       async: false,
@@ -162,6 +165,10 @@ function getDocsMap(): Map<string, HelperDoc> {
     }
   });
 
+  // The single-file SDK also contains functions installed only by MCP.
+  for (const entry of PUBLIC_API_SCHEMA) {
+    if (entry.mcp === "only") cache.delete(entry.name);
+  }
   return cache;
 }
 
@@ -183,7 +190,8 @@ function findPublicEntry(name: string): PublicApiEntry | undefined {
   const normalized = name
     .replace(/^task\./, "TaskSpace.")
     .replace(/^page\./, "Page.");
-  return publicApiEntry(normalized);
+  const entry = publicApiEntry(normalized);
+  return entry?.mcp === "only" ? undefined : entry;
 }
 
 function publicEntryToHelpDoc(entry: PublicApiEntry): HelperDoc {

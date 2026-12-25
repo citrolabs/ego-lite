@@ -39,12 +39,16 @@ const NEXT_STEPS: Record<PluginErrorCode, string> = {
   TIMEOUT: `Retry once with a smaller limit or a larger { timeout }. If it times out again, ${lowerFirst(FALLBACK)}`,
 };
 
-const MCP_NEXT_STEPS: Partial<Record<PluginErrorCode, string>> = {
-  NOT_LOGGED_IN:
-    'Use await task.handOff() for sign-in, end the round and tell the user what is needed. See help("handoff").',
-  TIMEOUT:
-    'Earlier actions may have taken effect. Inspect the current state before deciding what remains. See help("recovery").',
-};
+// A plugin can throw any code, even INVALID_ARGS after changing the site.
+// The code alone never establishes that retrying the command is safe.
+function mcpNextStep(code: PluginErrorCode): string {
+  if (code === "NOT_LOGGED_IN") {
+    return 'Ask the user to sign in and return control, then make await task.handOff() the last statement. Check what already happened after control returns. See help("handoff").';
+  }
+  const check =
+    'Earlier actions may have taken effect. Inspect the current state before deciding what remains. Do not repeat an uncertain action. See help("recovery").';
+  return code === "INVALID_ARGS" ? `Check the arguments. ${check}` : check;
+}
 
 export class PluginError extends Error {
   readonly code: PluginErrorCode;
@@ -62,11 +66,9 @@ export class PluginError extends Error {
       cause?: unknown;
     } = {},
   ) {
-    const nextStep =
-      (isMcpMode() && MCP_NEXT_STEPS[code]) ||
-      options.nextStep ||
-      NEXT_STEPS[code] ||
-      FALLBACK;
+    const nextStep = isMcpMode()
+      ? mcpNextStep(code)
+      : options.nextStep || NEXT_STEPS[code] || FALLBACK;
     const prefix = options.plugin ? `[${options.plugin}] ` : "";
     super(`${prefix}${code}: ${message}\nNext: ${nextStep}`, {
       cause: options.cause,

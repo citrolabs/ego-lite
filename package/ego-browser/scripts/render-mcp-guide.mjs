@@ -30,7 +30,6 @@ const join = (...parts) => parts.join("\n\n");
 export function renderMcpGuide(guide, supplements, clearing) {
   const cli = sections(guide.replace(/^\[ego-browser:skill\].*$/gm, ""));
   const mcp = sections(supplements);
-  const prompts = cli("When the user must act");
   const pointer = cli("Screenshots, mouse, and keyboard");
   const dialogs = cli("Popups and dialogs");
   const wait = cli("Popups and files");
@@ -49,9 +48,6 @@ export function renderMcpGuide(guide, supplements, clearing) {
   const navigation = caution("`goto()`");
   const condition = caution("Do not use `waitForTimeout()`");
   const scroll = caution("`click()`, `fill()`");
-  const task = mcp("egoRepl.task");
-  const uploadDir = mcp("egoRepl.uploadDir");
-  const downloadDir = mcp("egoRepl.downloadDir");
   const pages = edit(
     cli("Using several Pages"),
     "The last line of output lists the open Pages. ",
@@ -59,7 +55,10 @@ export function renderMcpGuide(guide, supplements, clearing) {
   );
   const concepts = edit(cli("Core concepts"), /- \*\*Round\*\*:[\s\S]*/, "");
   const rules = edit(cli("Rules"), /- \*\*Every time a goal[\s\S]*/, "")
-    .replace('"When the user must act"', '`help("handoff")`')
+    .replace(
+      'hand off control (see "When the user must act")',
+      'explain what to do before handing off control (see `help("handoff")`)',
+    )
     .replace(" Use more than one only when the user explicitly asks.", "");
   const later = edit(
     cli("Later rounds"),
@@ -69,11 +68,6 @@ export function renderMcpGuide(guide, supplements, clearing) {
   const mouse = join(
     mcp("mouse"),
     edit(pointer, /^[\s\S]*?(?=```js\nawait page\.mouse\.click)/, ""),
-  );
-  const handoff = edit(
-    edit(prompts, /After the user confirms[\s\S]*/, ""),
-    /Set site permissions[\s\S]*?shows\./,
-    'For site permissions, first read `help("permissions")`. The user handles visible permission prompts and device choosers.',
   );
   const permission = edit(
     cli("Browser permission requests"),
@@ -86,11 +80,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
     "",
   ).replace('"Browser permission requests"', '`help("permissions")`');
   const shared = {
-    "egoRepl.task": task,
-    "TaskSpace.open": mcp("TaskSpace.open"),
-    "egoRepl.uploadDir": uploadDir,
-    "egoRepl.downloadDir": downloadDir,
-    egoRepl: join(task, uploadDir, downloadDir),
+    createTaskSpace: mcp("createTaskSpace"),
     profiles: mcp("profiles"),
     workflow: join(concepts, rules, later, mcp("workflow")),
     selectors: join(
@@ -120,7 +110,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
         "",
       ),
     ),
-    handoff: join(handoff, mcp("handoff")),
+    handoff: mcp("handoff"),
     "TaskSpace.finish": join(
       mcp("TaskSpace.finish"),
       edit(
@@ -150,7 +140,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
       edit(
         edit(cli("Downloading files"), "timeout: 30_000", "timeout: 15_000"),
         '"/absolute/path/report.pdf"',
-        'egoRepl.downloadDir + "/report.pdf"',
+        'downloadPath("report.pdf")',
       ),
       mcp("download"),
       mcp("saved response"),
@@ -160,7 +150,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
       edit(
         cli("Network requests"),
         '"/absolute/path/image.png"',
-        'egoRepl.downloadDir + "/image.png"',
+        'downloadPath("image.png")',
       ),
       mcp("saved response"),
     ),
@@ -188,7 +178,7 @@ export function renderMcpGuide(guide, supplements, clearing) {
     // when the same example is run again in a persistent session.
     shared[name] = body.replace(/^const (?=[\w{])/gm, "var ");
     if (
-      /\b\w*TaskSpaces?\(|\btaskSpace\(|ego-browser (nodejs|skill)|references\/|\/absolute\/path\/|last line of output/.test(
+      /\b(?!createTaskSpace\(|useTaskSpace\(\))\w*TaskSpaces?\(|\btaskSpace\(|\bwaitForControl\(|\begoRepl\b|\btask\.open\(|ego-browser (nodejs|skill)|references\/|\/absolute\/path\/|last line of output/.test(
         body,
       )
     ) {

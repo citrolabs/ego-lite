@@ -261,7 +261,6 @@ export type CdpCommandError = Error & {
   method?: string;
   code?: number;
   data?: string;
-  extensionPageBlocked?: true;
 };
 
 const commandReplyErrors = new WeakSet<Error>();
@@ -288,13 +287,12 @@ export function cdpReplyError(
     message = [
       "The browser blocked CDP access to an extension page. Leave it open and do not retry it.",
       "If an extension replaced the start page, open the intended website on a new Page in this session. Use a fresh name and replace the example URL. Do not replay the opening script.",
-      "const sitePage = await (await egoRepl.task()).newPage()",
+      "var sitePage = await (await useTaskSpace()).newPage()",
       'await sitePage.goto("https://example.com")',
     ].join("\n");
   }
   const error: CdpCommandError = new Error(message);
   error.method = method;
-  if (extensionPageBlocked) error.extensionPageBlocked = true;
   if (typeof reply?.code === "number") error.code = reply.code;
   if (typeof reply?.data === "string" && reply.data) error.data = reply.data;
   if (sessionId) error.sessionId = sessionId;
@@ -321,7 +319,6 @@ export function describeCdpReplyError(error: unknown): unknown {
     { cause: error },
   );
   described.method = method;
-  if (reply.extensionPageBlocked) described.extensionPageBlocked = true;
   if (reply.code !== undefined) described.code = reply.code;
   if (reply.data !== undefined) described.data = reply.data;
   if (reply.sessionId) described.sessionId = reply.sessionId;

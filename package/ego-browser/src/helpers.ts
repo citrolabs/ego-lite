@@ -10,7 +10,9 @@ import {
   probeAgentControl,
 } from "./ego-errors.js";
 import { isMcpGlobal } from "./mcp-api.js";
-import { isMcpMode } from "./mcp-context.js";
+import { assertMcpOperation, isMcpMode } from "./mcp-context.js";
+import { createSessionTask, useSessionTask } from "./mcp-task.js";
+import { mcpFileHelpers } from "./mcp-artifacts.js";
 import { help as helpRuntime, formatHelp } from "./help-runtime.js";
 import { validatePublicApiOptions } from "./public-api-schema.js";
 import { createStaleEgoBrowserGuard } from "./skill-migration.js";
@@ -110,6 +112,7 @@ export async function listTaskSpaces() {
  * @returns {Promise<Array<{id:string,name:string,isDefault:boolean}>>}
  */
 export async function profiles() {
+  assertMcpOperation();
   const ego = globalThis.ego;
   if (!ego || typeof ego.listProfiles !== "function") {
     throw new Error("profiles requires ego.listProfiles");
@@ -330,9 +333,21 @@ export async function createTaskSpace(
   name: string,
   options: { profileId?: string } = {},
 ) {
-  assertCliHelper("createTaskSpace");
   assertTaskSpaceName("createTaskSpace", name);
   validatePublicApiOptions("createTaskSpace", options);
+  if (isMcpMode()) {
+    if (arguments.length > 2)
+      throw new TypeError(
+        "createTaskSpace accepts only name and { profileId? }.",
+      );
+    const { profileId } = options;
+    if (
+      profileId !== undefined &&
+      (typeof profileId !== "string" || !profileId.trim())
+    )
+      throw new TypeError("profileId must be a non-empty string.");
+    return createSessionTask(name, profileId);
+  }
   const spaces = await listTaskSpaces();
   const existing = spaces.find((space) => space.name === name);
   if (existing) {
@@ -383,8 +398,17 @@ export async function createTaskSpace(
  * @param {string|number} nameOrId Task space name or numeric id.
  * @returns {Promise<import('./page-model.js').TaskSpace>}
  */
-export async function useTaskSpace(nameOrId: string | number, extra?: unknown) {
-  assertCliHelper("useTaskSpace");
+export async function useTaskSpace(
+  nameOrId?: string | number,
+  extra?: unknown,
+) {
+  if (isMcpMode()) {
+    if (arguments.length)
+      throw new TypeError(
+        "useTaskSpace() takes no arguments and restores only this session's task.",
+      );
+    return useSessionTask();
+  }
   assertTaskSpaceLocator("useTaskSpace", nameOrId);
   if (extra !== undefined) {
     throw new TypeError(
@@ -839,6 +863,7 @@ export function helperContext(
     takeOverTaskSpace,
     waitForAgentControl,
     ...pluginHelpers,
+    ...(isMcpMode() ? mcpFileHelpers : {}),
     ...extra,
   };
   // Also protect legacy aliases, plugin helpers and pre-initialization

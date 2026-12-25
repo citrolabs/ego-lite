@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { appendPageMethodHint } from "./page-method-hint.js";
 import { isMcpMode } from "./mcp-context.js";
 import { installMcpProtocol } from "./mcp-session.js";
+import { mcpFileHelpers } from "./mcp-artifacts.js";
 import { assertCliHelper } from "./ego-errors.js";
 import * as helpers from "./helpers.js";
 import {
@@ -55,7 +56,6 @@ export async function disposeEgoSdk(target: InstallTarget = globalThis) {
   disposeBrowserRuntime(target.ego);
 }
 
-const SYNC_HELPERS = new Set(["help"]);
 // Marks an ego runtime whose mutating methods have already been wrapped, so a
 // second installEgoSdk call cannot double-wrap createTab / task-space methods.
 const EGO_WRAPPED = Symbol.for("egoBrowser.sdkWrapped");
@@ -105,12 +105,13 @@ export function installEgoSdk(
     if (typeof value !== "function") {
       continue;
     }
-    const exposed = SYNC_HELPERS.has(name)
-      ? value
-      : async (...args: unknown[]) => {
-          await readySignal;
-          return value(...args);
-        };
+    const exposed =
+      name === "help" || (isMcpMode() && Object.hasOwn(mcpFileHelpers, name))
+        ? value
+        : async (...args: unknown[]) => {
+            await readySignal;
+            return value(...args);
+          };
     Object.defineProperty(target, name, {
       value: exposed,
       writable: true,

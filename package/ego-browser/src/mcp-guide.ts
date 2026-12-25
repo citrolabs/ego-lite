@@ -1,21 +1,25 @@
-import { isMcpGlobal, MCP_TASK_HELP } from "./mcp-api.js";
+import { MCP_TASK_HELP } from "./mcp-api.js";
 import { mcpTopics } from "./mcp-topics.js";
 import {
   PUBLIC_API_SCHEMA,
+  isMcpGlobal,
   publicApiEntry,
   type PublicApiEntry,
 } from "./public-api-schema.js";
 
-function available({ name, deprecated }: PublicApiEntry): boolean {
+function available({ name, deprecated, mcp }: PublicApiEntry): boolean {
   return (
     !deprecated &&
+    mcp !== "hidden" &&
     (isMcpGlobal(name) || /^(Page|TaskSpace|Download|FileChooser)\./.test(name))
   );
 }
 
 function groupFor(name: string): string {
   if (name === "profiles") return "Profiles";
-  if (name.startsWith("TaskSpace.")) return "TaskSpace";
+  if (name === "createTaskSpace" || name.startsWith("TaskSpace."))
+    return "TaskSpace";
+  if (name === "uploadPath" || name === "downloadPath") return "Files";
   if (
     /^(Download\.|FileChooser\.|Page\.(setInputFiles|waitForFileChooser))/.test(
       name,
@@ -39,6 +43,9 @@ function groupFor(name: string): string {
 
 const frequent = new Set([
   "profiles",
+  "createTaskSpace",
+  "uploadPath",
+  "downloadPath",
   "TaskSpace.page",
   "TaskSpace.tabs",
   "TaskSpace.newPage",
@@ -64,10 +71,9 @@ function indexItem(entry: PublicApiEntry): string {
 
 function index(scope?: "Page" | "Files"): string {
   const groups = new Map<string, string[]>();
-  if (!scope)
-    groups.set("TaskSpace", ["await egoRepl.task()", "await task.open(url)"]);
+  if (!scope) groups.set("TaskSpace", []);
   for (const entry of PUBLIC_API_SCHEMA) {
-    if (!available(entry)) continue;
+    if (!available(entry) || entry.mcp === "recovery") continue;
     const group = groupFor(entry.name);
     if (scope === "Page" && !entry.name.startsWith("Page.")) continue;
     if (scope === "Files" && group !== "Files") continue;
@@ -81,9 +87,9 @@ function index(scope?: "Page" | "Files"): string {
       'help("selectors")',
     ]);
   } else if (scope === "Files") {
-    groups.set("Upload", ["file_upload → egoRepl.uploadDir", 'help("upload")']);
+    groups.set("Upload", ["file_upload → uploadPath(name)", 'help("upload")']);
     groups.set("Download", [
-      "egoRepl.downloadDir → file_download",
+      "downloadPath(name) → file_download",
       'help("download")',
     ]);
   } else {
@@ -91,7 +97,7 @@ function index(scope?: "Page" | "Files"): string {
       (name) => !name.includes(".") && !publicApiEntry(name),
     );
     groups.set("Topics", topics);
-    groups.set("Try", ['help("egoRepl")', 'help("page.click")']);
+    groups.set("Try", ['help("createTaskSpace")', 'help("page.click")']);
   }
   return Array.from(
     groups,
@@ -102,7 +108,7 @@ function index(scope?: "Page" | "Files"): string {
 function detail(name: string): string | undefined {
   if (Object.hasOwn(mcpTopics, name)) return mcpTopics[name];
   if (name.startsWith("Download.")) {
-    return 'Start waiting before the triggering action. To keep a download, call await download.saveAs(egoRepl.downloadDir + "/report.pdf") before the round ends. Temporary downloads expire at round end. See help("download").';
+    return 'Start waiting before the triggering action. To keep a download, call await download.saveAs(downloadPath("report.pdf")) before the round ends. Temporary downloads expire at round end. See help("download").';
   }
   if (name.startsWith("FileChooser.") || name === "Page.waitForFileChooser") {
     return 'Start waiting before the click that creates the input. Use the uploaded file in the same session. See help("upload").';
@@ -111,23 +117,28 @@ function detail(name: string): string | undefined {
     return 'Use CSS pixels. See help("mouse").';
   if (name.startsWith("Page.keyboard.")) return 'See help("keyboard").';
   switch (name) {
+    case "useTaskSpace":
+      return 'After a reset or lost binding, verify the original task is active and under your control. Run console.log(await (await useTaskSpace()).tabs()). See help("recovery").';
+    case "uploadPath":
+      return 'Use the filename returned by file_upload without adding directories, e.g. uploadPath("report.pdf"). Never write to the upload directory. See help("upload").';
+    case "downloadPath":
+      return 'Use a single filename without directories, e.g. downloadPath("report.pdf"). Save the file before the round ends. Use the resulting file reference with file_download. See help("download").';
     case "Page.snapshot":
       return 'Use console.log(await page.snapshot()). Refresh refs after the page changes. See help("selectors").';
     case "Page.waitForEvent":
       return 'Start waiting before the click. Save downloads before this round ends. See help("popups") or help("download").';
     case "Page.setInputFiles":
-      return 'Use the uploaded file in egoRepl.uploadDir. See help("upload").';
+      return 'Use uploadPath(name) with the filename returned by file_upload. See help("upload").';
     case "TaskSpace.handOff":
       return mcpTopics.handoff;
-    case "TaskSpace.waitForControl":
-      return 'Wait for the user to return control in the browser. A chat reply alone does not restore control. See help("handoff").';
     case "TaskSpace.userPage":
       return 'This can be undefined. After control returns, check await task.tabs() for the active Page. See help("handoff").';
     case "TaskSpace.page":
     case "TaskSpace.pages":
     case "TaskSpace.tabs":
-    case "TaskSpace.newPage":
       return 'See help("pages").';
+    case "TaskSpace.newPage":
+      return 'Use var page = await task.newPage() and then await page.goto(url). Reuse that Page for later navigation. See help("pages").';
     case "Page.openedBy":
     case "Page.close":
       return 'Treat Pages marked (user) or with unknown ownership as user Pages. Close them only when the user explicitly asks. See help("pages").';
@@ -137,7 +148,7 @@ function detail(name: string): string | undefined {
     case "Page.evaluate":
       return 'See help("evaluate").';
     case "Page.fetch":
-      return 'With saveAs, the result has savedPath instead of body. Read saved text with the file_download tool using only session and file. Do not fetch it again. See help("network").';
+      return 'Use await page.fetch(url, { saveAs: downloadPath("report.pdf") }). The result has savedPath instead of body. Read saved text with the file_download tool using only session and file. Do not fetch it again. See help("network").';
     case "TaskSpace.cdp":
     case "Page.cdp":
       return 'See help("cdp"). Before clearing browser data, read help("clearing-state"). For permission requests see help("permissions").';
@@ -164,6 +175,9 @@ function lookup(helpers: Record<string, unknown>, query: string): string {
     .replace(/^download\./, "Download.")
     .replace(/^(fileChooser|chooser)\./, "FileChooser.");
   const entry = publicApiEntry(key);
+  if (key === "TaskSpace.waitForControl") {
+    return 'This method is unavailable. MCP waits for control to return. See help("handoff").';
+  }
   if (entry) return available(entry) ? describe(entry) : MCP_TASK_HELP;
   if (Object.hasOwn(mcpTopics, key)) return mcpTopics[key];
   if (name === "legacy" || Object.hasOwn(helpers, name)) return MCP_TASK_HELP;

@@ -92,7 +92,7 @@ const MCP_ERROR_MESSAGES: Partial<Record<EgoErrorCode, string>> = {
   EGO_TASK_SPACE_INACTIVE:
     "The original task is no longer available to this session. Stop browser actions. Do not reopen it by name.",
   EGO_TASK_SPACE_NAME_IN_USE:
-    'The display name is already in use. No new task was created. See help("egoRepl.task").',
+    'The display name is already in use. No new task was created. See help("createTaskSpace").',
   EGO_TASK_SPACE_NOT_FOUND:
     "The original task could not be found. Stop and verify the original task. Do not reopen it by name.",
   EGO_TASK_SPACE_NOT_SELECTED:
@@ -199,7 +199,9 @@ function resolveUserControlMessage(err: unknown): string {
       : undefined;
   if (isMcpMode()) {
     const stop = MCP_ERROR_MESSAGES.EGO_TASK_SPACE_USER_IN_CONTROL;
-    return reason ? `${reason} Let the user handle the prompt. ${stop}` : stop;
+    return reason
+      ? `${reason} Ask the user to handle the prompt and return control in the browser when ready. ${stop}`
+      : stop;
   }
   return reason ? userPromptGuidance(reason) : USER_CONTROL_GUIDANCE;
 }
@@ -222,14 +224,14 @@ export async function probeAgentControl(
     result = await invokeSnapshot();
   } catch (error) {
     if (isEgoUserControlError(error)) return false;
-    if (isMcpMode()) throw buildEgoError(error, "task.waitForControl");
+    if (isMcpMode()) throw buildEgoError(error, "verify task control");
     throw error;
   }
   if (isResolvedEgoError(result)) {
     if (isEgoUserControlError(result)) return false;
     throw buildEgoError(
       result,
-      isMcpMode() ? "task.waitForControl" : undefined,
+      isMcpMode() ? "verify task control" : undefined,
     );
   }
   return true;

@@ -26,7 +26,7 @@ import {
   closeRoundWrites,
   resetRoundFiles,
   roundArtifacts,
-  roundFiles,
+  mcpFileHelpers,
   type RoundFiles,
 } from "./mcp-artifacts.js";
 import {
@@ -39,7 +39,7 @@ import {
 } from "./mcp-context.js";
 import {
   beginTaskRound,
-  mcpTask,
+  verifySessionTask,
   taskResult,
   type TaskSnapshot,
 } from "./mcp-task.js";
@@ -84,19 +84,21 @@ type Round = {
   deadline?: number;
   cleanup?: Promise<boolean>;
   ending?: boolean;
+  verification?: boolean;
 };
 
 const capabilities = [
   "session",
   "events",
   "reset",
-  "egoRepl",
+  "session_task_api",
   "files",
   "screenshot_emit",
   "round_cancel",
   "round_deadline",
   "managed_file_limits",
-  "task_open",
+  "managed_file_paths",
+  "control_wait",
 ];
 let session: Init | undefined;
 let active: Round | undefined;
@@ -242,7 +244,9 @@ function watchCancellation(round: Round): void {
   enterRoundAbortSignal(round.abort.signal, check);
   onAmbientCleanup(closeRoundWrites);
   check();
-  round.abort.signal.throwIfAborted();
+  // Ordinary scripts must never start after cancellation. Only the fixed
+  // verifier handles an early stop itself, before its first native read.
+  if (!round.verification) round.abort.signal.throwIfAborted();
 }
 
 const control = Object.freeze({
@@ -251,17 +255,16 @@ const control = Object.freeze({
     if (session || round.id !== 1)
       throw new Error("Expected a fresh MCP session.");
     const control_dir = requireDirectory(input.control_dir);
-    Object.defineProperty(globalThis, "egoRepl", {
-      value: Object.freeze({
-        task: mcpTask,
-        get uploadDir() {
-          return roundFiles().upload_dir;
-        },
-        get downloadDir() {
-          return roundFiles().download_dir;
-        },
-      }),
-    });
+    // Preloaded CLI helpers are normally wrapped in promises. These two are
+    // synchronous and exist only after a successful MCP initialization.
+    for (const [name, helper] of Object.entries(mcpFileHelpers)) {
+      Object.defineProperty(globalThis, name, {
+        value: helper,
+        writable: true,
+        configurable: true,
+      });
+      if (globalThis.ego?.helpers) globalThis.ego.helpers[name] = helper;
+    }
     session = { version: 1, generation: input.generation, control_dir };
     round.phase = "init";
     setMcpMode(true);
@@ -324,8 +327,21 @@ const control = Object.freeze({
       run_id: input.run_id,
     });
     round.phase = "entered";
+    // Only a host probe omits the file budget and starts with an existing task.
+    round.verification = input.task !== null && input.file_limits === undefined;
     round.run_id = input.run_id;
     watchCancellation(round);
+  },
+  async verifyTask(waitMs: number): Promise<void> {
+    if (
+      !isCurrentRound() ||
+      !active?.verification ||
+      active.ending ||
+      arguments.length !== 1
+    )
+      throw new Error("Task verification requires a dedicated MCP round.");
+    active.verification = false;
+    await verifySessionTask(waitMs);
   },
 });
 
@@ -344,6 +360,14 @@ function start({ id }: ScriptEvent): void {
   if (id >= 3) process.stdout.write(OUTPUT_MARKER);
 }
 
+// Only descriptive fields may be shortened. Keep identifiers, ownership,
+// status and file references intact for the server's 512 KiB receipt check.
+function summaryText(value: string, limit: number): string {
+  return value.length > limit
+    ? value.slice(0, limit).toWellFormed() + "…"
+    : value.toWellFormed();
+}
+
 function diagnostic(error: unknown) {
   appendPageMethodHint(error);
   try {
@@ -352,11 +376,16 @@ function diagnostic(error: unknown) {
       [value?.error_code, value?.code, value?.name].find(nonEmpty) ?? "Error";
     const message = nonEmpty(value?.message) ? value.message : String(error);
     const operation = nonEmpty(value?.operation) ? value.operation : undefined;
-    const details =
-      value?.details === undefined
-        ? undefined
-        : JSON.parse(JSON.stringify(value.details));
-    return { code, message, operation, details };
+    const details = JSON.stringify(value?.details);
+    return {
+      code: summaryText(code, 256),
+      message: summaryText(message, 8192),
+      operation: operation && summaryText(operation, 256),
+      details:
+        details && Buffer.byteLength(details) <= 16 * 1024
+          ? JSON.parse(details)
+          : undefined,
+    };
   } catch {
     return {
       code: "Error",
@@ -403,7 +432,10 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
   const entered = round.phase === "entered";
   const result = entered
     ? taskResult(!!thrown)
-    : { task: null, pages: [], control: undefined };
+    : { task: null, pages: [], control: undefined, uncertain: false };
+  // A takeover can arrive after finish() has already closed some tabs.
+  // The first control signal protects output, but cannot certify the action.
+  if (result.uncertain) freezeUnconfirmedRound();
   if (entered && !thrown && !hardStop()) await runRoundFinalizers(deadline);
   if (!isCurrentRound()) return;
   // A prior takeover still suppresses all output, but it cannot turn an
@@ -433,8 +465,13 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
     execution: { entered, status },
     task: result.task,
     control: blocked ? undefined : result.control,
-    pages: stop ? [] : result.pages,
-    notices,
+    pages: stop
+      ? []
+      : result.pages.map((p) => ({
+          ...p,
+          title: p.title && summaryText(p.title, 128),
+        })),
+    notices: notices.slice(0, 8).map((note) => summaryText(note, 512)),
     artifacts: stop ? [] : roundArtifacts(),
     error: handedOff
       ? null

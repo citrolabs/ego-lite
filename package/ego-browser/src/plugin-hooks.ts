@@ -49,14 +49,17 @@ export function notifyPageTouched(page: unknown, task: unknown): void {
 }
 
 const ambientAbort = new AsyncLocalStorage<AbortSignal>();
-const roundChecks = new WeakMap<AbortSignal, () => void>();
+const roundChecks = new WeakMap<
+  AbortSignal,
+  { signal: AbortSignal; check: () => void }
+>();
 
 /** Bind the rest of a synchronous script prefix and its async continuations. */
 export function enterRoundAbortSignal(
   signal: AbortSignal,
   check: () => void,
 ): void {
-  roundChecks.set(signal, check);
+  roundChecks.set(signal, { signal, check });
   ambientAbort.enterWith(signal);
 }
 
@@ -65,7 +68,17 @@ export function enterRoundAbortSignal(
  * aborts (a timed-out site plugin must not reach the browser later).
  */
 export function runWithAbortSignal<T>(signal: AbortSignal, fn: () => T): T {
+  // Nested plugins own their cleanup and timeout, but must still check the
+  // original MCP deadline and cancellation marker before each SDK operation.
+  const parent = ambientAbort.getStore();
+  const round = parent && roundChecks.get(parent);
+  if (round) roundChecks.set(signal, round);
   return ambientAbort.run(signal, fn);
+}
+
+/** Only the host round can supply this reason, never a plugin timeout. */
+export function roundAbortReason(signal?: AbortSignal): Error | undefined {
+  return signal && roundChecks.get(signal)?.signal.reason;
 }
 
 /** The abort signal of the code running now, if it set one. */
@@ -83,7 +96,7 @@ export function throwIfAmbientAborted(): void {
   const signal = ambientAbort.getStore();
   // A synchronous script or a busy microtask queue can delay the timer.
   // Recheck at the next SDK boundary before sending another operation.
-  if (signal && !signal.aborted) roundChecks.get(signal)?.();
+  if (signal && !signal.aborted) roundChecks.get(signal)?.check();
   signal?.throwIfAborted();
 }
 

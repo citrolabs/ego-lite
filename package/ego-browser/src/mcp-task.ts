@@ -1,8 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { browserEgo, setMcpEventCapture } from "./browser-runtime.js";
+import {
+  browserEgo,
+  runDialogRecovery,
+  setMcpEventCapture,
+} from "./browser-runtime.js";
 import { buildEgoError, egoErrorCode, invokeEgo } from "./ego-errors.js";
 import {
   assertCurrentRound,
+  assertMcpOperation,
   isStaleRound,
   setMcpTaskGuard,
   markMcpUserBoundary,
@@ -16,15 +21,20 @@ import {
 import { peekUnhandledPageNotices } from "./page-discovery.js";
 import { runtimeInstanceId } from "./page-ledger.js";
 import {
+  captureTaskSpaceUserBoundary,
   createTaskSpaceHandle,
   initializeTaskSpaceHandle,
   touchTaskSpaceForRound,
   type TaskSpace,
 } from "./page-model.js";
 import { roundSpaceStatus, type RoundSpaceState } from "./round-status.js";
-import { throwIfAmbientAborted } from "./plugin-hooks.js";
+import {
+  abortableSleep,
+  ambientAbortSignal,
+  throwIfAmbientAborted,
+} from "./plugin-hooks.js";
 
-type TaskOptions = { name?: string; profileId?: string };
+type TaskOptions = { name: string; profileId?: string };
 export type TaskSnapshot = {
   id: number;
   browser_instance: string;
@@ -43,8 +53,7 @@ export type TaskSnapshot = {
 // that Runtime, never the writable properties of a public handle.
 let binding: TaskSnapshot | null = null;
 let handle: TaskSpace | undefined;
-let requested: TaskOptions | undefined;
-let resolving: Promise<TaskSpace> | undefined;
+let resolving = false;
 let creating = false;
 let finishing = false;
 let lostControl = false;
@@ -54,21 +63,25 @@ let controlChange: "handed_off" | "returned" | undefined;
 function unavailable(message: string): Error {
   return Object.assign(new Error(message), {
     error_code: "EGO_MCP_OUTCOME_UNKNOWN",
-    operation: "egoRepl.task",
+    operation:
+      creating || binding?.state === "pending"
+        ? "createTaskSpace"
+        : "useTaskSpace",
   });
 }
 
-function assertCompatible({ name, profileId }: TaskOptions): void {
+// A delayed response from an earlier read must never undo a handoff.
+// Only the next program can verify that control has been returned.
+function assertTaskRunning(): void {
   if (
-    (name && name !== binding?.name && name !== requested?.name) ||
-    (profileId &&
-      profileId !== binding?.profileId &&
-      profileId !== requested?.profileId)
-  ) {
-    throw new Error(
-      "This session already has a different task name or profile.",
-    );
-  }
+    controlChange === "handed_off" ||
+    lostControl ||
+    hardStop() ||
+    finishing ||
+    binding?.state === "finished" ||
+    binding?.state === "invalid"
+  )
+    throw new Error("The current task has stopped.");
 }
 
 export function beginTaskRound(snapshot: TaskSnapshot | null): void {
@@ -111,7 +124,10 @@ export function beginTaskRound(snapshot: TaskSnapshot | null): void {
   lostControl = false;
   setMcpTaskGuard({
     userInControl: () =>
-      binding?.state === "user_control" || lostControl || !!hardStop(),
+      controlChange === "handed_off" ||
+      binding?.state === "user_control" ||
+      lostControl ||
+      !!hardStop(),
     lostControl() {
       lostControl = true;
       setMcpEventCapture(false);
@@ -119,28 +135,9 @@ export function beginTaskRound(snapshot: TaskSnapshot | null): void {
       if (binding) markMcpUserBoundary(binding.id);
     },
     async select(spaceId) {
-      if (
-        spaceId !== binding?.id ||
-        binding.state === "finished" ||
-        finishing ||
-        lostControl ||
-        hardStop()
-      ) {
+      if (spaceId !== binding?.id)
         throw new Error("This session cannot operate that task.");
-      }
-      // A new native gate lease may start after a takeover in this program.
       await verifyOwnership(binding);
-    },
-    async probe(spaceId) {
-      if (
-        spaceId !== binding?.id ||
-        binding.state === "finished" ||
-        finishing ||
-        lostControl ||
-        hardStop()
-      )
-        throw new Error("The original task is unavailable.");
-      return verifyOwnership(binding, true);
     },
     handOff() {
       binding.state = "user_control";
@@ -159,8 +156,9 @@ export function beginTaskRound(snapshot: TaskSnapshot | null): void {
 
 /** Native creation omits the Profile and ownership. Look up only by numeric id. */
 async function readSpace(snapshot: TaskSnapshot) {
-  const response = await invokeEgo("egoRepl.task", () =>
-    browserEgo().listTaskSpaces(),
+  const response = await invokeEgo(
+    snapshot.state === "pending" ? "createTaskSpace" : "useTaskSpace",
+    () => browserEgo().listTaskSpaces(),
   );
   if (!Array.isArray(response?.taskSpaces))
     throw unavailable("Task ownership could not be verified.");
@@ -176,11 +174,11 @@ async function verifyOwnership(
   snapshot: TaskSnapshot,
   waiting = false,
 ): Promise<boolean> {
+  assertTaskRunning();
   const space = await readSpace(snapshot);
   throwIfAmbientAborted();
   if (isStaleRound()) throw new Error("This SDK round has ended.");
-  if (lostControl || hardStop())
-    throw new Error("The current task has stopped.");
+  assertTaskRunning();
   if (
     !space ||
     (snapshot.profileId && space.profileId !== snapshot.profileId) ||
@@ -191,7 +189,7 @@ async function verifyOwnership(
     snapshot.state = "invalid";
     throw buildEgoError(
       { error_code: "EGO_TASK_SPACE_INACTIVE" },
-      "egoRepl.task",
+      "useTaskSpace",
     );
   }
   if (typeof space.profileId !== "string" || !space.profileId.trim())
@@ -205,7 +203,7 @@ async function verifyOwnership(
     if (waiting) return false;
     throw buildEgoError(
       { error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" },
-      "egoRepl.task",
+      "useTaskSpace",
     );
   }
   if (space.ownership !== "agent")
@@ -243,12 +241,11 @@ function boundHandle(snapshot: TaskSnapshot): TaskSpace {
 async function create({ name, profileId }: TaskOptions): Promise<TaskSnapshot> {
   const ego = browserEgo();
   const suffix = () => randomBytes(3).toString("hex");
-  const base = name ?? `Ego ${suffix()}`;
   for (let attempt = 0; attempt < 3; attempt++) {
-    const title = attempt === 0 ? base : `${base} · ${suffix()}`;
+    const title = attempt === 0 ? name : `${name} · ${suffix()}`;
     creating = true;
     try {
-      const result = await invokeEgo("egoRepl.task", () =>
+      const result = await invokeEgo("createTaskSpace", () =>
         profileId === undefined
           ? ego.createTaskSpace(title)
           : ego.createTaskSpace(title, profileId),
@@ -285,60 +282,101 @@ async function create({ name, profileId }: TaskOptions): Promise<TaskSnapshot> {
   throw unavailable("Task creation did not complete.");
 }
 
-async function resolveTask(options: TaskOptions): Promise<TaskSpace> {
-  const created = !binding;
-  const snapshot = binding ?? (await create(options));
-  await verifyOwnership(snapshot);
-  const task = handle ?? boundHandle(snapshot);
-  await initializeTaskSpaceHandle(task, { created });
-  throwIfAmbientAborted();
-  assertCurrentRound();
-  snapshot.state = "active";
-  handle = task;
-  touchTaskSpaceForRound(task);
-  return task;
-}
-
-export async function mcpTask(options: TaskOptions = {}): Promise<TaskSpace> {
+async function resolveTask(
+  options?: TaskOptions,
+  waitMs = 0,
+): Promise<TaskSpace> {
   assertCurrentRound();
   throwIfAmbientAborted();
-  if (
-    !options ||
-    typeof options !== "object" ||
-    Array.isArray(options) ||
-    Object.keys(options).some((key) => key !== "name" && key !== "profileId")
-  ) {
-    throw new TypeError("egoRepl.task accepts only {name?, profileId?}.");
-  }
-  const { name, profileId } = options;
-  for (const value of [name, profileId]) {
-    if (value !== undefined && (typeof value !== "string" || !value.trim()))
-      throw new TypeError("Task name and profileId must be non-empty strings.");
-  }
-  if (lostControl || hardStop() || finishing || binding?.state === "finished")
-    throw new Error("The current task has stopped.");
-  if (binding?.state === "user_control" && (name || profileId)) {
-    throw buildEgoError(
-      { error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" },
-      "egoRepl.task",
+  assertTaskRunning();
+  if (creating || resolving)
+    throw new Error(
+      "A task operation is already in progress. Await it before continuing.",
     );
-  }
-  if (binding || resolving) assertCompatible({ name, profileId });
-  if (resolving) return resolving;
-  if (
-    creating ||
-    (binding && binding.state !== "active" && binding.state !== "user_control")
-  ) {
+  if (options && binding)
+    throw new Error(
+      "This session already has a task. Reuse its handle or call await useTaskSpace() to recover it.",
+    );
+  if (!options && !binding)
+    throw new Error(
+      "This session has no task to restore. Use await createTaskSpace(name) for a new task.",
+    );
+  if (binding && binding.state !== "active" && binding.state !== "user_control")
     throw unavailable(
       "The original task could not be verified. Stop and check the original operation.",
     );
-  }
-  if (!binding) requested = { name, profileId };
-  resolving = resolveTask({ name, profileId });
+
+  resolving = true;
   try {
-    return await resolving;
+    const snapshot = options ? await create(options) : binding;
+    const returning = snapshot.state === "user_control";
+    // Until the browser provides a control-change notification, observe only
+    // the original space's ownership. Never select or read tabs while waiting.
+    const deadline = Date.now() + waitMs;
+    while (!(await verifyOwnership(snapshot, true))) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0)
+        throw buildEgoError(
+          { error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" },
+          "useTaskSpace",
+        );
+      await abortableSleep(Math.min(1_000, remaining));
+    }
+    const task = handle ?? boundHandle(snapshot);
+    if (returning)
+      await runDialogRecovery(() => captureTaskSpaceUserBoundary(task));
+    await initializeTaskSpaceHandle(task, { created: !!options });
+    throwIfAmbientAborted();
+    assertCurrentRound();
+    assertTaskRunning();
+    snapshot.state = "active";
+    handle = task;
+    touchTaskSpaceForRound(task);
+    return task;
   } finally {
-    resolving = undefined;
+    resolving = false;
+  }
+}
+
+export function createSessionTask(name: string, profileId?: string) {
+  assertMcpOperation();
+  return resolveTask({ name, profileId });
+}
+
+export function useSessionTask() {
+  assertMcpOperation();
+  return resolveTask();
+}
+
+/** Called only by a host verification round, never via an installed helper. */
+export async function verifySessionTask(waitMs: number): Promise<void> {
+  if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 15_000)
+    throw new TypeError("Invalid control wait.");
+  try {
+    await resolveTask(undefined, waitMs);
+  } catch (error) {
+    // The host can stop observing a confirmed handoff. Before ownership
+    // changes this probe only reads the space list. Keep the session paused
+    // until a later probe verifies a return. Never infer one from cancellation.
+    if (
+      waitMs > 0 &&
+      binding?.state === "user_control" &&
+      !hardStop() &&
+      error === ambientAbortSignal()?.reason &&
+      error?.code === "EGO_MCP_CANCELLED"
+    )
+      throw buildEgoError(
+        { error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" },
+        "useTaskSpace",
+      );
+    // A failed host probe cannot be rescued by a second, round-end read.
+    // Preserve an explicit control or closure signal already received.
+    if (!hardStop())
+      markHardStop(
+        "The original task could not be verified.",
+        "EGO_MCP_OUTCOME_UNKNOWN",
+      );
+    throw error;
   }
 }
 
@@ -392,7 +430,7 @@ export function taskResult(thrown: boolean) {
   if (lostControl && !hardStop())
     buildEgoError({ error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" });
   const status = binding && roundSpaceStatus(binding.id);
-  const unfinished = creating || finishing || !!resolving;
+  const unfinished = creating || finishing || resolving;
   const previous = binding?.state;
   if (binding && binding.state !== "finished" && binding.state !== "pending") {
     binding.state = observedState(status?.state, unfinished);
@@ -410,11 +448,6 @@ export function taskResult(thrown: boolean) {
   }
   const uncertain =
     unfinished || binding?.state === "pending" || binding?.state === "unknown";
-  if (uncertain)
-    markHardStop(
-      "The task operation was not confirmed. Stop and verify the original run.",
-      "EGO_MCP_OUTCOME_UNKNOWN",
-    );
   const notices = peekUnhandledPageNotices();
   const pages = (status?.pages ?? []).map(
     ({ label, title, active, openedBy, targetId }) => ({
@@ -428,5 +461,5 @@ export function taskResult(thrown: boolean) {
       )?.openerLabel,
     }),
   );
-  return { task: binding ? { ...binding } : null, pages, control };
+  return { task: binding ? { ...binding } : null, pages, control, uncertain };
 }

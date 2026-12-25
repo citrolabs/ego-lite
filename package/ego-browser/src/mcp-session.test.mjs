@@ -246,19 +246,24 @@ async function embedded(scenario, modules, option) {
       "session",
       "events",
       "reset",
-      "egoRepl",
+      "session_task_api",
       "files",
       "screenshot_emit",
       "round_cancel",
       "round_deadline",
       "managed_file_limits",
-      "task_open",
+      "managed_file_paths",
+      "control_wait",
     ]);
     assert.equal(init.out + probe.out, "");
     await scenario(
       {
         assert,
         run,
+        verify: (waitMs = 0) =>
+          run(() => globalThis.__egoMcp.verifyTask(waitMs), {
+            file_limits: undefined,
+          }),
         fs,
         join,
         read,
@@ -284,12 +289,12 @@ async function embedded(scenario, modules, option) {
 test("round cancellation before begin blocks user code and does not poison later runs", () =>
   check(async ({ assert, fs, join, run, control_dir, calls }) => {
     fs.writeFileSync(join(control_dir, "3.cancel"), "");
-    const early = await run(() => egoRepl.task());
+    const early = await run(() => createTaskSpace("test"));
     assert.equal(early.error.code, "EGO_MCP_CANCELLED");
     assert.equal(early.execution.status, "failed");
     assert.equal(early.task, null);
     assert.equal(calls.length, 0);
-    const live = await run(() => egoRepl.task());
+    const live = await run(() => createTaskSpace("test"));
     assert.equal(live.task.state, "active");
     assert.equal(live.execution.status, "completed");
   }));
@@ -297,9 +302,9 @@ test("round cancellation before begin blocks user code and does not poison later
 test("round cancellation aborts SDK waits, preserves the task and releases the next round", () =>
   check(async ({ assert, fs, join, run, control_dir, modules, input }) => {
     const { abortableSleep } = await import(modules + "plugin-hooks.js");
-    const created = await run(() => egoRepl.task());
+    const created = await run(() => createTaskSpace("test"));
     const cancelled = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await useTaskSpace();
       fs.writeFileSync(join(control_dir, "4.cancel"), "");
       await abortableSleep(5000);
       await task.page("p1").keyboard.press("Enter");
@@ -309,7 +314,7 @@ test("round cancellation aborts SDK waits, preserves the task and releases the n
     assert.deepEqual(cancelled.task, created.task);
     assert.deepEqual(input, []);
     const done = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await useTaskSpace();
       await task.finish({ keep: [] });
     });
     assert.equal(done.task.state, "finished");
@@ -336,9 +341,9 @@ for (const replies of [true, false]) {
             );
           }, 250);
       };
-      const created = await run(() => egoRepl.task());
+      const created = await run(() => createTaskSpace("test"));
       const interrupted = await run(async () => {
-        const page = (await egoRepl.task()).page("p1");
+        const page = (await useTaskSpace()).page("p1");
         await page.evaluate("pendingEvaluation()");
       });
       if (reply) {
@@ -346,7 +351,7 @@ for (const replies of [true, false]) {
         assert.equal(interrupted.error.code, "EGO_MCP_CANCELLED");
         assert.deepEqual(interrupted.task, created.task);
         assert.equal(
-          (await run(() => egoRepl.task())).execution.status,
+          (await run(() => useTaskSpace())).execution.status,
           "completed",
         );
       } else {
@@ -390,9 +395,9 @@ for (const [release, reply] of [
             }, 250);
           }
         };
-        await run(() => egoRepl.task());
+        await run(() => createTaskSpace("test"));
         const result = await run(async () => {
-          const page = (await egoRepl.task()).page("p1");
+          const page = (await useTaskSpace()).page("p1");
           if (release === "keyUp") await page.keyboard.press("Enter");
           else await page.mouse.click(12, 12);
         });
@@ -401,7 +406,7 @@ for (const [release, reply] of [
         if (reply === "success") {
           assert.equal(result.error.code, "EGO_MCP_CANCELLED");
           assert.equal(
-            (await run(() => egoRepl.task())).execution.status,
+            (await run(() => useTaskSpace())).execution.status,
             "completed",
           );
         } else {
@@ -426,9 +431,9 @@ test("host cancellation still waits for a command that timed out locally", () =>
         return;
       return native(payload);
     };
-    await run(() => egoRepl.task());
+    await run(() => createTaskSpace("test"));
     const interrupted = await run(async () => {
-      const page = (await egoRepl.task()).page("p1");
+      const page = (await useTaskSpace()).page("p1");
       await assert.rejects(page.evaluate("silentEvaluation()"), /timed out/);
       fs.writeFileSync(join(control_dir, "4.cancel"), "");
       await abortableSleep(5000);
@@ -451,18 +456,21 @@ test("invalid and expired round deadlines never reach user statements", () =>
       1.25,
       Number.MAX_SAFE_INTEGER + 1,
     ]) {
-      const result = await run(() => egoRepl.task(), { deadline_ms });
+      const result = await run(() => createTaskSpace("test"), { deadline_ms });
       assert.equal(result.execution.entered, false);
       assert.match(result.error.message, /deadline_ms/);
     }
-    const expired = await run(() => egoRepl.task(), {
+    const expired = await run(() => createTaskSpace("test"), {
       deadline_ms: Date.now() - 1,
     });
     assert.equal(expired.error.code, "EGO_MCP_TIMEOUT");
     assert.equal(expired.execution.status, "failed");
     assert.equal(expired.task, null);
     assert.deepEqual(calls, []);
-    assert.equal((await run(() => egoRepl.task())).task.state, "active");
+    assert.equal(
+      (await run(() => createTaskSpace("test"))).task.state,
+      "active",
+    );
   }));
 
 test("an overdue timer cannot let the next SDK command through", () =>
@@ -495,7 +503,7 @@ test("short round budgets stop SDK waits, disarm them and allow follow-ups", () 
   check(async ({ assert, run, calls, input }) => {
     let page;
     const initial = await run(async () => {
-      page = (await egoRepl.task()).page("p1");
+      page = (await createTaskSpace("test")).page("p1");
     });
     for (const wait of [
       () => page.waitForTimeout(5000),
@@ -540,7 +548,7 @@ test("a caught interruption stops SDK work without claiming that user JS exited"
   check(async ({ assert, run, fs, join, control_dir, input }) => {
     let continued = false;
     const result = await run(async () => {
-      const page = (await egoRepl.task()).page("p1");
+      const page = (await createTaskSpace("test")).page("p1");
       fs.writeFileSync(join(control_dir, "3.cancel"), "");
       await assert.rejects(page.waitForEvent("popup"), {
         code: "EGO_MCP_CANCELLED",
@@ -579,7 +587,7 @@ for (const exit of [
       };
       const result = await run(
         async () => {
-          await (await egoRepl.task()).page("p1").screenshot();
+          await (await createTaskSpace("test")).page("p1").screenshot();
           console.log("withhold this");
           const command = browserCdp(
             "Runtime.evaluate",
@@ -604,7 +612,7 @@ for (const exit of [
       assert.equal(result.out, "[ego-mcp-v1]\n");
       for (const key of ["pages", "artifacts", "notices"])
         assert.deepEqual(result[key], []);
-      const later = await run(() => egoRepl.task());
+      const later = await run(() => useTaskSpace());
       assert.equal(later.execution.entered, false);
       assert.equal(sends, 1);
     }, exit),
@@ -696,7 +704,7 @@ test("late cleanup releases use the original ACK even after their local timer ex
       }, 1050);
     };
     const result = await run(async () => {
-      const page = (await egoRepl.task()).page("p1");
+      const page = (await createTaskSpace("test")).page("p1");
       await page.keyboard.down("Shift");
       await page.mouse.down();
     });
@@ -716,7 +724,10 @@ test("a cancelled read-only probe does not turn a stopped wait into an uncertain
     };
     const result = await run(() => browserCdp("Page.getFrameTree", {}, "s_A"));
     assert.equal(result.error.code, "EGO_MCP_CANCELLED");
-    assert.equal((await run(() => egoRepl.task())).task.state, "active");
+    assert.equal(
+      (await run(() => createTaskSpace("test"))).task.state,
+      "active",
+    );
   }));
 
 test("an id-less native send error cannot settle concurrent browser commands", () =>
@@ -821,150 +832,80 @@ test("MCP handshake, lexical reuse, script errors and isolation of detached outp
     assert.match(wrong.error.message, /cannot be verified/);
   }));
 
-test("task.open uses a verified new tab once and returns a usable Page", () =>
-  check(async ({ assert, run, calls, tabs }) => {
-    tabs[0].url = "about:blank";
-    const record = await run(async () => {
-      const task = await egoRepl.task();
-      await assert.rejects(task.open(" "), /URL/);
-      await assert.rejects(task.open("https://a.test", {}), /URL/);
-      const [one, two] = await Promise.all([
-        task.open("https://a.test"),
-        task.open("https://b.test"),
-      ]);
-      assert.equal(one.label, "p1");
-      assert.equal(two.label, "p2");
-      await one.info();
-    });
-    assert.equal(record.execution.status, "completed", record.error?.message);
-    assert.deepEqual(
-      record.pages.map((page) => page.openedBy),
-      ["agent", "agent"],
-    );
-    assert.deepEqual(
-      calls.filter(([method]) => method === "Page.navigate"),
-      [
-        ["Page.navigate", { url: "https://a.test" }, "s_A"],
-        ["Page.navigate", { url: "https://b.test" }, "s_B"],
-      ],
-    );
-  }));
-
-test("the MCP quick start navigates a fresh Page once for a blocked extension only", () =>
-  check(async ({ assert, run, calls, tabs, blockStartPage }) => {
-    const url = "https://example.test";
-    const open = async () => {
-      const task = await egoRepl.task();
-      const page = await task.open(url);
-      console.log(page.label);
-    };
-    blockStartPage();
-    const record = await run(open);
-    assert.equal(record.execution.status, "completed", record.error?.message);
-    assert.equal(record.out, "[ego-mcp-v1]\np2\n");
-    assert.deepEqual(
-      calls
-        .filter(([method]) => method === "Target.attachToTarget")
-        .map(([, params]) => params.targetId),
-      ["A", "B"],
-    );
-    assert.deepEqual(
-      tabs.map((t) => t.targetId),
-      ["A", "B"],
-    );
-    assert.deepEqual(
-      calls.filter(([method]) => method === "Page.navigate"),
-      [["Page.navigate", { url }, "s_B"]],
-    );
-  }));
-
-test("task.open does not retry denied attachments, failed navigations or a takeover", () => {
-  for (const failure of ["denied", "navigate", "takeover", "changed"]) {
+for (const scenario of [
+  "blank",
+  "extension",
+  "business",
+  "takeover",
+  "navigation",
+]) {
+  test(`newPage quick start leaves the initial Page alone (${scenario})`, () =>
     check(
-      async ({ assert, run, calls, tabs, blockStartPage, spaces }, failure) => {
-        if (failure === "denied") blockStartPage("Not allowed");
-        if (failure === "takeover") blockStartPage();
-        const send = ego.sendCDPMessage.bind(ego);
+      async (
+        { assert, run, calls, tabs, spaces, blockStartPage },
+        scenario,
+      ) => {
+        if (scenario === "business") tabs[0].url = "https://user.test/";
+        if (scenario === "extension") blockStartPage();
+        const native = ego.sendCDPMessage.bind(ego);
         ego.sendCDPMessage = (payload) => {
           const { id, method, params, sessionId } = JSON.parse(payload);
-          if (method === "Target.attachToTarget") {
-            if (failure === "takeover")
-              spaces.at(-1).ownership = "agentDelegatedToUser";
-            if (failure === "changed") tabs[0].url = "https://user.test/";
-          }
-          if (method === "Page.navigate" && failure === "navigate") {
+          if (scenario === "takeover" && method === "Target.attachToTarget")
+            spaces.at(-1).ownership = "agentDelegatedToUser";
+          if (scenario === "navigation" && method === "Page.navigate") {
             calls.push([method, params, sessionId]);
-            const error = {
-              code: -32000,
-              message:
-                "ego-browser blocks CDP access to all extensions by default.",
-            };
             return queueMicrotask(() =>
-              ego.onCDPMessage(JSON.stringify({ id, error })),
+              ego.onCDPMessage(
+                JSON.stringify({
+                  id,
+                  error: { code: -32000, message: "navigation failed" },
+                }),
+              ),
             );
           }
-          return send(payload);
+          return native(payload);
         };
-        const record = await run(async () =>
-          (await egoRepl.task()).open("https://example.test"),
-        );
+        const result = await run(async () => {
+          const task = await createTaskSpace("test");
+          assert.equal(typeof task.open, "undefined");
+          const page = await task.newPage();
+          await page.goto("https://example.test");
+          assert.equal(page.label, "p2");
+        });
         assert.equal(
-          record.execution.status,
-          failure === "takeover" ? "stopped" : "failed",
+          result.execution.status,
+          scenario === "takeover"
+            ? "stopped"
+            : scenario === "navigation"
+              ? "failed"
+              : "completed",
+          result.error?.message,
         );
-        if (failure === "takeover")
-          assert.equal(record.task.state, "user_control");
-        if (failure === "denied")
-          assert.equal(record.error.message, "Not allowed");
-        if (failure === "changed")
-          assert.match(record.error.message, /start page changed/);
-        assert.equal(tabs.length, 1);
-        assert.equal(
-          calls.filter(([method]) => method === "Page.navigate").length,
-          failure === "navigate" ? 1 : 0,
+        assert.equal(tabs.length, 2);
+        assert.deepEqual(
+          calls
+            .filter(([method]) => method === "Target.attachToTarget")
+            .map(([, params]) => params.targetId),
+          ["B"],
         );
+        assert.deepEqual(
+          calls.filter(([method]) => method === "Page.navigate"),
+          scenario === "takeover"
+            ? []
+            : [["Page.navigate", { url: "https://example.test" }, "s_B"]],
+        );
+        if (scenario === "business")
+          assert.equal(result.pages[0].openedBy, "unknown");
       },
-      failure,
-    );
-  }
-});
-
-test("task.open never navigates a business page, a recovered page, or a replacement blank tab", () => {
-  for (const scenario of ["business", "later", "replaced", "restored"]) {
-    check(async ({ assert, run, tabs, spaces, calls }, scenario) => {
-      const options = {};
-      if (scenario === "business") tabs[0].url = "https://user.test/";
-      if (scenario === "later") await run(() => egoRepl.task());
-      if (scenario === "restored") {
-        const space = { id: 12, name: "Existing", profileId: "Default" };
-        spaces.push({ ...space, ownership: "agent" });
-        options.task = {
-          ...space,
-          browser_instance: "browser-host:" + process.ppid,
-          state: "active",
-        };
-      }
-      const result = await run(async () => {
-        const task = await egoRepl.task();
-        if (scenario === "replaced") tabs[0].targetId = "personal";
-        await task.open("https://destination.test");
-      }, options);
-      assert.equal(result.execution.status, "completed", result.error?.message);
-      if (scenario !== "later")
-        assert.equal(result.pages[0].openedBy, "unknown");
-      assert.deepEqual(
-        calls.filter(([method]) => method === "Page.navigate"),
-        [["Page.navigate", { url: "https://destination.test" }, "s_B"]],
-      );
-    }, scenario);
-  }
-});
+      scenario,
+    ));
+}
 
 test("an uncaught extension denial preserves the start page and offers safe recovery", () =>
   check(async ({ assert, run, calls, tabs, spaces, blockStartPage }) => {
     blockStartPage();
     const failed = await run(
-      'const page = egoRepl.task().then(t => t.page("p1")); page.then(p => p.goto("https://example.test"))',
+      'const page = createTaskSpace("test").then(t => t.page("p1")); page.then(p => p.goto("https://example.test"))',
     );
     assert.equal(failed.execution.status, "failed");
     assert.equal(failed.task.state, "active");
@@ -974,7 +915,7 @@ test("an uncaught extension denial preserves the start page and offers safe reco
     );
     assert.match(
       failed.error.message,
-      /fresh name[\s\S]*const sitePage = await \(await egoRepl\.task\(\)\)\.newPage\(\)[\s\S]*await sitePage\.goto/,
+      /fresh name[\s\S]*var sitePage = await \(await useTaskSpace\(\)\)\.newPage\(\)[\s\S]*await sitePage\.goto/,
     );
     assert.doesNotMatch(
       failed.error.message,
@@ -987,7 +928,7 @@ test("an uncaught extension denial preserves the start page and offers safe reco
     assert.equal(tabs.length, 1);
     assert.ok(!calls.some(([method]) => method === "Page.navigate"));
     const next = await run(async () => {
-      const sitePage = await (await egoRepl.task()).newPage();
+      const sitePage = await (await useTaskSpace()).newPage();
       await sitePage.goto("https://example.test");
     });
     assert.equal(next.execution.status, "completed", next.error?.message);
@@ -1011,23 +952,34 @@ test("one task, duplicate names, CLI guards and cross-round page inventory", () 
   check(async ({ assert, run, calls, tabs, spaces }) => {
     let task, page;
     const first = await run(async () => {
-      const creating = egoRepl.task({
-        name: "Unrelated",
-        profileId: "Profile 2",
-      });
-      const same = egoRepl.task();
-      await assert.rejects(egoRepl.task({ profileId: "Other" }), /different/);
+      assert.equal(typeof globalThis.egoRepl, "undefined");
+      await assert.rejects(useTaskSpace(), /no task to restore/);
+      await assert.rejects(createTaskSpace(" "), /non-empty/);
+      await assert.rejects(
+        createTaskSpace("test", { profileId: " " }),
+        /non-empty/,
+      );
+      await assert.rejects(
+        createTaskSpace("test", { name: "extra" }),
+        /unknown option/,
+      );
+      await assert.rejects(createTaskSpace("test", {}, true), /only name/);
+      const creating = createTaskSpace("Unrelated", { profileId: "Profile 2" });
+      await assert.rejects(createTaskSpace("Unrelated"), /progress|already/);
       task = await creating;
-      assert.equal(await same, task);
-      assert.equal(await egoRepl.task({ name: "Unrelated" }), task);
+      assert.equal(await ego.helpers.useTaskSpace(), task);
+      await assert.rejects(createTaskSpace("Unrelated"), /already/);
+      await assert.rejects(ego.helpers.createTaskSpace("different"), /already/);
+      for (const arg of ["Unrelated", 2, 12, undefined, null]) {
+        await assert.rejects(useTaskSpace(arg), /no arguments/);
+      }
+      await assert.rejects(__egoMcp.verifyTask(0), /dedicated/);
       page = task.page("p1");
       assert.equal(Reflect.set(task, "id", 2), false);
       assert.equal(Reflect.set(page, "spaceId", 2), false);
       for (const fn of [
         listTaskSpaces,
         claimTaskSpace,
-        createTaskSpace,
-        useTaskSpace,
         takeOverTaskSpace,
         ego.helpers.switchTaskSpace,
       ]) {
@@ -1084,7 +1036,7 @@ test("MCP recovers only a verified browser instance, numeric task and profile", 
     let task;
     const restored = await run(
       async () => {
-        task = await egoRepl.task();
+        task = await useTaskSpace();
         await task.tabs();
       },
       { task: snapshot },
@@ -1099,11 +1051,131 @@ test("MCP recovers only a verified browser instance, numeric task and profile", 
     assert.equal(calls.filter(([method]) => method === "create").length, 0);
   }));
 
+test("the host probe uses the original binding even when public helpers are shadowed", () =>
+  check(async ({ assert, run, verify, calls, spaces }) => {
+    const empty = await verify(0);
+    assert.equal(empty.execution.status, "failed");
+    assert.equal(empty.task, null);
+    assert.equal(calls.length, 0);
+    const created = await run(() => createTaskSpace("test"));
+    assert.equal(created.task.id, 12);
+    globalThis.useTaskSpace = globalThis.createTaskSpace = () => {
+      throw new Error("shadowed");
+    };
+    const active = await verify(0);
+    assert.equal(active.execution.status, "completed", active.error?.message);
+    assert.deepEqual(active.task, created.task);
+    spaces.pop();
+    const gone = await verify(0);
+    assert.equal(gone.execution.status, "stopped");
+    assert.equal(gone.task.state, "invalid");
+    assert.equal(gone.error.code, "EGO_TASK_SPACE_INACTIVE");
+    assert.equal(calls.filter(([name]) => name === "create").length, 1);
+  }));
+
+test("cancelling a handoff wait preserves the paused binding until a verified return", () =>
+  check(
+    async ({ assert, run, verify, spaces, calls, fs, join, control_dir }) => {
+      let task;
+      const handed = await run(async () => {
+        task = await createTaskSpace("test");
+        await task.handOff();
+      });
+      const before = calls.length;
+      const list = ego.listTaskSpaces;
+      let reads = 0;
+      ego.listTaskSpaces = () => {
+        reads++;
+        fs.writeFileSync(join(control_dir, "4.cancel"), "");
+        return list();
+      };
+      const during = await verify(15000);
+      assert.equal(reads, 1);
+      fs.writeFileSync(join(control_dir, "5.cancel"), "");
+      const early = await verify(15000);
+      assert.equal(reads, 1);
+      ego.listTaskSpaces = list;
+      for (const paused of [during, early]) {
+        assert.equal(paused.execution.status, "stopped");
+        assert.equal(paused.error.code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+        assert.deepEqual(paused.task, handed.task);
+        assert.deepEqual(paused.control, { kind: "user_control" });
+        assert.deepEqual(paused.pages, []);
+        assert.deepEqual(paused.artifacts, []);
+        assert.equal(paused.out, "[ego-mcp-v1]\n");
+      }
+      assert.deepEqual(calls.slice(before), []);
+      assert.deepEqual((await verify()).control, { kind: "user_control" });
+      spaces.at(-1).ownership = "agent";
+      assert.deepEqual((await verify()).control, { kind: "returned" });
+      const resumed = await run(async () => {
+        assert.equal(await useTaskSpace(), task);
+        await task.tabs();
+      });
+      assert.equal(
+        resumed.execution.status,
+        "completed",
+        resumed.error?.message,
+      );
+    },
+  ));
+
+test("a failed verification cannot announce a return based on a later read", () =>
+  check(async ({ assert, run, verify, spaces }) => {
+    await run(async () => (await createTaskSpace("test")).handOff());
+    spaces.at(-1).ownership = "agent";
+    const list = ego.listTaskSpaces;
+    ego.listTaskSpaces = () => {
+      ego.listTaskSpaces = list;
+      throw new Error("read failed");
+    };
+    const result = await verify(0);
+    assert.equal(result.execution.status, "stopped");
+    assert.equal(result.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
+    assert.equal(result.control, undefined);
+    assert.deepEqual(result.pages, []);
+  }));
+
+test("an ownership read started before handoff cannot restore the current round", () =>
+  check(async ({ assert, run, verify, spaces, calls }) => {
+    let task;
+    const result = await run(async () => {
+      task = await createTaskSpace("test");
+      const list = ego.listTaskSpaces;
+      let release;
+      const started = new Promise((resolve) => {
+        ego.listTaskSpaces = () => {
+          ego.listTaskSpaces = list;
+          const snapshot = structuredClone(list());
+          return new Promise((grant) => {
+            release = () => grant(snapshot);
+            resolve();
+          });
+        };
+      });
+      const pending = useTaskSpace();
+      await started;
+      await task.handOff();
+      const n = calls.length;
+      spaces.at(-1).ownership = "agent";
+      release();
+      await assert.rejects(pending, /stopped/);
+      await assert.rejects(task.tabs());
+      assert.equal(calls.length, n);
+      console.log("private");
+    });
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.deepEqual(result.control, { kind: "handed_off" });
+    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.deepEqual((await verify()).control, { kind: "returned" });
+    assert.equal((await run(() => task.tabs())).execution.status, "completed");
+  }));
+
 test("a caught takeover discards business output, control probes wait without reclaiming", () =>
-  check(async ({ assert, run, spaces, calls }) => {
+  check(async ({ assert, run, verify, spaces, calls }) => {
     let task;
     await run(async () => {
-      task = await egoRepl.task();
+      task = await createTaskSpace("test");
     });
     spaces.at(-1).ownership = "agentDelegatedToUser";
     const stopped = await run(async () => {
@@ -1119,13 +1191,15 @@ test("a caught takeover discards business output, control probes wait without re
     assert.equal(stopped.out, "[ego-mcp-v1]\n");
     assert.doesNotMatch(stopped.err, /secret|hidden|takeOverTaskSpace/);
     assert.equal(stopped.error.code, "EGO_TASK_SPACE_USER_IN_CONTROL");
-    const returned = await run(async () => {
-      setTimeout(() => {
-        spaces.at(-1).ownership = "agent";
-      }, 10);
-      await task.waitForControl({ timeout: 500, interval: 10 });
-      console.log("ready");
-    });
+    const before = calls.length;
+    const waiting = await verify(30);
+    assert.equal(waiting.execution.status, "stopped");
+    assert.deepEqual(waiting.control, { kind: "user_control" });
+    assert.deepEqual(calls.slice(before), []);
+    setTimeout(() => {
+      spaces.at(-1).ownership = "agent";
+    }, 10);
+    const returned = await verify(150);
     assert.equal(
       returned.execution.status,
       "completed",
@@ -1133,7 +1207,7 @@ test("a caught takeover discards business output, control probes wait without re
     );
     assert.equal(returned.task.state, "active");
     assert.deepEqual(returned.control, { kind: "returned" });
-    assert.equal(returned.out, "[ego-mcp-v1]\nready\n");
+    assert.equal(returned.out, "[ego-mcp-v1]\n");
     const ended = await run(() => task.finish({ keep: "all" }));
     assert.equal(ended.task.state, "finished");
     assert.equal(ended.control, undefined);
@@ -1142,10 +1216,10 @@ test("a caught takeover discards business output, control probes wait without re
   }));
 
 test("only a successful explicit handoff completes, without releasing any output", () =>
-  check(async ({ assert, run, spaces, tabs, calls }) => {
+  check(async ({ assert, run, verify, spaces, tabs, calls }) => {
     let task;
     const handoff = await run(async () => {
-      task = await egoRepl.task();
+      task = await createTaskSpace("test");
       await task.page("p1").screenshot();
       console.log("private");
       await task.handOff();
@@ -1162,13 +1236,13 @@ test("only a successful explicit handoff completes, without releasing any output
     for (const key of ["artifacts", "pages", "notices"])
       assert.deepEqual(handoff[key], []);
     const before = calls.length;
-    const blocked = await run(() => egoRepl.task());
+    const blocked = await verify();
     assert.equal(blocked.execution.status, "stopped");
     assert.deepEqual(blocked.control, { kind: "user_control" });
     assert.deepEqual(calls.slice(before), []);
     tabs.push({ targetId: "personal", title: "User", active: false });
     spaces.at(-1).ownership = "agent";
-    const restored = await run(() => egoRepl.task());
+    const restored = await verify();
     assert.deepEqual(restored.control, { kind: "returned" });
     assert.equal(restored.pages[1].openedBy, "unknown");
     assert.equal((await run(() => task.tabs())).control, undefined);
@@ -1181,12 +1255,12 @@ test("only a successful explicit handoff completes, without releasing any output
     assert.equal(ended.pages[0].openedBy, "unknown");
   }));
 
-test("a same-round wait does not publish output from the handoff interval", () =>
+test("a same-round handback cannot resume actions or publish output", () =>
   check(async ({ assert, run, spaces, modules, join, paths, fs }) => {
     const { registerRoundFinalizer } = await import(modules + "output-sink.js");
     const { saveDownload } = await import(modules + "mcp-artifacts.js");
     const result = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       process.stdout.write("before ");
       process.stderr.write("before ");
       await task.handOff();
@@ -1201,14 +1275,28 @@ test("a same-round wait does not publish output from the handoff interval", () =
       });
       assert.ok(!fs.existsSync(privateFile));
       spaces.at(-1).ownership = "agent";
-      await task.waitForControl();
+      await assert.rejects(task.waitForControl(), /handoff/);
+      await assert.rejects(task.tabs());
+      await assert.rejects(task.newPage());
+      await assert.rejects(task.finish({ keep: [] }));
+      await assert.rejects(useTaskSpace());
+      await assert.rejects(__egoMcp.verifyTask(0), /dedicated/);
+      await assert.rejects(profiles(), {
+        error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+      });
+      await assert.rejects(plugins(), {
+        error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+      });
+      await assert.rejects(task.page("p1").runPlugin("test/nope"), {
+        error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+      });
       process.stdout.write("after ");
       process.stderr.write("after");
       console.log("verified");
     });
-    assert.deepEqual(result.control, { kind: "returned" });
-    assert.equal(result.out, "[ego-mcp-v1]\nbefore after verified\n");
-    assert.equal(result.err, "before after");
+    assert.deepEqual(result.control, { kind: "handed_off" });
+    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.equal(result.err, "");
     assert.deepEqual(result.notices, []);
     assert.deepEqual(result.artifacts, []);
   }));
@@ -1216,7 +1304,7 @@ test("a same-round wait does not publish output from the handoff interval", () =
 test("a return first seen by the round-end check drops raw unverified writes", () =>
   check(async ({ assert, run, spaces }) => {
     await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       await task.handOff();
     });
     const result = await run(() => {
@@ -1234,7 +1322,7 @@ test("a return first seen by the round-end check drops raw unverified writes", (
 test("a later error cannot be hidden by an earlier handoff", () =>
   check(async ({ assert, run }) => {
     const result = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       await task.handOff();
       throw new Error("private");
     });
@@ -1244,10 +1332,10 @@ test("a later error cannot be hidden by an earlier handoff", () =>
   }));
 
 test("only native takeover and known prompt codes are reported, even when caught", () =>
-  check(async ({ assert, run, spaces }) => {
+  check(async ({ assert, run, verify, spaces }) => {
     let task;
     await run(async () => {
-      task = await egoRepl.task();
+      task = await createTaskSpace("test");
     });
     const list = ego.listTabs;
     for (const [reason, expected] of [
@@ -1275,7 +1363,7 @@ test("only native takeover and known prompt codes are reported, even when caught
       );
       ego.listTabs = list;
       spaces.at(-1).ownership = "agent";
-      assert.deepEqual((await run(() => egoRepl.task())).control, {
+      assert.deepEqual((await verify()).control, {
         kind: "returned",
       });
     }
@@ -1289,7 +1377,7 @@ test("a takeover during a program stops events and later operations even after a
     let task;
     const observed = [];
     const stopped = await run(async () => {
-      task = await egoRepl.task();
+      task = await createTaskSpace("test");
       await task.page("p1").info();
       const stopPage = subscribePageEvents("A", (event) =>
         observed.push(event.method),
@@ -1319,7 +1407,7 @@ test("a takeover during a program stops events and later operations even after a
       spaces.at(-1).ownership = "agent";
       await assert.rejects(task.newPage());
       await assert.rejects(task.finish({ keep: [] }));
-      await assert.rejects(egoRepl.task());
+      await assert.rejects(useTaskSpace());
       stopPage();
       stopBrowser();
     });
@@ -1347,7 +1435,7 @@ test("a takeover during a program stops events and later operations even after a
   }));
 
 test("a rejected CDP send pauses subscribers before a permission probe observes a rapid handback", () =>
-  check(async ({ assert, run, spaces, notify, modules }) => {
+  check(async ({ assert, run, verify, spaces, notify, modules }) => {
     const { subscribePageEvents } = await import(
       modules + "browser-runtime.js"
     );
@@ -1374,7 +1462,7 @@ test("a rejected CDP send pauses subscribers before a permission probe observes 
       return {};
     };
     const result = await run(async () => {
-      task = await egoRepl.task();
+      task = await createTaskSpace("test");
       const page = task.page("p1");
       await page.info();
       const stop = subscribePageEvents("A", (e) => events.push(e.method));
@@ -1405,7 +1493,7 @@ test("MCP auto-attach never pauses a child target that may start during handoff"
         "s_A",
       );
     const handoff = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       await task.page("p1").info();
       attach("frame");
       await task.handOff();
@@ -1426,13 +1514,13 @@ test("MCP auto-attach never pauses a child target that may start during handoff"
   }));
 
 test("a user closing a dialog clears the stale modal without exposing the event", () =>
-  check(async ({ assert, run, calls, notify, spaces, modules }) => {
+  check(async ({ assert, run, verify, calls, notify, spaces, modules }) => {
     const { subscribePageEvents } = await import(
       modules + "browser-runtime.js"
     );
     let page;
     const handoff = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       page = task.page("p1");
       await page.info();
       notify("Page.javascriptDialogOpening", { message: "Earlier" }, "s_A");
@@ -1446,6 +1534,7 @@ test("a user closing a dialog clears the stale modal without exposing the event"
     stop();
     assert.deepEqual(events, []);
     spaces.at(-1).ownership = "agent";
+    assert.equal((await verify()).control?.kind, "returned");
     const restored = await run(async () => {
       assert.equal((await page.info()).dialog, undefined);
       assert.deepEqual(await page.events(), []);
@@ -1456,14 +1545,14 @@ test("a user closing a dialog clears the stale modal without exposing the event"
       "completed",
       restored.error?.message,
     );
-    assert.equal(restored.control?.kind, "returned");
+    assert.equal(restored.control, undefined);
     assert.ok(
       !calls.some(([method]) => method === "Page.handleJavaScriptDialog"),
     );
   }));
 
 test("a restored Page cannot drain network events from a user's handoff", () =>
-  check(async ({ assert, run, spaces, notify, modules }) => {
+  check(async ({ assert, run, verify, spaces, notify, modules }) => {
     const { networkActivity } = await import(modules + "browser-runtime.js");
     let task, page;
     const request = (id) =>
@@ -1479,7 +1568,7 @@ test("a restored Page cannot drain network events from a user's handoff", () =>
         "s_A",
       );
     const handoff = await run(async () => {
-      task = await egoRepl.task();
+      task = await createTaskSpace("test");
       page = task.page("p1");
       await page.info();
       request("before");
@@ -1489,9 +1578,10 @@ test("a restored Page cannot drain network events from a user's handoff", () =>
     assert.equal(handoff.task.state, "user_control");
     request("user-login");
     spaces.at(-1).ownership = "agent";
+    request("before-verification");
+    assert.equal((await verify()).control?.kind, "returned");
     const restored = await run(async () => {
-      request("before-verification");
-      await task.waitForControl();
+      await task.tabs();
       request("verified");
       const pending = networkActivity(["s_A"]).pendingRequests.join(" ");
       assert.doesNotMatch(pending, /during|user-login|before/);
@@ -1518,7 +1608,7 @@ test("a restored Page cannot drain network events from a user's handoff", () =>
 
 test("external closure is not a successful finish", () =>
   check(async ({ assert, run, spaces }) => {
-    await run(() => egoRepl.task());
+    await run(() => createTaskSpace("test"));
     spaces.pop();
     const stopped = await run(() => console.log("hidden"));
     assert.equal(stopped.task.state, "invalid");
@@ -1531,10 +1621,10 @@ test("failed creation verification retains the id and refuses a second opening",
     ego.listTaskSpaces = () => ({ error: "cannot confirm" });
     const result = await run(async () => {
       try {
-        await egoRepl.task();
+        await createTaskSpace("test");
       } catch {}
       try {
-        await egoRepl.task();
+        await createTaskSpace("test");
       } catch {}
     });
     assert.equal(result.task.id, 12);
@@ -1543,22 +1633,140 @@ test("failed creation verification retains the id and refuses a second opening",
     assert.equal(calls.filter(([name]) => name === "create").length, 1);
   }));
 
+test("MCP file helpers synchronously validate one original name, without binding a task", () =>
+  check(async ({ assert, run, paths, join, calls, modules }) => {
+    const { installEgoSdk } = await import(modules + "index.js");
+    const target = installEgoSdk({}, { cliLog: () => {} });
+    const result = await run(() => {
+      assert.equal(target.uploadPath, uploadPath);
+      assert.equal(target.downloadPath, downloadPath);
+      for (const [helper, dir] of [
+        [uploadPath, paths.upload_dir],
+        [downloadPath, paths.download_dir],
+      ]) {
+        assert.equal(
+          ego.helpers[helper === uploadPath ? "uploadPath" : "downloadPath"],
+          helper,
+        );
+        assert.equal(helper("比较 report.pdf"), join(dir, "比较 report.pdf"));
+        for (const args of [
+          [],
+          [1],
+          [null],
+          ["a", "b"],
+          [""],
+          [" "],
+          ["."],
+          [".."],
+          ["/a"],
+          ["a/../b"],
+          ["x\\y"],
+          ["a/b"],
+          ["z:"],
+          ["a."],
+          ["CON.txt"],
+          [".tmp-x"],
+          ["é".repeat(128)],
+        ]) {
+          assert.throws(() => helper(...args), { code: "INVALID_FILE_NAME" });
+        }
+      }
+    });
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.equal(result.task, null);
+    assert.equal(calls.length, 0);
+    assert.throws(() => uploadPath("input.txt"), /round has ended/);
+  }));
+
+test("SDK saves cannot overwrite uploads, including through an alias, before any browser action", () =>
+  check(async ({ assert, run, paths, join, calls, modules, fs }) => {
+    const { saveDownload } = await import(modules + "mcp-artifacts.js");
+    const { captureScreenshot } = await import(modules + "index.js");
+    const result = await run(async () => {
+      const page = (await createTaskSpace("test")).page("p1");
+      const input = uploadPath("input.txt");
+      fs.writeFileSync(input, "original");
+      const aliases = [input, join(paths.upload_dir, "sub", "new.txt")];
+      if (process.platform !== "win32") {
+        const alias = join(paths.upload_dir, "..", "alias");
+        fs.symlinkSync(paths.upload_dir, alias, "dir");
+        aliases.push(join(alias, "input.txt"), join(alias, "next.txt"));
+      }
+      const n = calls.length;
+      await assert.rejects(captureScreenshot(input), {
+        error_code: "EGO_MCP_HELPER_UNAVAILABLE",
+      });
+      if (process.platform !== "win32") {
+        for (const dir of [paths.download_dir, paths.screenshot_dir]) {
+          const link = dir + "-alias";
+          fs.symlinkSync(dir, link, "dir");
+          const external = join(link, "file.txt");
+          const expected = { code: "PATH_ESCAPE_BLOCKED" };
+          await assert.rejects(
+            page.fetch("https://example.test", { saveAs: external }),
+            expected,
+          );
+          await assert.rejects(
+            page.screenshot({ path: external, emit: false }),
+            expected,
+          );
+          await assert.rejects(
+            saveDownload(join(link, "sub", "file.txt"), Buffer.from("new")),
+            expected,
+          );
+          assert.deepEqual(fs.readdirSync(dir), []);
+        }
+        const nested = join(paths.upload_dir, "sub");
+        fs.mkdirSync(nested);
+        const link = join(paths.download_dir, "link");
+        fs.symlinkSync(nested, link, "dir");
+        await assert.rejects(
+          page.screenshot({ path: link + "/../input.txt" }),
+          { code: "INVALID_FILE_NAME" },
+        );
+        fs.unlinkSync(link);
+        fs.rmdirSync(nested);
+      }
+      for (const path of aliases) {
+        const expected = { code: "UPLOAD_READ_ONLY" };
+        await assert.rejects(page.screenshot({ path, emit: false }), expected);
+        await assert.rejects(
+          page.fetch("https://example.test", { saveAs: path }),
+          expected,
+        );
+        await assert.rejects(saveDownload(path, Buffer.from("new")), expected);
+        await assert.rejects(saveDownload(path, input), expected);
+      }
+      assert.equal(calls.length, n);
+      assert.equal(fs.readFileSync(input, "utf-8"), "original");
+      assert.deepEqual(fs.readdirSync(paths.upload_dir), ["input.txt"]);
+    });
+    assert.equal(result.execution.status, "completed", result.error?.message);
+    assert.deepEqual(result.artifacts, []);
+  }));
+
 test("screenshots preserve distinct bytes and order, managed save-only and fetch register once", () =>
   check(async ({ assert, run, paths, join, fs, createHash }) => {
     const file = join(paths.download_dir, "report.png");
     const record = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       const page = task.page("p1");
-      assert.equal(egoRepl.downloadDir, paths.download_dir);
-      assert.equal(egoRepl.uploadDir, paths.upload_dir);
+      assert.equal(downloadPath("report.png"), file);
+      assert.equal(
+        uploadPath("input.txt"),
+        join(paths.upload_dir, "input.txt"),
+      );
       await assert.rejects(page.screenshot({ emit: 1 }), /boolean/);
       assert.equal(await page.screenshot({ path: file }), file);
       await page.screenshot({ path: file, emit: false });
       await page.screenshot({ emit: false });
-      await page.screenshot({
-        path: join(paths.upload_dir, "external.png"),
-        emit: false,
-      });
+      await assert.rejects(
+        page.screenshot({
+          path: uploadPath("external.png"),
+          emit: false,
+        }),
+        { code: "UPLOAD_READ_ONLY" },
+      );
       await page.fetch("https://example.test/a", {
         saveAs: join(paths.download_dir, "reply.txt"),
       });
@@ -1599,7 +1807,7 @@ test("screenshots preserve distinct bytes and order, managed save-only and fetch
 test("a rejected managed file name cannot suppress an earlier screenshot", () =>
   check(async ({ assert, run, paths, join, fs }) => {
     const result = await run(async () => {
-      const page = (await egoRepl.task()).page("p1");
+      const page = (await createTaskSpace("test")).page("p1");
       await page.screenshot();
       for (const name of [
         "CON.txt",
@@ -1641,7 +1849,7 @@ test("managed saves reserve both screenshot copies, count overwrites once and se
     fs.writeFileSync(source, "copy");
     const result = await run(
       async () => {
-        const page = (await egoRepl.task()).page("p1");
+        const page = (await createTaskSpace("test")).page("p1");
         await page.fetch("https://example.test/a", { saveAs: file });
         await saveDownload(file, source);
         await assert.rejects(
@@ -1734,7 +1942,7 @@ test("a failed round releases held keys and mouse buttons before new input", () 
   check(async ({ assert, run, input }) => {
     let page;
     const result = await run(async () => {
-      page = (await egoRepl.task()).page("p1");
+      page = (await createTaskSpace("test")).page("p1");
       await page.keyboard.down("Shift");
       await page.mouse.down();
       throw new Error("abort");
@@ -1778,7 +1986,7 @@ test("a dialog interrupts a click without freezing the MCP session or replaying 
       interrupt = type;
       input.length = 0;
       const clicked = await run(async () => {
-        page ??= (await egoRepl.task()).page("p1");
+        page ??= (await createTaskSpace("test")).page("p1");
         const receipt = await page.mouse.click(1, 1);
         assert.equal(receipt.dialog.message, "Proceed?");
       });
@@ -1819,7 +2027,7 @@ test("a destroyed modal target cannot lock the remaining Pages", () =>
   check(async ({ assert, run, notify, tabs }) => {
     let task;
     const first = await run(async () => {
-      task = await egoRepl.task();
+      task = await createTaskSpace("test");
       const page = task.page("p1");
       await page.mouse.down();
       notify(
@@ -1840,7 +2048,7 @@ test("a destroyed modal target cannot lock the remaining Pages", () =>
   }));
 
 test("a local site plugin can use a frozen MCP Page only while it is running", () =>
-  check(async ({ assert, run, input, fs, join, tabs }) => {
+  check(async ({ assert, run, input, fs, join, tabs, spaces, verify }) => {
     tabs[0].url = "https://example.test";
     const dir = join(process.env.EGO_BROWSER_PLUGIN_HOME, "local", "controls");
     fs.mkdirSync(dir, { recursive: true });
@@ -1853,6 +2061,13 @@ test("a local site plugin can use a frozen MCP Page only while it is running", (
         engines: { egoPluginApi: 1 },
         domains: ["example.test"],
         commands: {
+          handoff: {
+            entry: "handoff.mjs",
+            description: "Exercise plugin handoff",
+            readOnly: false,
+            args: { type: "object" },
+            returns: { type: "boolean" },
+          },
           press: {
             entry: "press.mjs",
             description: "Exercise input controls",
@@ -1875,14 +2090,31 @@ test("a local site plugin can use a frozen MCP Page only while it is running", (
         return true;
       }`,
     );
+    fs.writeFileSync(
+      join(dir, "handoff.mjs"),
+      `export default async function (_, ctx) {
+        if (typeof ctx.uploadPath("in.txt") !== "string" || typeof ctx.downloadPath("out.txt") !== "string") throw Error("async plugin paths");
+        await ctx.task.handOff();
+        try { await ctx.page.runPlugin("controls/press"); }
+        catch (error) { return error.error_code === "EGO_TASK_SPACE_USER_IN_CONTROL"; }
+        return false;
+      }`,
+    );
     const result = await run(async () => {
-      const page = (await egoRepl.task()).page("p1");
+      const page = (await createTaskSpace("test")).page("p1");
       assert.equal(Object.isFrozen(page), true);
       assert.equal(Reflect.set(page, "keyboard", {}), false);
       assert.equal(await page.runPlugin("controls/press"), true);
       await assert.rejects(globalThis.lateInput(), { code: "PLUGIN_BROKEN" });
     });
     assert.equal(result.execution.status, "completed", result.error?.message);
+    const handoff = await run(async () => {
+      const task = await useTaskSpace();
+      assert.equal(await task.page("p1").runPlugin("controls/handoff"), true);
+    });
+    assert.deepEqual(handoff.control, { kind: "handed_off" });
+    spaces.at(-1).ownership = "agent";
+    assert.deepEqual((await verify()).control, { kind: "returned" });
     assert.deepEqual(input, [
       "rawKeyDown",
       "mousePressed",
@@ -1909,7 +2141,7 @@ test("MCP permission commands require the current Page's verified browser contex
       ["Browser.resetPermissions", {}],
     ];
     const record = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       const page = task.page("p1");
       for (const [method, params] of commands) {
         for (const browserContextId of [undefined, "foreign"]) {
@@ -1932,7 +2164,7 @@ test("MCP permission commands require the current Page's verified browser contex
 test("SDK target selection stays within this task and Page", () =>
   check(async ({ assert, run, calls }) => {
     const record = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       await assert.rejects(
         task.cdp("Target.closeTarget", { targetId: "foreign" }),
         { error_code: "EGO_MCP_CDP_SCOPE" },
@@ -1960,7 +2192,7 @@ test("a popup opened between scripts is reported once but cannot fulfill a later
   check(async ({ assert, run, tabs, notify }) => {
     let page;
     await run(async () => {
-      page = (await egoRepl.task()).page("p1");
+      page = (await createTaskSpace("test")).page("p1");
     });
     const popup = (id) => {
       const tab = {
@@ -2098,7 +2330,7 @@ test("unsettled event waits are cleaned up even after a thrown script", () =>
   check(async ({ assert, run, calls }) => {
     let page;
     const first = await run(async () => {
-      page = (await egoRepl.task()).page("p1");
+      page = (await createTaskSpace("test")).page("p1");
       void page.waitForEvent("popup");
       void page.waitForEvent("download");
       void page.waitForFileChooser();
@@ -2133,9 +2365,9 @@ test("a takeover cannot mask unconfirmed cleanup", () =>
     const { onAmbientCleanup } = await import(modules + "plugin-hooks.js");
     const { markHardStop } = await import(modules + "output-sink.js");
     const record = await run(async () => {
-      await egoRepl.task();
+      await createTaskSpace("test");
       console.log("private");
-      await (await egoRepl.task()).page("p1").screenshot();
+      await (await useTaskSpace()).page("p1").screenshot();
       onAmbientCleanup(() => {
         throw new Error("unconfirmed");
       });
@@ -2184,7 +2416,7 @@ test("a returned task protects pages the user opened during external control", (
   check(async ({ assert, run, tabs, spaces }) => {
     let task;
     await run(async () => {
-      task = await egoRepl.task();
+      task = await createTaskSpace("test");
     });
     spaces.at(-1).ownership = "agentDelegatedToUser";
     assert.equal((await run(() => {})).execution.status, "stopped");
@@ -2206,7 +2438,7 @@ test("a returned task protects pages the user opened during external control", (
 test("a brief takeover between checks leaves unverified tabs and popups protected at finish", () =>
   check(async ({ assert, run, spaces, tabs, notify, calls }) => {
     const result = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       await task.tabs();
       // The current browser reports only the latest ownership state. No SDK
       // call observes the intervening takeover, even with a known opener.
@@ -2250,7 +2482,7 @@ test("an unobserved takeover and return between scripts cannot close the user's 
   check(async ({ assert, run, tabs, spaces, calls }) => {
     let task;
     await run(async () => {
-      task = await egoRepl.task();
+      task = await createTaskSpace("test");
     });
     spaces.at(-1).ownership = "agentDelegatedToUser";
     tabs.push({ targetId: "personal", title: "User", active: false });
@@ -2267,11 +2499,50 @@ test("an unobserved takeover and return between scripts cannot close the user's 
     assert.equal(result.pages[0].openedBy, "unknown");
   }));
 
+test("a missing tab inventory cannot authorize closing a task window", () =>
+  check(async ({ assert, run, tabs, calls }) => {
+    let task;
+    await run(async () => {
+      task = await createTaskSpace("test");
+    });
+    tabs.push({ targetId: "user", title: "Personal" });
+    ego.listTabs = () => ({});
+    const ended = await run(() => task.finish({ keep: [] }));
+    assert.notEqual(ended.execution.status, "completed");
+    assert.ok(
+      !calls.some(([name]) => ["close", "Target.closeTarget"].includes(name)),
+    );
+    assert.equal(tabs.length, 2);
+  }));
+
+test("large page titles and diagnostic text cannot bury a verified receipt", () =>
+  check(async ({ assert, run, tabs, read }) => {
+    await run(() => createTaskSpace("test"));
+    const title = "文".repeat(4096);
+    for (let i = 0; i < 43; i++) tabs.push({ targetId: "user-" + i, title });
+    const page = await run(() => {});
+    assert.equal(page.execution.status, "completed");
+    assert.equal(page.pages.length, 44);
+    assert.equal(page.pages.at(-1).openedBy, "unknown");
+    const diagnostic = await run(() => {
+      throw Object.assign(new Error(title.repeat(50)), {
+        details: { data: title.repeat(50) },
+      });
+    });
+    assert.equal(diagnostic.execution.status, "failed");
+    assert.equal(diagnostic.error.code, "Error");
+    assert.ok(diagnostic.error.message.endsWith("…"));
+    for (const id of [4, 5])
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(read(id + ".ended"))) < 512 * 1024,
+      );
+  }));
+
 test("finish checks for late tabs before closing the window", () =>
   check(async ({ assert, run, tabs, calls }) => {
     const list = ego.listTabs;
     const result = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       let reads = 0;
       ego.listTabs = () => {
         if (++reads === 2) tabs.push({ targetId: "late", title: "Late" });
@@ -2290,6 +2561,37 @@ test("finish checks for late tabs before closing the window", () =>
     );
   }));
 
+test("a takeover after partial finish freezes the original operation", () =>
+  check(async ({ assert, run, tabs, spaces }) => {
+    let task;
+    await run(async () => {
+      task = await createTaskSpace("test");
+      await task.newPage();
+    });
+    tabs.push({ targetId: "personal", title: "User", active: false });
+    ego.completeTaskSpace = () => {
+      spaces.at(-1).ownership = "agentDelegatedToUser";
+      return {
+        error: "User took over",
+        error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+        reason: "manual_takeover",
+      };
+    };
+    const result = await run(async () => {
+      console.log("hidden");
+      await task.finish({ keep: [] });
+    });
+    assert.deepEqual(
+      tabs.map(({ targetId }) => targetId),
+      ["personal"],
+    );
+    assert.equal(result.execution.status, "stopped");
+    assert.equal(result.error.code, "EGO_MCP_OUTCOME_UNKNOWN");
+    assert.equal(result.control, undefined);
+    assert.equal(result.out, "[ego-mcp-v1]\n");
+    assert.deepEqual(result.artifacts, []);
+  }));
+
 test("an inconclusive finish cannot be repeated even if the script catches errors", () =>
   check(async ({ assert, run, calls }) => {
     ego.closeTaskSpace = () => {
@@ -2297,7 +2599,7 @@ test("an inconclusive finish cannot be repeated even if the script catches error
       throw new Error("disconnected");
     };
     const record = await run(async () => {
-      const task = await egoRepl.task();
+      const task = await createTaskSpace("test");
       for (let i = 0; i < 2; i++) {
         try {
           await task.finish({ keep: [] });
@@ -2328,7 +2630,7 @@ test("MCP idle timers are unref'd, canceled on start, shortened only by a confir
     let task;
     try {
       await run(async () => {
-        task = await egoRepl.task();
+        task = await createTaskSpace("test");
       });
       assert.equal(timers.at(-1).ms, 3600000);
       const idle = timers.at(-1).timer;
@@ -2355,7 +2657,8 @@ test("manual Session preserves the process sink without enabling the MCP timer o
       globalThis.setTimeout = () => {throw new Error("unexpected MCP idle timer")};
       for (const id of [1,2]) {
         process.emit("ego:script-start",{id});
-        assert.equal(typeof globalThis.egoRepl,"undefined");
+        assert.equal(typeof globalThis.uploadPath,"undefined");
+        assert.equal(typeof globalThis.downloadPath,"undefined");
         console.log("manual",id);
         await Promise.all(process.listeners("ego:script-end").map(fn=>fn({id})));
       }
@@ -2401,7 +2704,7 @@ for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
               onAmbientCleanup(() => cleaning.resolve());
               console.log("private");
               if (mode === "screenshot") {
-                const page = (await egoRepl.task()).page("p1");
+                const page = (await createTaskSpace("test")).page("p1");
                 void page.screenshot({ path: file });
                 await started.promise;
               } else if (mode === "copy") {
@@ -2464,3 +2767,193 @@ for (const mode of ["copy", "screenshot", "io-error", "timeout"]) {
       mode,
     ));
 }
+
+test("MCP cancellation and deadlines reach nested plugins without becoming plugin timeouts", () =>
+  check(async ({ assert, run, input, fs, join, tabs, control_dir }) => {
+    tabs[0].url = "https://example.test";
+    const dir = join(process.env.EGO_BROWSER_PLUGIN_HOME, "local", "budget");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      join(dir, "ego-plugin.json"),
+      JSON.stringify({
+        id: "budget",
+        version: "1.0.0",
+        description: "Exercise plugin cancellation",
+        engines: { egoPluginApi: 1 },
+        domains: ["example.test"],
+        commands: {
+          run: {
+            entry: "run.mjs",
+            description: "Run a test step",
+            readOnly: false,
+            args: { type: "object" },
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      join(dir, "run.mjs"),
+      "export default (_, ctx) => globalThis.pluginStep(ctx);",
+    );
+    let page;
+    const first = await run(async () => {
+      page = (await createTaskSpace("test")).page("p1");
+    });
+    const execute = () => page.runPlugin("budget/run");
+    let signal;
+    globalThis.pluginStep = async (ctx) => {
+      signal = ctx.signal;
+      await ctx.page.keyboard.down("Shift");
+      fs.writeFileSync(join(control_dir, "4.cancel"), "");
+      await ctx.page.waitForTimeout(5000);
+    };
+    const stopped = await run(execute);
+    assert.equal(stopped.error?.code, "EGO_MCP_CANCELLED");
+    assert.equal(signal.reason.code, "EGO_MCP_CANCELLED");
+    assert.deepEqual(stopped.task, first.task);
+    assert.deepEqual(input, ["rawKeyDown", "keyUp"]);
+
+    let reads = 0;
+    ego.listProfiles = () => {
+      reads++;
+      return { profiles: [] };
+    };
+    const now = Date.now;
+    const deadline_ms = now() + 10_000;
+    globalThis.pluginStep = ({ page }) => {
+      globalThis.pluginStep = async (ctx) => {
+        signal = ctx.signal;
+        // Advance into the cleanup reserve without yielding to the round timer.
+        Date.now = () => deadline_ms - 1000;
+        try {
+          await ctx.profiles();
+        } finally {
+          Date.now = now;
+        }
+      };
+      return page.runPlugin("budget/run");
+    };
+    const expired = await run(execute, { deadline_ms });
+    assert.equal(expired.error?.code, "EGO_MCP_TIMEOUT");
+    assert.equal(signal.reason.code, "EGO_MCP_TIMEOUT");
+    assert.equal(reads, 0);
+    assert.deepEqual(expired.task, first.task);
+
+    globalThis.pluginStep = () => new Promise(() => {});
+    const local = await run(() =>
+      page.runPlugin("budget/run", {}, { timeout: 50 }),
+    );
+    assert.equal(local.error?.code, "TIMEOUT");
+    assert.equal((await run(() => page.title())).execution.status, "completed");
+  }));
+
+test("MCP stops plugin writes cancelled during download and preserves earlier commits", () =>
+  check(async ({ assert, run, modules, fs, join, control_dir }) => {
+    const { bundleIntegrity } = await import(modules + "plugins/manifest.js");
+    const { readLock, pluginPaths } = await import(
+      modules + "plugins/store.js"
+    );
+    const base = "https://plugins.test/";
+    const bundle = (id, version = "1.0.0") => ({
+      format: 1,
+      manifest: {
+        id,
+        version,
+        domains: ["example.test"],
+        commands: { run: { entry: "run.mjs", description: "A test" } },
+      },
+      files: { "run.mjs": "export default () => true;" },
+    });
+    const index = (...ids) => ({
+      format: 1,
+      plugins: ids.map((id) => {
+        const b = bundle(id);
+        const { manifest } = b;
+        return {
+          id,
+          domains: manifest.domains,
+          versions: [
+            {
+              version: manifest.version,
+              bundle: id,
+              manifest,
+              integrity: bundleIntegrity(b),
+            },
+          ],
+        };
+      }),
+    });
+    let published = index("stale");
+    let third = bundle("third");
+    let interrupt, stopped;
+    process.env.EGO_BROWSER_PLUGIN_INDEX = base + "index";
+    globalThis.fetch = async (url, { signal }) => {
+      const id = url.slice(base.length);
+      if (interrupt?.id === id) {
+        fs.writeFileSync(join(control_dir, interrupt.round + ".cancel"), "");
+        // Even if a response races abort and succeeds, it may not be committed.
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 500);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              stopped = signal.reason.code;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      }
+      return Response.json(
+        id === "index" ? published : id === "third" ? third : bundle(id),
+      );
+    };
+    const cancel = async (round, id, fn) => {
+      stopped = undefined;
+      interrupt = { id, round };
+      const result = await run(fn);
+      interrupt = undefined;
+      assert.equal(stopped, "EGO_MCP_CANCELLED");
+      assert.equal(result.error?.code, stopped, result.error?.message);
+      return result;
+    };
+    const install = () =>
+      installPlugin(base + "third", { allowThirdParty: true });
+    await cancel(3, "third", install);
+    assert.deepEqual(Object.keys(readLock().plugins), []);
+    const setup = await run(async () => {
+      await install();
+      await installPlugin("stale");
+    });
+    assert.equal(setup.execution.status, "completed", setup.error?.message);
+    third = bundle("third", "2.0.0");
+    await cancel(5, "third", () => updatePlugin("third"));
+    assert.equal(readLock().plugins.third.version, "1.0.0");
+
+    published = index("first", "second");
+    await cancel(6, "index", runPluginMaintenance);
+    assert.ok(readLock().plugins.stale);
+    const partial = await cancel(7, "second", runPluginMaintenance);
+    assert.match(partial.error.message, /first installed/);
+    assert.deepEqual(Object.keys(readLock().plugins), [
+      "third",
+      "stale",
+      "first",
+    ]);
+
+    // A foreground change waiting on another process's lock can still stop.
+    process.env.EGO_BROWSER_PLUGIN_INDEX = "0";
+    const lock = pluginPaths().lock + ".lock";
+    fs.mkdirSync(lock);
+    const expired = await run(() => updatePlugin("third"), {
+      deadline_ms: Date.now() + 400,
+    });
+    fs.rmdirSync(lock);
+    assert.equal(expired.error?.code, "EGO_MCP_TIMEOUT");
+    assert.equal(readLock().plugins.third.version, "1.0.0");
+    assert.deepEqual(fs.readdirSync(join(pluginPaths().home, ".staging")), []);
+    const updated = await run(() => updatePlugin("third"));
+    assert.equal(updated.execution.status, "completed", updated.error?.message);
+    assert.equal(readLock().plugins.third.version, "2.0.0");
+  }));

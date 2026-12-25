@@ -9,15 +9,14 @@ import { helperContext } from "../dist/src/helpers.js";
 import { setMcpMode } from "../dist/src/mcp-context.js";
 import {
   PUBLIC_API_SCHEMA,
+  isMcpGlobal,
   validatePublicApiOptions,
 } from "../dist/src/public-api-schema.js";
 
 const hidden =
-  /\b(?:\w*TaskSpaces?|taskSpace|waitForAgentControl)\(|ego-browser (?:nodejs|skill)|ego-browser:skill|references\/|\bheredoc\b|last line of output|\/absolute\/path\//;
+  /\b(?!createTaskSpace\(|useTaskSpace\(\))\w*TaskSpaces?\(|\b(?:taskSpace|waitForAgentControl|waitForControl|task\.open)\(|\begoRepl\b|ego-browser (?:nodejs|skill)|ego-browser:skill|references\/|\bheredoc\b|last line of output|\/absolute\/path\//;
 const unavailable = [
   "listTaskSpaces",
-  "createTaskSpace",
-  "useTaskSpace",
   "claimTaskSpace",
   "takeOverTaskSpace",
   "switchTaskSpace",
@@ -48,13 +47,18 @@ test("MCP help prints one compact index and uses the active SDK schema for detai
   const help = capture(t);
   const index = help();
   assert.ok(Buffer.byteLength(index) < 4096);
-  assert.match(index, /^TaskSpace +await egoRepl\.task\(\)/);
-  assert.match(index, /^TaskSpace .*await task\.open\(url\)/m);
-  assert.equal(help("task.open"), help("TaskSpace.open"));
-  assert.match(
-    help("task.open"),
-    /returns the Page[\s\S]*task\.open\("https:\/\/example.com"\)[\s\S]*extension[\s\S]*page\.goto\(url\)/,
-  );
+  assert.match(index, /^TaskSpace +await createTaskSpace\(name\)/);
+  assert.match(index, /^TaskSpace .*await task\.newPage\(\)/m);
+  assert.doesNotMatch(index, /useTaskSpace|waitForControl|nameOrId/);
+  assert.match(help("task.waitForControl"), /MCP waits.*help\("handoff"\)/);
+  for (const oldName of [
+    "egoRepl",
+    "egoRepl.task",
+    "task.open",
+    "TaskSpace.open",
+  ]) {
+    assert.match(help(oldName), /Unknown method/);
+  }
   assert.match(index, /^Profiles +await profiles\(\)/m);
   assert.match(
     index,
@@ -64,17 +68,25 @@ test("MCP help prints one compact index and uses the active SDK schema for detai
     index,
     /^Act .*await page\.click\(selector\).*await page\.fill\(selector, value\)/m,
   );
-  assert.match(index, /^Try +help\("egoRepl"\) · help\("page.click"\)$/m);
+  assert.match(
+    index,
+    /^Try +help\("createTaskSpace"\) · help\("page.click"\)$/m,
+  );
   assert.doesNotMatch(
     index,
     /timeout\?|after a JS reset|js_repl_reset|@param|profile id/i,
   );
   for (const entry of PUBLIC_API_SCHEMA) {
-    if (unavailable.includes(entry.name)) continue;
+    if (
+      unavailable.includes(entry.name) ||
+      entry.name === "TaskSpace.waitForControl"
+    )
+      continue;
     const item = help(entry.name);
     assert.ok(item.includes(entry.signature), entry.name);
-    assert.ok(
+    assert.equal(
       index.includes(entry.signature.replace(/^await /, "").split("(")[0]),
+      entry.name !== "useTaskSpace",
       entry.name,
     );
     for (const [key, spec] of Object.entries(entry.options ?? {})) {
@@ -93,16 +105,50 @@ test("MCP help prints one compact index and uses the active SDK schema for detai
     /await profiles\(\)[\s\S]+ambiguous[\s\S]+profileId/,
   );
   assert.match(
-    help("egoRepl"),
-    /profileId[\s\S]*suffix[\s\S]*uploadDir[\s\S]*downloadDir/,
+    help("createTaskSpace"),
+    /profileId[\s\S]*await createTaskSpace\("Check orders", \{ profileId:[\s\S]*display only[\s\S]*suffix/,
   );
-  assert.doesNotMatch(help("egoRepl.task"), /uploadDir|downloadDir/);
+  assert.match(
+    help("useTaskSpace"),
+    /await useTaskSpace\(\)[\s\S]*under your control/,
+  );
+  assert.doesNotMatch(help("useTaskSpace"), /nameOrId|profileId/);
+  assert.match(help("uploadPath"), /read-only[\s\S]*Never write/);
+  assert.match(help("downloadPath"), /single filename[\s\S]*file reference/);
+  assert.doesNotMatch(
+    help("uploadPath", "downloadPath"),
+    /await (?:upload|download)Path/,
+  );
+});
+
+test("MCP globals in the help schema match the installed helpers", (t) => {
+  const supported = [
+    "profiles",
+    "createTaskSpace",
+    "useTaskSpace",
+    "uploadPath",
+    "downloadPath",
+    "plugins",
+    "installPlugin",
+    "updatePlugin",
+    "removePlugin",
+    "runPluginMaintenance",
+  ];
+  const globals = PUBLIC_API_SCHEMA.map(({ name }) => name).filter(isMcpGlobal);
+  assert.deepEqual(globals.sort(), supported.sort());
+  capture(t);
+  const helpers = helperContext();
+  for (const name of supported)
+    assert.equal(typeof helpers[name], "function", name);
+  for (const name of [...unavailable, "Page.click", "constructor"]) {
+    assert.equal(isMcpGlobal(name), false, name);
+  }
 });
 
 test("MCP never delegates a named, mixed or legacy query to the CLI", (t) => {
   const help = capture(t);
   for (const name of [...unavailable, "click", "js", "legacy"]) {
-    assert.match(help(name), /help\("egoRepl"\)/);
+    assert.match(help(name), /help\("createTaskSpace"\)/);
     assert.equal(help("legacy", name), help(name));
   }
   const mixed = help(
@@ -136,11 +182,11 @@ test("MCP page and file indexes stay scoped, compact and composable", (t) => {
   );
   assert.match(
     file,
-    /^Upload +file_upload → egoRepl\.uploadDir · help\("upload"\)$/m,
+    /^Upload +file_upload → uploadPath\(name\) · help\("upload"\)$/m,
   );
   assert.match(
     file,
-    /^Download +egoRepl\.downloadDir → file_download · help\("download"\)$/m,
+    /^Download +downloadPath\(name\) → file_download · help\("download"\)$/m,
   );
   assert.doesNotMatch(file, /page\.click|page\.goto|profiles/);
   assert.equal(
@@ -152,7 +198,13 @@ test("MCP page and file indexes stay scoped, compact and composable", (t) => {
       " createTaskSpace ",
       "\tpage.goto",
     ),
-    [page, file, help("legacy"), help("page.goto")].join("\n\n"),
+    [
+      page,
+      file,
+      help("legacy"),
+      help("createTaskSpace"),
+      help("page.goto"),
+    ].join("\n\n"),
   );
   for (const [, name] of (page + file).matchAll(/help\("([^"]+)"\)/g))
     assert.doesNotMatch(
@@ -175,22 +227,22 @@ test("MCP topics describe session recovery, handoff and ordered interactions", (
     workflow:
       /original `session`[\s\S]+Do not replay[\s\S]+waitForSelector[\s\S]+separate round/,
     recovery:
-      /unknown[\s\S]+task\(\)\)\.tabs\(\)[\s\S]+failed top-level[\s\S]+occupied/,
+      /unknown[\s\S]+useTaskSpace\(\)\)\.tabs\(\)[\s\S]+failed top-level[\s\S]+occupied/,
     selectors: /subtree[\s\S]*nth=N[\s\S]*iframe/,
     waiting: /undefined, \{ timeout: 5000 \}[\s\S]*selectOption/,
     mouse: /CSS pixels[\s\S]+mouse\.click[\s\S]+label/,
     keyboard: /ControlOrMeta[\s\S]+clipboard[\s\S]+verify one small edit/,
     pages: /five Pages[\s\S]+task\.tabs\(\)[\s\S]+always truthy/,
     handoff:
-      /task\.handOff\(\)[\s\S]*return control[\s\S]*stop browser actions[\s\S]*confirms control returned[\s\S]*task\.tabs\(\)/,
+      /tell the user[\s\S]*return control[\s\S]*last statement[\s\S]*task\.handOff\(\)[\s\S]*waiting_for_user[\s\S]*code_poll[\s\S]*run_id[\s\S]*stop browser actions[\s\S]*confirms control returned[\s\S]*task\.tabs\(\)/,
     popups: /waitForEvent[\s\S]*click\([\s\S]*receipt\.popups/,
     dialogs: /receipt\.dialog[\s\S]*page\.acceptDialog/,
     upload:
-      /file_upload[\s\S]*`js_repl`[\s\S]*egoRepl\.uploadDir[\s\S]*waitForFileChooser[\s\S]*click\([\s\S]*setFiles\(report\)/,
+      /file_upload[\s\S]*`js_repl`[\s\S]*uploadPath\("report.pdf"\)[\s\S]*waitForFileChooser[\s\S]*click\([\s\S]*setFiles\(report\)/,
     download:
-      /waitForEvent[\s\S]*click\([\s\S]*saveAs\(egoRepl\.downloadDir[\s\S]*deleted[\s\S]*file_download/,
+      /waitForEvent[\s\S]*click\([\s\S]*saveAs\(downloadPath\([\s\S]*deleted[\s\S]*file_download/,
     evaluate: /JSON-serializable/,
-    network: /Service Worker[\s\S]*egoRepl\.downloadDir/,
+    network: /Service Worker[\s\S]*downloadPath\(/,
     cdp: /page\.cdp[\s\S]*task\.cdp[\s\S]*snapshot[\s\S]*sessionId/,
     permissions:
       /do not assume[\s\S]*other sessions[\s\S]*explicit[\s\S]*Browser\.setPermission/i,
@@ -232,9 +284,10 @@ test("MCP workflow batches known steps and pauses at decisions", (t) => {
   const workflow = help("workflow");
   assert.match(
     workflow,
-    /var page = await task\.open\("https:\/\/example.com"\)/,
+    /var task = await createTaskSpace\("Inspect example page"\);\nvar page = await task\.newPage\(\);\nawait page\.goto\("https:\/\/example.com"\)/,
   );
-  assert.doesNotMatch(workflow, /extensionPageBlocked/);
+  assert.doesNotMatch(workflow, /extensionPageBlocked|parallel tool failure/);
+  assert.match(workflow, /busy session declines new scripts/);
   assert.match(workflow, /calling `goto` again can discard work/);
   assert.match(
     workflow,
@@ -276,8 +329,11 @@ test("MCP workflow describes local execution and protects Pages with unknown own
       /unknown ownership.*only when the user explicitly asks/,
     );
   }
-  assert.match(help("egoRepl.task"), /display only/);
-  assert.doesNotMatch(help("egoRepl.task"), /after a JS reset|js_repl_reset/i);
+  assert.match(help("createTaskSpace"), /display only/);
+  assert.doesNotMatch(
+    help("createTaskSpace"),
+    /after a JS reset|js_repl_reset/i,
+  );
   assert.match(
     help("recovery"),
     /outcome_unknown.*final.*frozen.*Do not poll again.*reset the session/,
@@ -288,9 +344,17 @@ test("MCP workflow describes local execution and protects Pages with unknown own
   );
   assert.match(
     help("handoff"),
-    /successful handoff.*browser prompt.*stop browser actions/,
+    /stop browser actions.*browser prompt.*return control/,
   );
   assert.doesNotMatch(help("handoff"), /takeOverTaskSpace/);
+  assert.match(
+    help("task.handOff"),
+    /wait_timeout[\s\S]*executed=false[\s\S]*fresh snapshot/,
+  );
+  assert.match(
+    workflow,
+    /explain what to do before handing off control.*help\("handoff"\)/,
+  );
 });
 
 test("MCP keyboard help shows only key input and clipboard guidance", (t) => {
@@ -328,7 +392,13 @@ test("screenshot options and the helper return value switch only when MCP is act
   assert.throws(() => shot(0), /boolean/);
   setMcpMode(false);
   assert.equal(help("page.screenshot"), cli);
-  assert.doesNotMatch(help(), /task\.open\(/);
+  assert.doesNotMatch(help(), /task\.open\(|uploadPath|downloadPath/);
+  assert.match(help("useTaskSpace"), /await useTaskSpace\(nameOrId\)/);
+  assert.match(help("task.waitForControl"), /await task\.waitForControl/);
+  for (const name of ["uploadPath", "downloadPath"]) {
+    assert.match(help(name), /Unknown helper/);
+    assert.match(help("legacy", name), /Unknown legacy helper/);
+  }
   assert.match(help("createTaskSpace"), /await createTaskSpace\(/);
 });
 
@@ -349,7 +419,10 @@ test("bundled SDK applies the policy to handles cached during preload and to ego
       useTaskSpace:blocked, claimTaskSpace:blocked, takeOverTaskSpace:blocked,
       listProfiles:() => ({profiles:[]})};
     const api = await import(${JSON.stringify(sdk)});
-    const cached = globalThis.createTaskSpace;
+    const cached = globalThis.claimTaskSpace;
+    const recover = globalThis.useTaskSpace;
+    assert.equal(globalThis.uploadPath, undefined);
+    assert.equal(globalThis.downloadPath, undefined);
     const log = [];
     const target = {ego:{}};
     api.installEgoSdk(target,{cliLog:line=>log.push(line)});
@@ -357,7 +430,7 @@ test("bundled SDK applies the policy to handles cached during preload and to ego
     log.length=0;
     process.emit("ego:script-start",{id:1});
     __egoMcp.init({version:1,generation:"test",control_dir:${JSON.stringify(dir)}});
-    const blockedCode = {error_code:"EGO_MCP_HELPER_UNAVAILABLE",message:/help\\("egoRepl"\\)/};
+    const blockedCode = {error_code:"EGO_MCP_HELPER_UNAVAILABLE",message:/help\\("createTaskSpace"\\)/};
     for(const name of ${JSON.stringify(unavailable)}) {
       for(const source of [api,globalThis,ego.helpers,target.ego.helpers]){
         await assert.rejects(async()=>source[name]("secret"),blockedCode);
@@ -370,7 +443,16 @@ test("bundled SDK applies the policy to handles cached during preload and to ego
     assert.equal(target.ego.helpers.help("legacy","page.click","createTaskSpace"),undefined);
     assert.equal(log.length,1);
     assert.match(log[0],/Page\\.click/);
-    assert.doesNotMatch(log[0],/createTaskSpace/);
+    assert.match(log[0],/await createTaskSpace/);
+    assert.doesNotMatch(log[0],/nameOrId|listTaskSpaces|claimTaskSpace|takeOverTaskSpace/);
+    assert.equal(globalThis.egoRepl, undefined);
+    for(const source of [globalThis,ego.helpers]){
+      assert.equal(typeof source.uploadPath, "function");
+      assert.equal(typeof source.downloadPath, "function");
+    }
+    for(const fn of [recover, api.useTaskSpace, globalThis.useTaskSpace, ego.helpers.useTaskSpace]) {
+      await assert.rejects(()=>fn("another"), /takes no arguments/);
+    }
     assert.deepEqual(await profiles(),[]);
     assert.equal(calls,0);
   `,
@@ -382,11 +464,20 @@ test("bundled SDK applies the policy to handles cached during preload and to ego
 
 test("MCP transfer and popup samples can be repeated without redeclaring top-level names", (t) => {
   const help = capture(t);
-  for (const topic of ["download", "upload", "popups", "egoRepl.task"]) {
+  for (const topic of [
+    "download",
+    "upload",
+    "popups",
+    "createTaskSpace",
+    "recovery",
+  ]) {
     assert.doesNotMatch(help(topic), /^(?:const|let) /m);
   }
   assert.match(help("download"), /var downloadPromise[\s\S]*15_000/);
-  assert.match(help("download"), /inline.*exported.*device_only/);
+  assert.match(
+    help("download"),
+    /same `session` and the `file`[\s\S]*inline.*exported.*device_only/,
+  );
   for (const topic of ["page.fetch", "download", "network"]) {
     assert.match(
       help(topic),
@@ -395,4 +486,103 @@ test("MCP transfer and popup samples can be repeated without redeclaring top-lev
   }
   assert.match(help("waiting"), /cleanup[\s\S]*timeout_ms/);
   assert.match(help("recovery"), /PREVIOUS_RUN/);
+});
+
+test("MCP first round, recovery and file examples run against their advertised helpers", async (t) => {
+  const help = capture(t);
+  const samples = (topic) =>
+    [...help(topic).matchAll(/```js\n([\s\S]*?)```/g)].map((match) => match[1]);
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const actions = [];
+  const page = {
+    async goto(url) {
+      actions.push(url);
+    },
+    async snapshot() {
+      return "snapshot";
+    },
+    async screenshot({ path, emit }) {
+      actions.push([path, emit]);
+    },
+    async click(selector) {
+      actions.push(selector);
+    },
+    async waitForFileChooser() {
+      return {
+        async setFiles(path) {
+          actions.push(path);
+        },
+      };
+    },
+    async waitForEvent(event) {
+      assert.equal(event, "download");
+      return {
+        url: () => "url",
+        suggestedFilename: () => "report.pdf",
+        async saveAs(path) {
+          actions.push(path);
+        },
+      };
+    },
+  };
+  const task = {
+    async newPage() {
+      actions.push("newPage");
+      return page;
+    },
+    async tabs() {
+      return ["p2"];
+    },
+    async handOff() {
+      actions.push("handOff");
+    },
+  };
+  const context = {
+    console: { log: (value) => actions.push(value) },
+    async createTaskSpace(name, options) {
+      actions.push([name, options]);
+      return task;
+    },
+    async useTaskSpace(...args) {
+      assert.deepEqual(args, []);
+      return task;
+    },
+    uploadPath: (name) => "in/" + name,
+    downloadPath: (name) => "out/" + name,
+    page,
+    task,
+  };
+  async function run(...snippets) {
+    const main = new AsyncFunction(
+      ...Object.keys(context),
+      snippets.join("\n"),
+    );
+    await main(...Object.values(context));
+    return actions.splice(0);
+  }
+  assert.deepEqual(await run(samples("workflow")[0]), [
+    ["Inspect example page", undefined],
+    "newPage",
+    "https://example.com",
+    "snapshot",
+  ]);
+  assert.deepEqual(await run(...samples("createTaskSpace")), [
+    ["Check orders", { profileId: "Profile 2" }],
+    "newPage",
+    "https://example.com",
+  ]);
+  assert.deepEqual(await run(...samples("recovery")), [["p2"]]);
+  assert.deepEqual(await run(...samples("upload")), [
+    "button.upload",
+    "in/report.pdf",
+  ]);
+  assert.deepEqual(await run(...samples("download")), [
+    "button.download",
+    { url: "url", suggestedFilename: "report.pdf" },
+    "out/report.pdf",
+  ]);
+  assert.deepEqual(await run(...samples("page.screenshot")), [
+    ["out/report.png", false],
+  ]);
+  assert.deepEqual(await run(...samples("handoff")), ["handOff"]);
 });

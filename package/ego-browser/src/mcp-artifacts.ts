@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, lstatSync, realpathSync } from "node:fs";
 import { copyFile, lstat, mkdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   assertCurrentRound,
+  assertMcpOperation,
   isMcpMode,
   mcpUserInControl,
 } from "./mcp-context.js";
@@ -81,25 +82,80 @@ function validName(name: string): boolean {
   );
 }
 
+function assertFileName(name: unknown): asserts name is string {
+  if (typeof name !== "string" || !validName(name))
+    throw Object.assign(
+      new Error("Use a single portable file name without reserved characters."),
+      { code: "INVALID_FILE_NAME" },
+    );
+}
+
+function sessionPath(
+  dir: "upload_dir" | "download_dir",
+  args: unknown[],
+): string {
+  assertMcpOperation();
+  const name = args.length === 1 ? args[0] : undefined;
+  // Validate the original argument before join() can normalize ../ or a/b.
+  assertFileName(name);
+  return join(roundFiles()[dir], name);
+}
+
+export const mcpFileHelpers = Object.freeze({
+  uploadPath: (...args: unknown[]) => sessionPath("upload_dir", args),
+  downloadPath: (...args: unknown[]) => sessionPath("download_dir", args),
+});
+
+function contains(dir: string, path: string): boolean {
+  const name = relative(dir, path);
+  return !isAbsolute(name) && name !== ".." && !name.startsWith(".." + sep);
+}
+
+function rejectUploadWrite(): never {
+  throw Object.assign(
+    new Error(
+      "The upload directory is read-only. Use downloadPath(name) to save output.",
+    ),
+    { code: "UPLOAD_READ_ONLY" },
+  );
+}
+
 function managedDirectory(files: RoundFiles, path: string): string | undefined {
-  for (const dir of [
-    files.upload_dir,
-    files.download_dir,
-    files.screenshot_dir,
-  ]) {
-    const name = relative(dir, path);
-    if (isAbsolute(name) || name === ".." || name.startsWith(".." + sep))
-      continue;
-    if (!validName(name)) {
-      throw Object.assign(
-        new Error(
-          "Use a single portable file name without reserved characters.",
-        ),
-        { code: "INVALID_FILE_NAME" },
-      );
-    }
+  if (contains(files.upload_dir, path)) rejectUploadWrite();
+  for (const dir of [files.download_dir, files.screenshot_dir]) {
+    if (!contains(dir, path)) continue;
+    // relative() alone would normalize a symlink followed by ".." before
+    // the filesystem can resolve it. Managed saves are direct children only.
+    assertFileName(dirname(path) === dir ? basename(path) : undefined);
     return dir;
   }
+  // Explicit local output paths are supported too. Do not let an alias of
+  // the input directory or a linked file turn a save into an upload overwrite.
+  const existing = lstatSync(path, { throwIfNoEntry: false });
+  if (existing && (!existing.isFile() || existing.nlink !== 1))
+    throw Object.assign(new Error("Cannot overwrite a link or a non-file."), {
+      code: "PATH_ESCAPE_BLOCKED",
+    });
+  let parent = dirname(path);
+  while (
+    !lstatSync(parent, { throwIfNoEntry: false }) &&
+    dirname(parent) !== parent
+  )
+    parent = dirname(parent);
+  const actual = realpathSync.native(parent);
+  if (contains(realpathSync.native(files.upload_dir), actual))
+    rejectUploadWrite();
+  // An external path that resolves into managed storage must not bypass
+  // quota accounting or publish a file under an ambiguous name.
+  if (
+    [files.download_dir, files.screenshot_dir].some((dir) =>
+      contains(realpathSync.native(dir), actual),
+    )
+  )
+    throw Object.assign(
+      new Error("Use downloadPath(name) to save into managed storage."),
+      { code: "PATH_ESCAPE_BLOCKED" },
+    );
 }
 
 /** Reject an invalid managed saveAs before sending the page's request. */

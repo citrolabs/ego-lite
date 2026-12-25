@@ -25,12 +25,6 @@ console.log(await page.snapshot())
 EOF
 ```
 
-Inside an initialized ego-browser MCP session, use `await egoRepl.task()`
-to open or retrieve the single task for that session. Reuse the `session`
-handle and live JS bindings for follow-ups. Run `help()` for the available
-methods and topics, or `help("egoRepl")` for the task and file APIs.
-The legacy helpers and CLI task selection functions are unavailable.
-
 Local invocation without the browser (for debugging the helper bundle itself) reads stdin:
 
 ```bash
@@ -43,12 +37,36 @@ Use `-h` or `--help` to print the local CLI usage.
 
 ## MCP sessions
 
-In the local MCP tool `js_repl`, use `var task = await egoRepl.task()` and
-`var page = await task.open(url)` to open a site. Keep the returned session for
-the same goal. The SDK checks the original task, protects pages of unknown
-ownership and shares the script budget across waits and cleanup. A verified
-timeout lets you inspect the page again. Stop on `outcome_unknown` to avoid
-repeating actions that may already have taken effect.
+Start a new goal in `js_repl` without a session handle. If the user specified a
+browser profile, call `profiles()` first and pass its matching id as the
+`profileId` option to `createTaskSpace`. Otherwise use the default profile.
+
+```js
+var task = await createTaskSpace("Inspect example page");
+var page = await task.newPage();
+await page.goto("https://example.com");
+console.log(await page.snapshot());
+```
+
+Reuse the returned `session` and live JavaScript bindings for follow-ups.
+Each session can create one task. Its name is for display and may receive a
+suffix on a confirmed conflict. If bindings are lost and the original task
+is still available, recover it with `var task = await useTaskSpace()` and
+inspect `await task.tabs()`. MCP accepts no task selector. Run `help()` for
+the available methods and topics.
+
+The MCP-only helpers `uploadPath(name)` and `downloadPath(name)` return paths
+synchronously. Pass a single filename. SDK writes to the upload directory
+are rejected. Use `downloadPath("report.png")` for managed output.
+
+End the round with `await task.handOff()` when the user needs to act. Once
+the browser confirms the return of control, inspect the tabs and page state
+before continuing. Treat pages of unknown ownership as user pages. Close them
+only on explicit request.
+
+The SDK shares the script budget across waits and cleanup. After a verified
+timeout, inspect the page before continuing. Stop on `outcome_unknown` to
+avoid repeating actions that may already have taken effect.
 
 ## Skill workspace
 

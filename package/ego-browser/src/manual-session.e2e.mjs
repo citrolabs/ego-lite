@@ -93,8 +93,10 @@ function checkCliAndSession() {
     browser.pid + " " + home,
   );
   assert.equal(
-    execute('console.log(typeof egoRepl);cliLog(await Promise.resolve("CLI"))'),
-    "undefined\nCLI",
+    execute(
+      'console.log(typeof uploadPath, typeof downloadPath);cliLog(await Promise.resolve("CLI"))',
+    ),
+    "undefined undefined\nCLI",
   );
   const help = execute(
     'const text = help("page.screenshot");console.log("returns:"+typeof text)',
@@ -118,7 +120,7 @@ function checkCliAndSession() {
   assert.equal(run("const answer = 41; answer"), "41");
   assert.equal(run("await Promise.resolve(answer+1)"), "42");
   assert.equal(
-    run('typeof egoRepl + " / " + typeof createTaskSpace'),
+    run('typeof uploadPath + " / " + typeof createTaskSpace'),
     "undefined / function",
   );
   assert.equal(run('typeof help("page.screenshot")'), "string");
@@ -193,7 +195,7 @@ async function checkRepl() {
         "const skipped=true",
         ".cancel",
         "typeof skipped",
-        "typeof egoRepl",
+        "typeof downloadPath",
         'typeof help("page.screenshot")',
         'help("page.screenshot").includes("emit?")',
         'throw new Error("repl-error")',
@@ -243,11 +245,31 @@ async function checkMcpDialog() {
   call("init", { ...generation, control_dir });
   call("probe", generation);
   let task = null;
+  const file_limits = {
+    max_artifacts: 128,
+    max_file_bytes: 1024 ** 3,
+    max_space_bytes: 1024 ** 3,
+    max_space_files: 512,
+    used_bytes: 0,
+    used_files: 0,
+  };
   let round = record("probe").round_id;
-  function run(code, status = "completed", control, checkStderr) {
+  function run(
+    code,
+    status = "completed",
+    control,
+    checkStderr,
+    verification = false,
+  ) {
     const out = call(
       "begin",
-      { ...generation, ...paths, task, run_id: randomUUID() },
+      {
+        ...generation,
+        ...paths,
+        task,
+        run_id: randomUUID(),
+        file_limits: verification ? undefined : file_limits,
+      },
       code,
       checkStderr,
       0,
@@ -265,10 +287,26 @@ async function checkMcpDialog() {
     task = result.task;
     return out;
   }
-  run('const task=await egoRepl.task();const page=task.page("p1");');
+  const verifyReturn = (ms) =>
+    run(
+      `void (await globalThis.__egoMcp.verifyTask(${ms}))`,
+      "completed",
+      { kind: "returned" },
+      undefined,
+      true,
+    );
+  run(
+    'const task=await createTaskSpace("MCP dialogs");const page=await task.newPage();',
+  );
+  assert.match(
+    run(
+      'console.log(typeof uploadPath("in.txt"), typeof downloadPath("out.png"))',
+    ),
+    /string string/,
+  );
   call(
     "begin",
-    { ...generation, ...paths, task, run_id: randomUUID() },
+    { ...generation, ...paths, task, run_id: randomUUID(), file_limits },
     'await page.locator("button")',
     checkLocatorHint,
   );
@@ -304,12 +342,12 @@ async function checkMcpDialog() {
   // An independent CLI fixture drives the isolated test window's ownership.
   // The SDK session can only observe this transition, never request it.
   execute(`await ego.takeOverTaskSpace(${task.id})`);
-  run("void (await egoRepl.task())", "completed", { kind: "returned" });
+  verifyReturn(0);
   assert.equal(task.state, "active");
   execute(`await ego.handOffTaskSpace(${task.id})`);
   run('console.log("private")', "stopped", { kind: "user_control" });
   execute(`await ego.takeOverTaskSpace(${task.id})`);
-  run("await task.waitForControl()", "completed", { kind: "returned" });
+  verifyReturn(0);
   assert.equal(task.state, "active");
   // A second isolated CLI acts as the user while the original call waits.
   const fixture = spawn(
@@ -340,17 +378,23 @@ async function checkMcpDialog() {
     process.stdout.write("private");
     process.stderr.write("private");
     console.log("private");
-    await task.waitForControl({timeout:10000,interval:25});
+    try { await task.waitForControl({timeout:10000,interval:25}) } catch {}
+    try { await page.title() } catch {}
     process.stdout.write("after ");
     process.stderr.write("after");
     console.log("after-sdk");
   `,
     "completed",
-    { kind: "returned" },
-    (stderr) => assert.equal(stderr.trim(), "before after"),
+    { kind: "handed_off" },
+    (stderr) => assert.equal(stderr.trim(), ""),
   );
+  assert.equal(output, "[ego-mcp-v1]");
+  verifyReturn(10000);
   assert.equal((await fixtureExit)[0], 0);
-  assert.equal(output, "[ego-mcp-v1]\nbefore after before-sdk\nafter-sdk");
+  assert.match(
+    run("console.log((await useTaskSpace()) === task, await page.title())"),
+    /true no/,
+  );
   console.log("MCP handoff and return passed");
   run("await task.finish({keep:[]})");
   assert.equal(task.state, "finished");
