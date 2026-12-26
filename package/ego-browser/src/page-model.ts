@@ -1858,6 +1858,7 @@ class TaskSpace {
         signal,
       },
     );
+    signal?.throwIfAborted();
     if (before) {
       const knownTargets = new Set(
         Object.values(before.pages).map((page) => page.targetId),

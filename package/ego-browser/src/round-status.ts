@@ -70,6 +70,7 @@ const REUSE_HINT_PAGE_COUNT = 5;
 
 const touched = new Map<number, TouchedSpace>();
 const statuses = new Map<number, RoundSpaceStatus>();
+let activeRefresh: AbortController | undefined;
 /** A failed final check freezes the status and explains why it is unknown. */
 const refreshFailures = new Map<
   number,
@@ -146,6 +147,7 @@ export async function refreshRoundStatus(
     let status: RoundSpaceStatus | undefined;
     let checkFailed = false;
     if (remaining > 0) {
+      activeRefresh = controller;
       try {
         status = await withTimeout(
           space.refresh!(controller.signal),
@@ -154,6 +156,8 @@ export async function refreshRoundStatus(
       } catch {
         checkFailed = true;
       }
+      if (controller.signal.aborted) return;
+      activeRefresh = undefined;
     }
     if (!status) {
       controller.abort();
@@ -225,6 +229,8 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
 
 /** Clear the previous script's status and refresh callbacks. */
 export function resetRoundStatus(): void {
+  activeRefresh?.abort();
+  activeRefresh = undefined;
   touched.clear();
   statuses.clear();
   refreshFailures.clear();

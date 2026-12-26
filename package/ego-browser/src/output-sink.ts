@@ -36,7 +36,7 @@ type LifecycleLike = {
   ): unknown;
   on(
     event: "ego:script-end",
-    listener: (event: { thrown: boolean }) => Promise<void>,
+    listener: (event: { id: number; thrown: boolean }) => Promise<void>,
   ): unknown;
 };
 
@@ -53,7 +53,6 @@ let hardStopMessage: string | null = null;
 let flushed = false;
 let lifecycleHooked = false;
 let finalizing = false;
-let hardStopsSuppressed = 0;
 let finalizers: RoundFinalizer[] = [];
 let finalizersRun: Promise<void> | null = null;
 let preface: string[] = [];
@@ -119,7 +118,7 @@ export function createRoundConsole(
  * the guidance exactly once.
  */
 export function markHardStop(message: string): void {
-  if (hardStopsSuppressed > 0 || !acceptsOutput()) return;
+  if (finalizing || !acceptsOutput()) return;
   if (hardStopMessage === null) {
     hardStopMessage = message;
   }
@@ -137,18 +136,11 @@ export function runRoundFinalizers(deadline = Infinity): Promise<void> {
   finalizers = [];
   finalizersRun = (async () => {
     if (hardStopMessage !== null) return;
-    // A finalizer only decorates a finished round. An ego call it makes can
-    // hit a space the round just finished or handed off; that must not mark
-    // the round as hard-stopped and discard its output.
-    hardStopsSuppressed += 1;
-    try {
-      for (const finalizer of pending) {
-        const timeoutMs = Math.min(FINALIZER_TIMEOUT_MS, deadline - Date.now());
-        if (timeoutMs <= 0) break;
-        await runFinalizer(finalizer, timeoutMs);
-      }
-    } finally {
-      hardStopsSuppressed -= 1;
+    finalizing = true;
+    for (const finalizer of pending) {
+      const timeoutMs = Math.min(FINALIZER_TIMEOUT_MS, deadline - Date.now());
+      if (timeoutMs <= 0 || !acceptsOutput()) break;
+      await runFinalizer(finalizer, timeoutMs);
     }
   })();
   return finalizersRun;
@@ -166,7 +158,7 @@ async function runFinalizer(
         timer = setTimeout(resolve, timeoutMs, undefined);
       }),
     ]);
-    if (result?.text) {
+    if (result?.text && acceptsOutput()) {
       preface.push(
         result.text.endsWith("\n") ? result.text : `${result.text}\n`,
       );
@@ -197,7 +189,7 @@ export function flushSink(
   thrown: boolean,
   errorStream: WritableLike = stream,
 ): void {
-  if (flushed) return;
+  if (!acceptsOutput()) return;
   flushed = true;
   const pageNotices = consumeUnhandledPageNotices();
   if (hardStopMessage !== null) {
@@ -236,15 +228,10 @@ export async function finalizeRoundStatus({
   deadline,
 }: { thrown?: boolean; deadline?: number } = {}): Promise<void> {
   if (hardStopMessage !== null) return;
-  hardStopsSuppressed += 1;
-  try {
-    await refreshRoundStatus();
-    // A thrown round drops its preface, so its finalizers (plugin hints,
-    // which record what they showed) must not run.
-    if (!thrown) await runRoundFinalizers(deadline);
-  } finally {
-    hardStopsSuppressed -= 1;
-  }
+  finalizing = true;
+  await refreshRoundStatus();
+  // The host may have given up waiting and started another script.
+  if (!thrown && acceptsOutput()) await runRoundFinalizers(deadline);
 }
 
 /** Clear the previous script's output without replacing the session console. */
@@ -292,16 +279,19 @@ export function installLifecycleFlush(
     currentScript = id;
     scriptOrigin.enterWith(id);
   });
-  lifecycle.on("ego:script-end", async ({ thrown }) => {
-    try {
-      await finalizeRoundStatus({
-        thrown,
-        deadline: Date.now() + SESSION_FINALIZE_MS,
-      });
-    } finally {
-      flushSink(stream, thrown, errorStream);
-    }
-  });
+  lifecycle.on("ego:script-end", ({ id, thrown }) =>
+    scriptOrigin.run(id, async () => {
+      if (!acceptsOutput()) return;
+      try {
+        await finalizeRoundStatus({
+          thrown,
+          deadline: Date.now() + SESSION_FINALIZE_MS,
+        });
+      } finally {
+        flushSink(stream, thrown, errorStream);
+      }
+    }),
+  );
 
   const writer = syncWriter(stream);
   const errorWriter = errorStream === stream ? writer : syncWriter(errorStream);
@@ -317,7 +307,6 @@ export function installLifecycleFlush(
     // `beforeExit` may schedule more work: the refresh keeps the loop alive,
     // and the flush runs once it settles. An `exit` in the meantime still
     // flushes with the last cached status.
-    finalizing = true;
     void finalizeRoundStatus().then(() =>
       flushSink(writer, false, errorWriter),
     );
