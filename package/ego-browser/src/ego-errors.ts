@@ -16,7 +16,7 @@
  */
 
 import { markHardStop } from "./output-sink.js";
-import { checkTurn, isMcpTurn, stopTurn } from "./session-turn.js";
+import { checkTurn, isMcpTurn, sessionTurn, stopTurn } from "./session-turn.js";
 import { throwIfAmbientAborted } from "./plugin-hooks.js";
 
 /** Stable error codes emitted by the native ego bindings. */
@@ -42,15 +42,18 @@ export const EGO_ERROR_CODES = [
 export type EgoErrorCode = (typeof EGO_ERROR_CODES)[number];
 
 export function mcpTakeOverGuidance(id?: number): string {
-  return `Use takeOverTaskSpace(${id ?? "nameOrId"}) only if the user explicitly asks you to take over or continue in this workspace. A question about progress or results is not permission.`;
+  return `Use takeOverTaskSpace(${id ?? "nameOrId"}) only if the user explicitly asks you to take over or continue here. Questions about progress or results don't count.`;
 }
 
 function inactiveSpaceGuidance(target?: number | "ambiguous"): string {
   if (isMcpTurn()) {
-    return [
-      "This workspace belongs to the user or the task has ended. Do not retry. After Stop, a new task requires fresh authorization.",
-      mcpTakeOverGuidance(typeof target === "number" ? target : undefined),
-    ].join("\n");
+    if (
+      typeof target === "number" &&
+      !sessionTurn.getStore()?.observedTasks?.has(target)
+    ) {
+      return `This workspace belongs to the user. ${mcpTakeOverGuidance(target)} After Stop, wait for fresh authorization.`;
+    }
+    return "This task is no longer active. Do not retry. A new task requires fresh authorization.";
   }
   return [
     "This task space is no longer assigned to the agent. The task ended through task.finish() or by the user.",
@@ -98,32 +101,24 @@ const USER_CONTROL_REASON_MESSAGES = Object.freeze({
     "camera control and microphone access",
   ),
   midi: permissionPrompt("MIDI device access"),
-  bluetooth: userPromptGuidance(
-    "A browser device chooser for Bluetooth has appeared.",
-  ),
-  usb: userPromptGuidance("A browser device chooser for USB has appeared."),
-  serial: userPromptGuidance(
-    "A browser port chooser for serial access has appeared.",
-  ),
-  hid: userPromptGuidance("A browser device chooser for HID has appeared."),
+  bluetooth: "A browser device chooser for Bluetooth has appeared.",
+  usb: "A browser device chooser for USB has appeared.",
+  serial: "A browser port chooser for serial access has appeared.",
+  hid: "A browser device chooser for HID has appeared.",
   protocol_handler: permissionPrompt("protocol handler registration"),
   clipboard: permissionPrompt("clipboard access"),
   local_network_access: permissionPrompt("local network access"),
   storage_access: permissionPrompt("storage access"),
   window_management: permissionPrompt("window management"),
   local_fonts: permissionPrompt("local font access"),
-  permission_prompt: userPromptGuidance(
+  permission_prompt:
     "A browser permission prompt or device chooser has appeared.",
-  ),
-  proxy_auth: userPromptGuidance(
+  proxy_auth:
     "A proxy sign-in prompt has appeared (the proxy needs a username and password).",
-  ),
 });
 
 function permissionPrompt(access: string): string {
-  return userPromptGuidance(
-    `A browser permission prompt for ${access} has appeared.`,
-  );
+  return `A browser permission prompt for ${access} has appeared.`;
 }
 
 function userPromptGuidance(firstLine: string): string {
@@ -186,14 +181,16 @@ export function resolveEgoError(err: unknown): {
 
 function resolveUserControlMessage(err: unknown): string {
   const nativeText = nativeErrorText(err);
-  if (nativeText && Object.hasOwn(USER_CONTROL_REASON_MESSAGES, nativeText)) {
-    return USER_CONTROL_REASON_MESSAGES[
-      nativeText as keyof typeof USER_CONTROL_REASON_MESSAGES
-    ];
+  const prompt =
+    nativeText && Object.hasOwn(USER_CONTROL_REASON_MESSAGES, nativeText)
+      ? USER_CONTROL_REASON_MESSAGES[
+          nativeText as keyof typeof USER_CONTROL_REASON_MESSAGES
+        ]
+      : undefined;
+  if (isMcpTurn()) {
+    return `${prompt ?? "The user controls this workspace."} Wait for Return to agent. ${mcpTakeOverGuidance()}`;
   }
-  return isMcpTurn()
-    ? `The user controls this workspace. Do not retry automatically. The user can click Return to agent. ${mcpTakeOverGuidance()}`
-    : USER_CONTROL_GUIDANCE;
+  return prompt ? userPromptGuidance(prompt) : USER_CONTROL_GUIDANCE;
 }
 
 /** Whether an ego error means the task is currently under user control. */

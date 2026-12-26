@@ -749,11 +749,18 @@ const mcpOverrides: Record<string, Partial<PublicApiEntry>> = {
   },
   useTaskSpace: {
     summary:
-      "Use an existing workspace without changing control. Pass a unique name or numeric id.",
+      "Get an existing task without changing control. User-owned workspaces have no active task. While the user has control, you cannot read or act on Pages.",
   },
   takeOverTaskSpace: {
     summary:
-      "Take over an existing workspace only when the user explicitly asks you to take over or continue there. Questions about progress or results do not count. After Stop, wait for fresh authorization.",
+      "Take control and return a TaskSpace. Call only when the user explicitly asks you to take over or continue here. After Stop, wait for fresh authorization.",
+  },
+  "TaskSpace.userPage": {
+    summary:
+      "The Page active at takeover, if captured. Use task.tabs() to check the current tabs once you have control.",
+  },
+  "TaskSpace.handOff": {
+    summary: "Give the user control of this workspace in a separate round.",
   },
   claimTaskSpace: {
     deprecated: true,

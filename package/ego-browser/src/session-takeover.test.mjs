@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { resolveEgoError } from "../dist/src/ego-errors.js";
 import {
   claimTaskSpace,
   createTaskSpace,
@@ -53,6 +54,13 @@ for (const [ownership, actions] of [
   });
 }
 
+function inactiveTask(error) {
+  assert.equal(error.error_code, "EGO_TASK_SPACE_INACTIVE");
+  assert.match(error.message, /Do not retry.*fresh authorization/);
+  assert.doesNotMatch(error.message, /(?:takeOver|claim)TaskSpace\(/);
+  return true;
+}
+
 test("Stop during resume never turns the request into a new claim", async () => {
   const space = { id: 7, name: "Form", ownership: "agentDelegatedToUser" };
   await inMcp([space], async (calls) => {
@@ -61,11 +69,9 @@ test("Stop during resume never turns the request into a new claim", async () => 
       space.ownership = "user";
       return { error: "Stopped", error_code: "EGO_TASK_SPACE_INACTIVE" };
     };
-    await assert.rejects(takeOverTaskSpace(7), {
-      error_code: "EGO_TASK_SPACE_INACTIVE",
-    });
+    await assert.rejects(takeOverTaskSpace(7), inactiveTask);
     assert.deepEqual(calls, [["list"], ["resume", 7]]);
-    await assert.rejects(takeOverTaskSpace(7), /fresh authorization/);
+    await assert.rejects(takeOverTaskSpace(7), inactiveTask);
     assert.equal(
       calls.some(([op]) => op === "claim"),
       false,
@@ -78,8 +84,9 @@ test("a Stop observed between listing and takeover requires a fresh turn", async
   await inMcp([space], async (calls) => {
     await listTaskSpaces();
     space.ownership = "user";
-    await assert.rejects(takeOverTaskSpace("Form"), /fresh authorization/);
-    assert.deepEqual(calls, [["list"], ["list"]]);
+    await assert.rejects(useTaskSpace("Form"), inactiveTask);
+    await assert.rejects(takeOverTaskSpace("Form"), inactiveTask);
+    assert.deepEqual(calls, [["list"], ["list"], ["list"]]);
   });
   await inMcp([space], async (calls) => {
     await takeOverTaskSpace("Form");
@@ -95,6 +102,21 @@ test("an interrupted turn cannot take control back even from a late callback", a
       error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
     });
     assert.deepEqual(calls, []);
+  });
+});
+
+test("a name collision never recommends reusing an ambiguous name", async () => {
+  const spaces = [
+    { id: 1, name: "Form", ownership: "agent" },
+    { id: 2, name: "Form", ownership: "user" },
+  ];
+  await inMcp(spaces, async () => {
+    await assert.rejects(createTaskSpace("Form"), (error) => {
+      assert.equal(error.error_code, "EGO_TASK_SPACE_NAME_IN_USE");
+      assert.match(error.message, /listTaskSpaces\(\).*numeric id/);
+      assert.doesNotMatch(error.message, /(?:use|takeOver)TaskSpace\(/);
+      return true;
+    });
   });
 });
 
@@ -136,7 +158,10 @@ test("MCP help and errors recommend only the authorized takeover entry", async (
     }
     assert.doesNotMatch(index, /claimTaskSpace/);
     assert.match(help("useTaskSpace"), /without changing control/);
+    assert.match(help("useTaskSpace"), /no active task/);
     assert.match(help("takeOverTaskSpace"), /explicitly/);
+    assert.match(help("task.userPage"), /if captured/);
+    assert.match(help("task.handOff"), /separate round/);
     assert.match(help("claimTaskSpace"), /Compatibility only/);
     for (const open of [createTaskSpace, useTaskSpace]) {
       await assert.rejects(open("Form"), (err) => {
@@ -153,12 +178,23 @@ test("MCP help and errors recommend only the authorized takeover entry", async (
   );
 });
 
+test("a permission prompt alone does not authorize takeover", async () => {
+  await inMcp([], () => {
+    const { message } = resolveEgoError({
+      error: "location",
+      error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+    });
+    assert.match(message, /location access/);
+    assert.match(message, /Return to agent.*explicitly/);
+  });
+});
+
 test("MCP use keeps control unchanged and explicit claim still works", async () => {
   const space = { id: 0, name: "", ownership: "user" };
   const named = { id: 3, name: "0", ownership: "agent" };
   await inMcp([space, named], async (calls) => {
     assert.equal((await useTaskSpace("0")).spaceId, 3);
-    await assert.rejects(useTaskSpace(0));
+    await assert.rejects(useTaskSpace(0), /takeOverTaskSpace\(0\)/);
     assert.deepEqual(calls, [["list"], ["list"]]);
   });
   await inMcp([space], async (calls) => {

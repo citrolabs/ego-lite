@@ -340,6 +340,15 @@ export async function createTaskSpace(
   const spaces = await listTaskSpaces();
   const existing = spaces.find((space) => space.name === name);
   if (existing) {
+    if (isMcpTurn() && hasDuplicateName(spaces, name, existing.id)) {
+      throw buildEgoError(
+        {
+          error_code: "EGO_TASK_SPACE_NAME_IN_USE",
+          error: `${duplicateNameGuidance(name)} For new work, choose a different name.`,
+        },
+        "createTaskSpace",
+      );
+    }
     if (existing.ownership === "user") {
       throw buildEgoError(
         {
@@ -827,6 +836,10 @@ function hasDuplicateName(spaces, nameOrId, id: number) {
   );
 }
 
+function duplicateNameGuidance(name: string) {
+  return `Multiple workspaces match ${JSON.stringify(name)}. Run console.log(await listTaskSpaces()) and use the intended numeric id.`;
+}
+
 function findMatchingTaskSpace(spaces, nameOrId) {
   if (typeof nameOrId === "number") {
     return spaces.find((space) => space.id === nameOrId);
@@ -834,9 +847,7 @@ function findMatchingTaskSpace(spaces, nameOrId) {
   const byName = spaces.find((space) => matchesSpaceName(space, nameOrId));
   if (byName) {
     if (isMcpTurn() && hasDuplicateName(spaces, nameOrId, byName.id)) {
-      throw new Error(
-        `Multiple spaces match ${JSON.stringify(nameOrId)}. Check listTaskSpaces() and pass the intended numeric id.`,
-      );
+      throw new Error(duplicateNameGuidance(nameOrId));
     }
     return byName;
   }

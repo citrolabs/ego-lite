@@ -3369,7 +3369,7 @@ class Page {
     if (this.#task[finishedTaskToken]) {
       throw new Error(
         isMcpTurn()
-          ? `This Page belongs to a finished task. Check listTaskSpaces() before starting a new task. ${mcpTakeOverGuidance(this.spaceId)}`
+          ? "This Page belongs to a finished task. Get fresh authorization before starting a new task."
           : `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
       );
     }
