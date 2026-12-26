@@ -16,7 +16,8 @@ import {
 
 const host = new EventEmitter();
 const chunks = [];
-installLifecycleFlush({ write: (chunk) => chunks.push(chunk) }, host);
+const stdout = { write: (chunk) => chunks.push(chunk) };
+installLifecycleFlush(stdout, host);
 // The host can invoke the end listener outside the script's async context.
 const end = AsyncResource.bind(host.listeners("ego:script-end")[0]);
 
@@ -27,6 +28,7 @@ test("a late status refresh cannot flush or change the next script's output", as
   const first = end({ id: 1, thrown: false });
 
   // The host stopped waiting. Resume the old refresh between two new writes.
+  stdout.write("first script's implicit value");
   host.emit("ego:script-start", { id: 2 });
   touchRoundSpace(7, "demo");
   recordRoundSpaceStatus(7, { state: "ready", pages: [] });
@@ -34,9 +36,11 @@ test("a late status refresh cannot flush or change the next script's output", as
   refresh.resolve({ state: "closed", pages: [] });
   await first;
   assert.deepEqual(chunks, []);
+  stdout.write("explicit\n");
   bufferOutput("after\n");
   await end({ id: 2, thrown: false });
-  assert.equal(chunks.join(""), 'before\nafter\n[7 "demo" ready]\n');
+  stdout.write("second script's implicit value");
+  assert.equal(chunks.join(""), 'explicit\nbefore\nafter\n[7 "demo" ready]\n');
 });
 
 test("a pending hint cannot suppress the next script's hard stop", async () => {
