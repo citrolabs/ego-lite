@@ -131,7 +131,8 @@ import {
   subscribeUnhandledPageNotices,
   type UnhandledPageNotice,
 } from "./page-discovery.js";
-import { bufferOutput } from "./output-sink.js";
+import { bufferOutput, reserveScreenshot } from "./output-sink.js";
+import { isMcpTurn } from "./session-turn.js";
 import {
   addRoundStatusPage,
   forgetRoundSpaceStatus,
@@ -364,6 +365,7 @@ type PageSnapshotOptions = Omit<SnapshotOptions, "root" | "frameId"> & {
 type PageScreenshotOptions = Omit<CaptureScreenshotOptions, "full"> & {
   path?: string;
   fullPage?: boolean;
+  emit?: boolean;
 };
 
 type CdpOptions = {
@@ -557,11 +559,7 @@ type PageModelServices = {
     },
     page?: { targetId: string },
   ): Promise<any>;
-  screenshot(
-    path: string | undefined,
-    options: CaptureScreenshotOptions,
-    sessionId: string,
-  ): Promise<string>;
+  screenshot: typeof captureScreenshotForSession;
   pendingDialog(sessionId: string): Record<string, unknown> | null;
   prepareFileChooser(
     sessionId: string,
@@ -3015,12 +3013,19 @@ class Page {
     );
   }
 
-  async screenshot(options: PageScreenshotOptions = {}): Promise<string> {
+  async screenshot(
+    options: PageScreenshotOptions = {},
+  ): Promise<string | Buffer> {
     validatePublicApiOptions("Page.screenshot", options);
-    const { path, fullPage, ...captureOptions } = options;
+    const { path, fullPage, emit, ...captureOptions } = options;
     if (path !== undefined) {
       assertAbsoluteFilePath(path, "page.screenshot path");
     }
+    const mcp = isMcpTurn();
+    const onCapture =
+      mcp && emit !== false
+        ? reserveScreenshot(this.spaceId, this.label)
+        : undefined;
     const page = await this.#resolve();
     return this.#withPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
@@ -3030,6 +3035,7 @@ class Page {
           ? captureOptions
           : { ...captureOptions, full: fullPage },
         sessionId,
+        mcp ? { emit: onCapture } : undefined,
       );
     });
   }

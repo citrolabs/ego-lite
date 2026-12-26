@@ -2,7 +2,11 @@ import { writeSync } from "node:fs";
 import { Writable } from "node:stream";
 
 import { formatCliLogValue } from "./format.js";
-import { sessionTurn } from "./session-turn.js";
+import {
+  installMcpRequestAdapter,
+  sessionTurn,
+  type SessionTurn,
+} from "./session-turn.js";
 import {
   consumeUnhandledPageNotices,
   resetPageNotices,
@@ -44,11 +48,19 @@ type LifecycleLike = {
 export type RoundConsole = Pick<Console, "log" | "info" | "warn" | "error">;
 
 type BufferedChunk = { chunk: string; error: boolean };
+type Screenshot = { spaceId: number; page: string; data?: string };
+const host = globalThis as {
+  __egoNodeOutputCapture?: {
+    clear(): void;
+    take(): { stdout: string; stderr: string };
+  };
+};
 
 // A callback scheduled by a finished script may run during the next one.
 // Track the caller, so even a saved console.log works in the new script.
-let currentScript: { id: number; turn: AbortController } | undefined;
+let currentScript: { id: number; turn: SessionTurn } | undefined;
 let buffer: BufferedChunk[] = [];
+let screenshots: Screenshot[] = [];
 let hardStopMessage: string | null = null;
 let flushed = false;
 let lifecycleHooked = false;
@@ -90,6 +102,38 @@ export function bufferErrorOutput(chunk: string): void {
 function acceptsOutput(): boolean {
   const origin = sessionTurn.getStore();
   return !flushed && (origin === undefined || origin === currentScript?.turn);
+}
+
+// Reserve in call order. A late capture only holds its own round's slot.
+export function reserveScreenshot(spaceId: number, page: string) {
+  const shot: Screenshot = { spaceId, page };
+  if (acceptsOutput()) screenshots.push(shot);
+  return (data: string) => {
+    if (acceptsOutput()) shot.data = data;
+  };
+}
+
+function flushScreenshots(stream: WritableLike, errorStream: WritableLike) {
+  const requestId = currentScript?.turn.mcpRequestId;
+  if (!requestId || !screenshots.length) return;
+  const ready = screenshots.filter((shot) => shot.data);
+  if (!ready.length) return;
+
+  // Frame only the start of stdout, even if the script wrote to it directly.
+  // Keep CDP's Base64 out of JSON so it can pass through without re-encoding.
+  const raw = host.__egoNodeOutputCapture?.take();
+  const records = ready.map(({ spaceId, page }) => ({
+    type: "image",
+    spaceId,
+    page,
+  }));
+  stream.write(`EGO1 ${requestId} ${JSON.stringify(records)}\n`);
+  for (const shot of ready) {
+    stream.write(shot.data);
+    stream.write("\n");
+  }
+  if (raw?.stdout) stream.write(raw.stdout);
+  if (raw?.stderr) errorStream.write(raw.stderr);
 }
 
 /**
@@ -195,7 +239,6 @@ export function flushSink(
   if (currentScript?.turn.signal.aborted) {
     // A raw stream write can precede the buffered console output. Discard
     // both streams before reporting the stop, even if the script caught it.
-    const host = globalThis as { __egoNodeOutputCapture?: { clear(): void } };
     host.__egoNodeOutputCapture?.clear();
     errorStream.write("[ego-browser:stopped] USER_CONTROL\n");
   } else if (hardStopMessage !== null) {
@@ -209,6 +252,7 @@ export function flushSink(
       );
     }
   } else {
+    flushScreenshots(stream, errorStream);
     if (!thrown) for (const chunk of preface) stream.write(chunk);
     for (const { chunk, error } of buffer) {
       (error ? errorStream : stream).write(chunk);
@@ -220,6 +264,7 @@ export function flushSink(
     if (status.line) stream.write(status.line);
   }
   buffer = [];
+  screenshots = [];
   preface = [];
 }
 
@@ -242,6 +287,7 @@ export async function finalizeRoundStatus({
 /** Clear the previous script's output without replacing the session console. */
 export function resetSink(): void {
   buffer = [];
+  screenshots = [];
   hardStopMessage = null;
   flushed = false;
   finalizers = [];
@@ -278,6 +324,7 @@ export function installLifecycleFlush(
 ): void {
   if (lifecycleHooked) return;
   lifecycleHooked = true;
+  const getRequestId = installMcpRequestAdapter();
 
   // Temporary until ego lite's nodejs --session awaits the last expression
   // without printing it. The host writes its echo after the end listeners
@@ -299,7 +346,10 @@ export function installLifecycleFlush(
       errorStream.write = writeError;
       startRound();
     }
-    currentScript = { id, turn: new AbortController() };
+    const turn = Object.assign(new AbortController(), {
+      mcpRequestId: getRequestId(),
+    });
+    currentScript = { id, turn };
     sessionTurn.enterWith(currentScript.turn);
   });
   lifecycle.on("ego:script-end", async ({ id, thrown }) => {
