@@ -1,8 +1,8 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { writeSync } from "node:fs";
 import { Writable } from "node:stream";
 
 import { formatCliLogValue } from "./format.js";
+import { sessionTurn } from "./session-turn.js";
 import {
   consumeUnhandledPageNotices,
   resetPageNotices,
@@ -47,8 +47,7 @@ type BufferedChunk = { chunk: string; error: boolean };
 
 // A callback scheduled by a finished script may run during the next one.
 // Track the caller, so even a saved console.log works in the new script.
-const scriptOrigin = new AsyncLocalStorage<number>();
-let currentScript: number | undefined;
+let currentScript: { id: number; turn: AbortController } | undefined;
 let buffer: BufferedChunk[] = [];
 let hardStopMessage: string | null = null;
 let flushed = false;
@@ -89,8 +88,8 @@ export function bufferErrorOutput(chunk: string): void {
 }
 
 function acceptsOutput(): boolean {
-  const origin = scriptOrigin.getStore();
-  return !flushed && (origin === undefined || origin === currentScript);
+  const origin = sessionTurn.getStore();
+  return !flushed && (origin === undefined || origin === currentScript?.turn);
 }
 
 /**
@@ -136,7 +135,7 @@ export function runRoundFinalizers(deadline = Infinity): Promise<void> {
   const pending = finalizers;
   finalizers = [];
   finalizersRun = (async () => {
-    if (hardStopMessage !== null) return;
+    if (hardStopMessage !== null || currentScript?.turn.signal.aborted) return;
     finalizing = true;
     for (const finalizer of pending) {
       const timeoutMs = Math.min(FINALIZER_TIMEOUT_MS, deadline - Date.now());
@@ -193,7 +192,13 @@ export function flushSink(
   if (!acceptsOutput()) return;
   flushed = true;
   const pageNotices = consumeUnhandledPageNotices();
-  if (hardStopMessage !== null) {
+  if (currentScript?.turn.signal.aborted) {
+    // A raw stream write can precede the buffered console output. Discard
+    // both streams before reporting the stop, even if the script caught it.
+    const host = globalThis as { __egoNodeOutputCapture?: { clear(): void } };
+    host.__egoNodeOutputCapture?.clear();
+    errorStream.write("[ego-browser:stopped] USER_CONTROL\n");
+  } else if (hardStopMessage !== null) {
     // Drop every buffered line — business logs, success rows, and the repeated error
     // echoes — so the owned guidance is all that remains.
     if (!thrown) {
@@ -220,15 +225,14 @@ export function flushSink(
 
 /**
  * Re-read the task spaces this round operated before the status line is
- * printed. The script has already settled, so a space the user took back in
- * the meantime must not turn its output into a hard stop: errors from this
- * read only mark that space `unknown`. Never rejects.
+ * printed. In a session a confirmed takeover still protects undelivered
+ * output. Other refresh failures only mark that space `unknown`.
  */
 export async function finalizeRoundStatus({
   thrown = false,
   deadline,
 }: { thrown?: boolean; deadline?: number } = {}): Promise<void> {
-  if (hardStopMessage !== null) return;
+  if (hardStopMessage !== null || currentScript?.turn.signal.aborted) return;
   finalizing = true;
   await refreshRoundStatus();
   // The host may have given up waiting and started another script.
@@ -279,6 +283,7 @@ export function installLifecycleFlush(
   // without printing it. The host writes its echo after the end listeners
   // settle or time out. Only the SDK flush needs stdout during that interval.
   const write = stream.write;
+  const writeError = errorStream.write;
   const sessionOut = { write: write.bind(stream) };
   const sessionErr = errorStream === stream ? sessionOut : errorStream;
   const discard = new Writable({
@@ -291,13 +296,16 @@ export function installLifecycleFlush(
     // Preload already prepared the first round, including any update notice.
     if (currentScript !== undefined) {
       stream.write = write;
+      errorStream.write = writeError;
       startRound();
     }
-    currentScript = id;
-    scriptOrigin.enterWith(id);
+    currentScript = { id, turn: new AbortController() };
+    sessionTurn.enterWith(currentScript.turn);
   });
-  lifecycle.on("ego:script-end", ({ id, thrown }) =>
-    scriptOrigin.run(id, async () => {
+  lifecycle.on("ego:script-end", async ({ id, thrown }) => {
+    if (currentScript?.id !== id) return;
+    const { turn } = currentScript;
+    await sessionTurn.run(turn, async () => {
       if (!acceptsOutput()) return;
       stream.write = mute;
       try {
@@ -307,9 +315,12 @@ export function installLifecycleFlush(
         });
       } finally {
         flushSink(sessionOut, thrown, sessionErr);
+        // The native host may still append an uncaught exception.
+        if (turn.signal.aborted && currentScript?.turn === turn)
+          errorStream.write = mute;
       }
-    }),
-  );
+    });
+  });
 
   const writer = syncWriter(stream);
   const errorWriter = errorStream === stream ? writer : syncWriter(errorStream);

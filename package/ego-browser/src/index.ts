@@ -18,6 +18,7 @@ import {
   resetSink,
 } from "./output-sink.js";
 import { runMain } from "./run.js";
+import { checkTurn } from "./session-turn.js";
 import { installStaleEgoBrowserGuard } from "./skill-migration.js";
 import { emitUpdateNotice } from "./update-notice.js";
 import {
@@ -158,6 +159,15 @@ export function installEgoSdk(
     });
     target.ego.helpers = installed;
     if (!(target.ego as Record<symbol, unknown>)[EGO_WRAPPED]) {
+      // Guard direct bindings before their aliases are exposed. A saved
+      // method belongs to the turn calling it, even across a reset of the sink.
+      for (const [name, method] of Object.entries(target.ego)) {
+        if (typeof method !== "function" || name.startsWith("on")) continue;
+        target.ego[name] = function (...args: unknown[]) {
+          checkTurn();
+          return method.apply(this, args);
+        };
+      }
       const taskSelection: { spaceId?: unknown } = {};
       wrapCreateTab(target.ego);
       wrapUseTaskSpace(target.ego, taskSelection);
