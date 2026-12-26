@@ -1,4 +1,5 @@
 import type { UnhandledPageNotice } from "./page-discovery.js";
+import { checkTurn, sessionTurn, stopTurn } from "./session-turn.js";
 
 /**
  * Round-end browser status: one line listing the task spaces the script
@@ -86,7 +87,23 @@ export function touchRoundSpace(
   name: string,
   refresh?: RoundStatusRefresher,
 ): void {
+  checkTurn();
   touched.set(spaceId, { name, refresh });
+}
+
+// A listing may reveal a takeover before the next action. Merely seeing an
+// unrelated user-controlled space, or our own handoff, must not stop work.
+export function observeRoundOwnership(
+  spaces: { id: number; ownership?: string }[],
+) {
+  if (!sessionTurn.getStore()) return;
+  const taken = spaces.some(
+    ({ id, ownership }) =>
+      ownership === "agentDelegatedToUser" &&
+      touched.has(id) &&
+      statuses.get(id)?.state !== "user_control",
+  );
+  if (taken) stopTurn();
 }
 
 /** Cache the latest known status; the exit path cannot read the browser. */
@@ -158,6 +175,10 @@ export async function refreshRoundStatus(
       }
       if (controller.signal.aborted) return;
       activeRefresh = undefined;
+      // Voluntary handOff() already recorded its terminal status and is
+      // excluded from pending. Only a newly observed takeover stops the turn.
+      if (status?.state === "user_control") stopTurn();
+      if (sessionTurn.getStore()?.signal.aborted) return;
     }
     if (!status) {
       controller.abort();

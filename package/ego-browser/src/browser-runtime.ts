@@ -6,6 +6,7 @@ import {
   throwIfAmbientAborted,
 } from "./plugin-hooks.js";
 import { state } from "./state.js";
+import { checkTurn, sessionTurn, stopTurn } from "./session-turn.js";
 import {
   buildEgoError,
   invokeEgo,
@@ -793,6 +794,7 @@ function rawCdp(
   timeoutMs = responseTimeoutMs(),
 ) {
   try {
+    checkTurn();
     if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
   } catch (error) {
     return Promise.reject(error);
@@ -838,6 +840,7 @@ function rawCdp(
       );
     }, timeoutMs);
     pending.set(id, {
+      turn: sessionTurn.getStore(),
       method,
       sessionId,
       resolve: (response) => {
@@ -1941,6 +1944,18 @@ function handleSendError(message, error_code) {
 
   if (error_code !== "EGO_TASK_SPACE_USER_IN_CONTROL") {
     rejectAllPending(buildEgoError({ error: message, error_code }));
+    return;
+  }
+  // The native callback has neither a request id nor the sender's async
+  // context. Stop the turns whose requests it rejects before any can resume.
+  let stopped = false;
+  for (const entry of pending.values()) {
+    if (!entry.turn) continue;
+    stopTurn(entry.turn);
+    stopped = true;
+  }
+  if (stopped) {
+    rejectAllPending(nativeSendError(message, error_code));
     return;
   }
   if (userControlProbeState === "stopped" && userControlStopError) {

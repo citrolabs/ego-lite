@@ -8,6 +8,7 @@ import { help as helpRuntime, formatHelp } from "./help-runtime.js";
 import { validatePublicApiOptions } from "./public-api-schema.js";
 import { createStaleEgoBrowserGuard } from "./skill-migration.js";
 import { bufferOutput } from "./output-sink.js";
+import { observeRoundOwnership } from "./round-status.js";
 import { cdp, decodeUnserializableJsValue, js } from "./cdp-eval.js";
 import * as pointer from "./driver/pointer.js";
 import * as keyboard from "./driver/keyboard.js";
@@ -91,9 +92,11 @@ export async function listTaskSpaces() {
   if (!ego || typeof ego.listTaskSpaces !== "function") {
     throw new Error("listTaskSpaces requires ego.listTaskSpaces");
   }
-  return normalizeTaskSpaces(
+  const spaces = normalizeTaskSpaces(
     await invokeEgo("listTaskSpaces", () => ego.listTaskSpaces()),
   );
+  observeRoundOwnership(spaces);
+  return spaces;
 }
 
 /**

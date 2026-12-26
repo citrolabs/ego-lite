@@ -7,6 +7,7 @@ import {
   setGateSpaceProvider,
 } from "./browser-runtime.js";
 import { invokeEgo } from "./ego-errors.js";
+import { checkTurn, sessionTurn } from "./session-turn.js";
 import {
   ambientAbortSignal,
   runAsSharedWork,
@@ -72,7 +73,7 @@ type Waiter = {
   mode: GateMode;
   targetId?: string;
   signal?: AbortSignal;
-  admit(lease: Lease): void;
+  admit(): void;
   reject(reason: unknown): void;
   onAbort?: () => void;
 };
@@ -158,6 +159,7 @@ export class NativeOperationGate {
         throw error;
       }
       throwIfAmbientAborted();
+      checkTurn();
       return operation({
         spaceId: page.spaceId,
         targetId: page.targetId,
@@ -192,7 +194,7 @@ export class NativeOperationGate {
         ),
       );
     }
-    return Promise.resolve();
+    return Promise.resolve().then(checkTurn);
   }
 
   async #runInSpace<T>(
@@ -203,11 +205,12 @@ export class NativeOperationGate {
   ): Promise<T> {
     // Code running under an ambient abort signal (a site plugin) gives up
     // queued operations when it is cancelled, before they reach the browser.
-    const ambient = ambientAbortSignal();
-    const signal =
-      ambient && options.signal
-        ? AbortSignal.any([options.signal, ambient])
-        : (ambient ?? options.signal);
+    const signals = [
+      options.signal,
+      ambientAbortSignal(),
+      sessionTurn.getStore()?.signal,
+    ].filter(Boolean);
+    const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
     const lease = await this.#acquire(
       spaceId,
       options.mode ?? "exclusive",
@@ -228,6 +231,7 @@ export class NativeOperationGate {
       // Selecting the space can take a while; a plugin cancelled meanwhile
       // must not start its operation now.
       throwIfAmbientAborted();
+      checkTurn();
       const acquired: GateOwnership = { spaceId, active: true, lease };
       return await this.#ownership.run(acquired, async () => {
         try {
@@ -269,7 +273,10 @@ export class NativeOperationGate {
         mode,
         targetId,
         signal,
-        admit: resolve,
+        // Space selection belongs to the waiter, not the previous holder.
+        admit: AsyncLocalStorage.bind(() =>
+          resolve(this.#join(spaceId, mode, targetId)),
+        ),
         reject,
       };
       if (signal) {
@@ -307,7 +314,10 @@ export class NativeOperationGate {
       // Selection serves the next holder, which may not be cancelled even if
       // the holder releasing the lease (a timed-out plugin) is.
       const ready = Promise.resolve().then(() =>
-        runAsSharedWork(() => this.#services.selectSpace(spaceId)),
+        runAsSharedWork(() => {
+          checkTurn();
+          return this.#services.selectSpace(spaceId);
+        }),
       ) as Promise<void>;
       // Each holder awaits `ready` itself; this only keeps a failed selection
       // from also surfacing as an unhandled rejection.
@@ -351,7 +361,7 @@ export class NativeOperationGate {
       if (!this.#admits(head.spaceId, head.mode, head.targetId)) return;
       this.#queue.shift();
       if (head.onAbort) head.signal?.removeEventListener("abort", head.onAbort);
-      head.admit(this.#join(head.spaceId, head.mode, head.targetId));
+      head.admit();
       if (head.mode === "exclusive") return;
     }
   }
