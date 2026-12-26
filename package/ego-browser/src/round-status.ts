@@ -1,5 +1,5 @@
 import type { UnhandledPageNotice } from "./page-discovery.js";
-import { checkTurn, sessionTurn, stopTurn } from "./session-turn.js";
+import { checkTurn, isMcpTurn, sessionTurn, stopTurn } from "./session-turn.js";
 
 /**
  * Round-end browser status: one line listing the task spaces the script
@@ -96,14 +96,24 @@ export function touchRoundSpace(
 export function observeRoundOwnership(
   spaces: { id: number; ownership?: string }[],
 ) {
-  if (!sessionTurn.getStore()) return;
-  const taken = spaces.some(
-    ({ id, ownership }) =>
-      ownership === "agentDelegatedToUser" &&
+  const turn = sessionTurn.getStore();
+  if (!turn) return;
+  for (const { id, ownership } of spaces) {
+    const delegated = ownership === "agentDelegatedToUser";
+    // If this task becomes user-owned later in the same turn, it ended.
+    // A request to resume it cannot authorize a new claim.
+    if (turn.mcpRequestId && (ownership === "agent" || delegated)) {
+      (turn.observedTasks ??= new Set()).add(id);
+    }
+    if (
+      delegated &&
       touched.has(id) &&
-      statuses.get(id)?.state !== "user_control",
-  );
-  if (taken) stopTurn();
+      statuses.get(id)?.state !== "user_control"
+    ) {
+      stopTurn(turn);
+      return;
+    }
+  }
 }
 
 /** Cache the latest known status; the exit path cannot read the browser. */
@@ -280,7 +290,8 @@ function reuseHint(status: RoundSpaceStatus): string {
  * to do at the moment they are kept.
  */
 function keptHint(status: RoundSpaceStatus): string {
-  if (status.state !== "finished" || status.createdByUser) return "";
+  if (status.state !== "finished" || status.createdByUser || isMcpTurn())
+    return "";
   const kept = (status.pages ?? []).filter((page) => page.openedBy === "agent");
   if (kept.length === 0) return "";
   const labels = kept.map((page) => page.label).join(", ");

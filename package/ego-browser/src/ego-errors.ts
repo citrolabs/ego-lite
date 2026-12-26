@@ -16,7 +16,7 @@
  */
 
 import { markHardStop } from "./output-sink.js";
-import { checkTurn, stopTurn } from "./session-turn.js";
+import { checkTurn, isMcpTurn, stopTurn } from "./session-turn.js";
 import { throwIfAmbientAborted } from "./plugin-hooks.js";
 
 /** Stable error codes emitted by the native ego bindings. */
@@ -41,7 +41,17 @@ export const EGO_ERROR_CODES = [
 
 export type EgoErrorCode = (typeof EGO_ERROR_CODES)[number];
 
+export function mcpTakeOverGuidance(id?: number): string {
+  return `Use takeOverTaskSpace(${id ?? "nameOrId"}) only if the user explicitly asks you to take over or continue in this workspace. A question about progress or results is not permission.`;
+}
+
 function inactiveSpaceGuidance(target?: number | "ambiguous"): string {
+  if (isMcpTurn()) {
+    return [
+      "This workspace belongs to the user or the task has ended. Do not retry. After Stop, a new task requires fresh authorization.",
+      mcpTakeOverGuidance(typeof target === "number" ? target : undefined),
+    ].join("\n");
+  }
   return [
     "This task space is no longer assigned to the agent. The task ended through task.finish() or by the user.",
     "This is a hard stop. Do not retry, take ownership back on your own, or create another space to continue. takeOverTaskSpace() cannot resume an ended task.",
@@ -53,7 +63,7 @@ function inactiveSpaceGuidance(target?: number | "ambiguous"): string {
 }
 
 /**
- * Codes whose wording ego-browser owns. A listed code returns this static, id-less
+ * Codes whose wording ego-browser owns. A listed code returns an id-less
  * message instead of the native error message — reserved for the two business signals
  * an agent must react to, not just report. Every other code is absent here and defers
  * to the native error message (and any unknown future code does too), which is more
@@ -63,7 +73,9 @@ const EGO_ERROR_MESSAGES: Partial<Record<EgoErrorCode, string>> = {
   // The native code does not say who ended the task or moved control: the
   // agent's own task.finish() / task.handOff() produce the same codes as user
   // actions in the browser. Keep this wording neutral about the cause.
-  EGO_TASK_SPACE_INACTIVE: inactiveSpaceGuidance(),
+  get EGO_TASK_SPACE_INACTIVE() {
+    return inactiveSpaceGuidance();
+  },
   EGO_TASK_SPACE_USER_IN_CONTROL: [
     "Control of this task space is with the user, either through task.handOff() or a takeover in the browser, so browser commands are paused.",
     "This is a hard stop, not an obstacle to route around — do not retry and do not take control back on your own.",
@@ -106,7 +118,6 @@ const USER_CONTROL_REASON_MESSAGES = Object.freeze({
   proxy_auth: userPromptGuidance(
     "A proxy sign-in prompt has appeared (the proxy needs a username and password).",
   ),
-  manual_takeover: USER_CONTROL_GUIDANCE,
 });
 
 function permissionPrompt(access: string): string {
@@ -180,7 +191,9 @@ function resolveUserControlMessage(err: unknown): string {
       nativeText as keyof typeof USER_CONTROL_REASON_MESSAGES
     ];
   }
-  return USER_CONTROL_GUIDANCE;
+  return isMcpTurn()
+    ? `The user controls this workspace. Do not retry automatically. The user can click Return to agent. ${mcpTakeOverGuidance()}`
+    : USER_CONTROL_GUIDANCE;
 }
 
 /** Whether an ego error means the task is currently under user control. */

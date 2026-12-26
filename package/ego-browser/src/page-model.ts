@@ -100,7 +100,11 @@ import {
   ElementResolutionError,
   resolveElementBackendNode,
 } from "./element-resolver.js";
-import { invokeEgo, probeAgentControl } from "./ego-errors.js";
+import {
+  invokeEgo,
+  mcpTakeOverGuidance,
+  probeAgentControl,
+} from "./ego-errors.js";
 import {
   withPage as defaultWithPage,
   withSpace as defaultWithSpace,
@@ -1645,7 +1649,9 @@ class TaskSpace {
     }
     if (this.ownership !== "agent") {
       return new Error(
-        `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages, and only when the user continues this task`,
+        isMcpTurn()
+          ? `${error.message}. The user controls this workspace. ${mcpTakeOverGuidance(this.id)}`
+          : `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages, and only when the user continues this task`,
         { cause: error },
       );
     }
@@ -3362,7 +3368,9 @@ class Page {
   async #resolve(mode?: "snapshot"): Promise<PageTarget> {
     if (this.#task[finishedTaskToken]) {
       throw new Error(
-        `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
+        isMcpTurn()
+          ? `This Page belongs to a finished task. Check listTaskSpaces() before starting a new task. ${mcpTakeOverGuidance(this.spaceId)}`
+          : `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
       );
     }
     this.#task[touchRoundToken]();

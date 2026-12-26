@@ -3,7 +3,13 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { setOverrides, state } from "./state.js";
-import { buildEgoError, invokeEgo, probeAgentControl } from "./ego-errors.js";
+import {
+  buildEgoError,
+  invokeEgo,
+  mcpTakeOverGuidance,
+  probeAgentControl,
+} from "./ego-errors.js";
+import { isMcpTurn, sessionTurn } from "./session-turn.js";
 import { help as helpRuntime, formatHelp } from "./help-runtime.js";
 import { validatePublicApiOptions } from "./public-api-schema.js";
 import { createStaleEgoBrowserGuard } from "./skill-migration.js";
@@ -145,7 +151,8 @@ export async function profiles() {
  *   handOffTaskSpace                    -> skipped, resolves { done: false, skipped: "user-owned" }
  *   completeTaskSpace { keep: true }    -> skipped, resolves { done: false, skipped: "user-owned" }
  *   completeTaskSpace { keep: false }   -> claims it, then closes it
- *   takeOverTaskSpace / waitForAgentControl -> no ownership check (operates as-is)
+ *   takeOverTaskSpace                   -> MCP claims by id; CLI resumes an existing task only
+ *   waitForAgentControl                 -> no ownership check (operates as-is)
  *
  * Keep this table in sync with the one in skill-body/SKILL.md.
  */
@@ -282,7 +289,7 @@ async function resolveTaskSpace(
         {
           error: [
             `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user.`,
-            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(nameOrId)}).`,
+            userSpaceGuidance(nameOrId),
             "Otherwise use a different task space name.",
           ].join("\n"),
           error_code: "EGO_TASK_SPACE_NAME_IN_USE",
@@ -310,6 +317,12 @@ async function resolveTaskSpace(
   );
 }
 
+function userSpaceGuidance(name: string) {
+  return isMcpTurn()
+    ? mcpTakeOverGuidance()
+    : `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(name)}).`;
+}
+
 /**
  * Create a new Agent-owned task space and return its v2 TaskSpace handle.
  * Starts with managed Page `p1`. Fails with EGO_TASK_SPACE_NAME_IN_USE if a
@@ -332,7 +345,7 @@ export async function createTaskSpace(
         {
           error: [
             `A task space named ${JSON.stringify(name)} already exists and belongs to the user.`,
-            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(name)}).`,
+            userSpaceGuidance(name),
             "Otherwise use a different task space name.",
           ].join("\n"),
           error_code: "EGO_TASK_SPACE_NAME_IN_USE",
@@ -345,7 +358,9 @@ export async function createTaskSpace(
         {
           error: [
             `A task space named ${JSON.stringify(name)} already exists and is currently under the user's control.`,
-            `Do not take it over on your own. Ask the user before calling takeOverTaskSpace(${JSON.stringify(name)}), or choose a different task space name.`,
+            isMcpTurn()
+              ? mcpTakeOverGuidance()
+              : `Do not take it over on your own. Ask the user before calling takeOverTaskSpace(${JSON.stringify(name)}), or choose a different task space name.`,
           ].join("\n"),
           error_code: "EGO_TASK_SPACE_NAME_IN_USE",
         },
@@ -394,12 +409,7 @@ export async function useTaskSpace(nameOrId: string | number, extra?: unknown) {
   }
   if (existing.ownership === "user") {
     // The creator does not tell us who ended the task.
-    const ambiguous =
-      typeof nameOrId === "string" &&
-      spaces.some(
-        (space) =>
-          space.id !== existing.id && matchesSpaceName(space, nameOrId),
-      );
+    const ambiguous = hasDuplicateName(spaces, nameOrId, existing.id);
     const id = Number.isSafeInteger(existing.id) ? existing.id : undefined;
     throw buildEgoError(
       { error_code: "EGO_TASK_SPACE_INACTIVE" },
@@ -474,13 +484,17 @@ async function initializeResolvedTaskSpace(resolution) {
  */
 export async function claimTaskSpace(nameOrId) {
   const space = await findTaskSpace(nameOrId, "claimTaskSpace");
-  const claimed = await claimResolvedTaskSpace(space, "claimTaskSpace");
-  const task = createTaskSpaceHandle({
-    // The native claim response omits who created the space; the listing has it.
-    createdBy: space.createdBy,
-    ...claimed,
-    ownership: "agent",
-  });
+  return claimTaskSpaceHandle(space, "claimTaskSpace");
+}
+
+async function claimTaskSpaceHandle(space, op: string) {
+  const claimed = await claimResolvedTaskSpace(space, op);
+  // The native claim response omits who created the space.
+  return initializeAfterUserControl({ createdBy: space.createdBy, ...claimed });
+}
+
+async function initializeAfterUserControl(descriptor) {
+  const task = createTaskSpaceHandle({ ...descriptor, ownership: "agent" });
   await captureTaskSpaceUserBoundary(task);
   await initializeTaskSpaceHandle(task);
   return task;
@@ -492,14 +506,23 @@ async function claimResolvedTaskSpace(space, op = "claimTaskSpace") {
     throw new Error(`${op} requires ego.claimTaskSpace`);
   }
   const id = taskSpaceNumericId(space, op);
+  if (
+    space.ownership === "user" &&
+    sessionTurn.getStore()?.observedTasks?.has(id)
+  ) {
+    throw buildEgoError({ error_code: "EGO_TASK_SPACE_INACTIVE" }, op, id);
+  }
+  const mcp = isMcpTurn();
   const claimed = normalizeTaskSpace(
-    // An empty name would rename the Space while claiming it; omit it so an
-    // unnamed user Space keeps its UI placeholder.
+    // MCP only needs the id. Passing a title from the listing could undo a
+    // user's rename. The CLI also omits empty titles to preserve placeholders.
     await invokeEgo(op, () =>
-      space.name ? ego.claimTaskSpace(id, space.name) : ego.claimTaskSpace(id),
+      space.name && !mcp
+        ? ego.claimTaskSpace(id, space.name)
+        : ego.claimTaskSpace(id),
     ),
   );
-  if (!claimed) {
+  if (!claimed || (mcp && claimed.id !== id)) {
     throw new Error(`${op} returned an invalid task space`);
   }
   taskSpaceNumericId(claimed, op);
@@ -610,24 +633,45 @@ export async function handOffTaskSpace(nameOrId?: string | number) {
  */
 export async function takeOverTaskSpace(nameOrId?: string | number) {
   const ego = globalThis.ego;
+  const op = "takeOverTaskSpace";
+  if (isMcpTurn()) {
+    // Resolve once and resume by id. A failed resume must never fall back
+    // to claiming a workspace that the user just stopped.
+    const descriptor = await findTaskSpace(nameOrId, op);
+    switch (descriptor.ownership) {
+      case "user":
+        return claimTaskSpaceHandle(descriptor, op);
+      case "agent":
+        return initializeResolvedTaskSpace({ descriptor, created: false });
+      case "agentDelegatedToUser": {
+        const id = taskSpaceNumericId(descriptor, op);
+        await invokeEgo(op, () => ego.takeOverTaskSpace(id));
+        return initializeAfterUserControl(descriptor);
+      }
+      default:
+        throw new Error(
+          "Cannot verify workspace ownership. Check listTaskSpaces() before continuing.",
+        );
+    }
+  }
   if (!ego || typeof ego.takeOverTaskSpace !== "function") {
     throw new Error("takeOverTaskSpace requires ego.takeOverTaskSpace");
   }
   let descriptor;
   if (nameOrId !== undefined) {
-    descriptor = await findTaskSpace(nameOrId, "takeOverTaskSpace");
-    await selectTaskSpace(ego, descriptor, "takeOverTaskSpace");
+    descriptor = await findTaskSpace(nameOrId, op);
+    await selectTaskSpace(ego, descriptor, op);
   }
-  await invokeEgo("takeOverTaskSpace", () => ego.takeOverTaskSpace());
+  await invokeEgo(op, () => ego.takeOverTaskSpace());
+  if (descriptor?.ownership === "agentDelegatedToUser") {
+    return initializeAfterUserControl(descriptor);
+  }
   if (descriptor) {
     const task = createTaskSpaceHandle({ ...descriptor, ownership: "agent" });
     // Repeatedly ensuring control over an already agent-controlled space is a
     // no-op, not a user interaction boundary. Only delegated spaces can have
     // gained tabs through user activity since the Agent last controlled them.
     touchTaskSpaceForRound(task);
-    if (descriptor.ownership === "agentDelegatedToUser") {
-      await captureTaskSpaceUserBoundary(task);
-    }
     await initializeTaskSpaceHandle(task);
     return task;
   }
@@ -776,12 +820,26 @@ function matchesSpaceName(space, name: string) {
   return space.name === name || space.taskId === name;
 }
 
+function hasDuplicateName(spaces, nameOrId, id: number) {
+  return (
+    typeof nameOrId === "string" &&
+    spaces.some((space) => space.id !== id && matchesSpaceName(space, nameOrId))
+  );
+}
+
 function findMatchingTaskSpace(spaces, nameOrId) {
   if (typeof nameOrId === "number") {
     return spaces.find((space) => space.id === nameOrId);
   }
   const byName = spaces.find((space) => matchesSpaceName(space, nameOrId));
-  if (byName) return byName;
+  if (byName) {
+    if (isMcpTurn() && hasDuplicateName(spaces, nameOrId, byName.id)) {
+      throw new Error(
+        `Multiple spaces match ${JSON.stringify(nameOrId)}. Check listTaskSpaces() and pass the intended numeric id.`,
+      );
+    }
+    return byName;
+  }
   if (/^\d+$/.test(nameOrId)) {
     const id = Number(nameOrId);
     if (Number.isFinite(id)) {
