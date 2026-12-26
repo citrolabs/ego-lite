@@ -2,6 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 
 import {
+  abortableWait,
   notifyPageTouched,
   onAmbientCleanup,
   onAmbientInputPressed,
@@ -135,12 +136,17 @@ import {
   subscribeUnhandledPageNotices,
   type UnhandledPageNotice,
 } from "./page-discovery.js";
-import { bufferOutput, reserveScreenshot } from "./output-sink.js";
-import { isMcpTurn } from "./session-turn.js";
+import {
+  bufferOutput,
+  endTurnAfterHandoff,
+  reserveScreenshot,
+} from "./output-sink.js";
+import { checkTurn, isMcpTurn, sessionTurn } from "./session-turn.js";
 import {
   addRoundStatusPage,
   forgetRoundSpaceStatus,
   recordRoundSpaceStatus,
+  rememberRoundTask,
   removeRoundStatusPage,
   sortPages,
   touchRoundSpace,
@@ -541,7 +547,7 @@ type PageModelServices = {
    * space no longer exists, `undefined` when it cannot be determined.
    */
   taskSpaceOwnership?(spaceId: number): Promise<string | null | undefined>;
-  handOffTaskSpace(): Promise<void>;
+  handOffTaskSpace(spaceId: number): Promise<void>;
   completeTaskSpace(): Promise<void>;
   closeTaskSpace(): Promise<void>;
   cdp(
@@ -1014,12 +1020,17 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     const space = spaces.find((item) => item?.id === spaceId);
     return space ? (space.ownership ?? undefined) : null;
   },
-  async handOffTaskSpace() {
+  async handOffTaskSpace(spaceId) {
     const ego = browserEgo();
     if (typeof ego.handOffTaskSpace !== "function") {
       throw new Error("task.handOff requires ego.handOffTaskSpace");
     }
-    await invokeEgo("task.handOff", () => ego.handOffTaskSpace());
+    await invokeEgo(
+      "task.handOff",
+      () =>
+        isMcpTurn() ? ego.handOffTaskSpace(spaceId) : ego.handOffTaskSpace(),
+      spaceId,
+    );
   },
   async completeTaskSpace() {
     const ego = browserEgo();
@@ -1213,8 +1224,11 @@ class TaskSpace {
 
   /** List this space in the round-end status line. Internal. */
   [touchRoundToken](): void {
-    touchRoundSpace(this.id, this.name ?? "", (signal) =>
-      this.#roundStatus(signal),
+    touchRoundSpace(
+      this.id,
+      this.name ?? "",
+      (signal) => this.#roundStatus(signal),
+      this.#finished ? undefined : this.ownership,
     );
   }
 
@@ -1419,6 +1433,7 @@ class TaskSpace {
   /** Wait until this space is controllable without taking control from the user. */
   async waitForControl(options: WaitForControlOptions = {}): Promise<void> {
     validatePublicApiOptions("TaskSpace.waitForControl", options);
+    if (!this.#finished) rememberRoundTask(this.id, this.ownership);
     const intervalMs = options.interval ?? CONTROL_POLL_INTERVAL_MS;
     const timeoutMs = options.timeout ?? CONTROL_WAIT_TIMEOUT_MS;
     const deadline = this.#services.now() + timeoutMs;
@@ -1449,13 +1464,14 @@ class TaskSpace {
       await this.#reconcilePages();
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
-        await this.#services.handOffTaskSpace();
+        await this.#services.handOffTaskSpace(this.spaceId);
         recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
         this.#stopBackgroundPageDiscovery();
       } catch (error) {
         await this.#services.ledger.cancelUserControl(this.spaceId);
         throw error;
       }
+      endTurnAfterHandoff(this.id);
     });
   }
 
@@ -1863,6 +1879,7 @@ class TaskSpace {
       },
     );
     signal?.throwIfAborted();
+    checkTurn();
     if (before) {
       const knownTargets = new Set(
         Object.values(before.pages).map((page) => page.targetId),
@@ -2040,6 +2057,7 @@ function recordDiscoveredPage(
   openerLabel?: string,
   url?: string,
 ): void {
+  if (sessionTurn.getStore()?.signal.aborted) return;
   recordUnhandledPage({
     spaceId,
     targetId: page.targetId,
@@ -2150,7 +2168,7 @@ class FileChooser {
   }
 }
 
-/** A Page download backed by a round-local artifact. */
+/** A Page download backed by a temporary file owned by this runtime. */
 class Download {
   readonly #pageHandle: Page;
   readonly #artifact: DownloadArtifact;
@@ -2613,11 +2631,14 @@ class Page {
     // Subscribe synchronously so the common `const pending = waitForEvent();
     // await click()` pattern cannot miss a popup created by the click.
     return new Promise<Page>((resolve, reject) => {
+      const signal = isMcpTurn() ? sessionTurn.getStore().signal : undefined;
+      const onAbort = () => finish(() => reject(signal.reason));
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (operation: () => void) => {
         if (settled) return;
         settled = true;
+        signal?.removeEventListener("abort", onAbort);
         unsubscribe();
         unregister();
         if (timer) clearTimeout(timer);
@@ -2641,6 +2662,8 @@ class Page {
       const unregister = onAmbientCleanup(() =>
         finish(() => reject(new Error("the site plugin was cancelled"))),
       );
+      if (signal?.aborted) return onAbort();
+      signal?.addEventListener("abort", onAbort, { once: true });
       timer = setTimeout(() => {
         finish(() =>
           reject(
@@ -2688,7 +2711,7 @@ class Page {
       let armed: ArmedDownload | undefined;
       try {
         armed = await pending.arm;
-        const artifact = await armed.interception.event;
+        const artifact = await abortableWait(armed.interception.event);
         const active = artifact.finished.finally(() => {
           if (this.#waiters.activeDownload === active) {
             this.#waiters.activeDownload = undefined;
@@ -3284,7 +3307,7 @@ class Page {
       let armed: ArmedFileChooser | undefined;
       try {
         armed = await pending.arm;
-        const event = await armed.interception.event;
+        const event = await abortableWait(armed.interception.event);
         return new FileChooser(this.#services, armed, event);
       } catch (error) {
         if (armed) await armed.interception.dispose(asError(error));
@@ -3379,6 +3402,7 @@ class Page {
       .catch(async (error) => {
         throw await this.#task[describeMissingPageToken](this.label, error);
       });
+    checkTurn();
     this.#targetId = entry.targetId;
     this.#openedBy = entry.openedBy;
     markPageObserved(this.spaceId, entry.targetId);

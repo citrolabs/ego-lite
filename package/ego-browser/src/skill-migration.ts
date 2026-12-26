@@ -1,4 +1,5 @@
 import { markHardStop } from "./output-sink.js";
+import { isMcpTurn } from "./session-turn.js";
 
 export const STALE_SKILL_PREFIX = "[ego-browser:skill-stale]";
 
@@ -25,11 +26,13 @@ const EGO_BROWSER_13_MEMBERS = new Set([
 export class EgoBrowserSkillStaleError extends Error {
   constructor(member: string) {
     super(
-      [
-        `${STALE_SKILL_PREFIX} This script uses the old egoBrowser.${member} API.`,
-        "Run `ego-browser skill` to read the current usage guide, then retry with the TaskSpace/Page API. Start with:",
-        "  const task = await createTaskSpace(name) // or useTaskSpace(nameOrId) to continue",
-      ].join("\n"),
+      isMcpTurn()
+        ? `egoBrowser.${member} uses an older API. Check what already happened. Call help() for current methods or js_repl({ guide: 1 }) for the guide.`
+        : [
+            `${STALE_SKILL_PREFIX} This script uses the old egoBrowser.${member} API.`,
+            "Run `ego-browser skill` to read the current usage guide, then retry with the TaskSpace/Page API. Start with:",
+            "  const task = await createTaskSpace(name) // or useTaskSpace(nameOrId) to continue",
+          ].join("\n"),
     );
     this.name = "EgoBrowserSkillStaleError";
   }

@@ -102,3 +102,21 @@ function runSdk(source) {
     { encoding: "utf8" },
   );
 }
+
+test("MCP suppresses the CLI upgrade notice even when it arrives before script-start", () => {
+  const result = runSdk(`
+    globalThis.ego = {
+      async getBrowserVersion() {
+        return { currentVersion: "0.5.0.5", updateAvailable: true };
+      },
+    };
+    globalThis.__egoEvaluateProgram = () => process.emit("ego:script-start", {id: 1});
+    await import(SDK_URL);
+    await new Promise(resolve => setImmediate(resolve));
+    globalThis.__egoEvaluateProgram("test.js", "#!ego-js-repl-v1 " + "e".repeat(32) + "\\n");
+    console.log("ordinary output");
+    await process.listeners("ego:script-end")[0]({id: 1, thrown: false});
+  `);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "ordinary output\n");
+});

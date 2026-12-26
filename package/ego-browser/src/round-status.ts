@@ -1,5 +1,11 @@
 import type { UnhandledPageNotice } from "./page-discovery.js";
-import { checkTurn, isMcpTurn, sessionTurn, stopTurn } from "./session-turn.js";
+import {
+  checkTurn,
+  isMcpTurn,
+  sessionTurn,
+  stopIfTaskEnded,
+  stopTurn,
+} from "./session-turn.js";
 
 /**
  * Round-end browser status: one line listing the task spaces the script
@@ -86,31 +92,71 @@ export function touchRoundSpace(
   spaceId: number,
   name: string,
   refresh?: RoundStatusRefresher,
+  ownership?: string,
 ): void {
   checkTurn();
   touched.set(spaceId, { name, refresh });
+  rememberRoundTask(spaceId, ownership);
+}
+
+// Control probes also use a task, but must not trigger a page refresh while
+// the user still has control.
+export function rememberRoundTask(spaceId: number, ownership?: string) {
+  const turn = sessionTurn.getStore();
+  if (
+    turn?.mcpRequestId &&
+    !turn.signal.aborted &&
+    turn.observedTasks?.get(spaceId) !== "finished" &&
+    (ownership === "agent" || ownership === "agentDelegatedToUser")
+  ) {
+    (turn.observedTasks ??= new Map()).set(spaceId, "used");
+  }
+}
+
+// The selected space is checked natively. Final refresh already reads ownership.
+export function hasOtherRoundTask(spaceId?: number): boolean {
+  const tasks = sessionTurn.getStore()?.observedTasks;
+  if (!tasks || activeRefresh) return false;
+  for (const [id, state] of tasks) {
+    if (id !== spaceId && state === "used") return true;
+  }
+  return false;
 }
 
 // A listing may reveal a takeover before the next action. Merely seeing an
 // unrelated user-controlled space, or our own handoff, must not stop work.
 export function observeRoundOwnership(
   spaces: { id: number; ownership?: string }[],
+  selectedSpace?: number,
 ) {
   const turn = sessionTurn.getStore();
-  if (!turn) return;
+  if (!turn || turn.signal.aborted) return;
   for (const { id, ownership } of spaces) {
+    if (
+      selectedSpace !== undefined &&
+      (id === selectedSpace || turn.observedTasks?.get(id) !== "used")
+    )
+      continue;
     const delegated = ownership === "agentDelegatedToUser";
     // If this task becomes user-owned later in the same turn, it ended.
     // A request to resume it cannot authorize a new claim.
-    if (turn.mcpRequestId && (ownership === "agent" || delegated)) {
-      (turn.observedTasks ??= new Set()).add(id);
+    if (
+      turn.mcpRequestId &&
+      (ownership === "agent" || delegated) &&
+      !turn.observedTasks?.has(id)
+    ) {
+      (turn.observedTasks ??= new Map()).set(id, "listed");
+    }
+    if (ownership === "user" && turn.observedTasks?.get(id) === "used") {
+      stopIfTaskEnded(id, turn);
+      return;
     }
     if (
       delegated &&
       touched.has(id) &&
       statuses.get(id)?.state !== "user_control"
     ) {
-      stopTurn(turn);
+      stopTurn(id, turn);
       return;
     }
   }
@@ -121,6 +167,10 @@ export function recordRoundSpaceStatus(
   spaceId: number,
   status: RoundSpaceStatus,
 ): void {
+  if (sessionTurn.getStore()?.signal.aborted) return;
+  if (status.state === "finished" || status.state === "closed") {
+    sessionTurn.getStore()?.observedTasks?.set(spaceId, "finished");
+  }
   if (refreshFailures.has(spaceId)) return;
   statuses.set(spaceId, status);
 }
@@ -131,12 +181,14 @@ export function recordRoundSpaceStatus(
  * `handOff()`, no longer holds and the round-end refresh must read the space.
  */
 export function forgetRoundSpaceStatus(spaceId: number): void {
+  checkTurn();
   statuses.delete(spaceId);
   refreshFailures.delete(spaceId);
 }
 
 /** Update a cached ready Page list after a Page was opened in this round. */
 export function addRoundStatusPage(spaceId: number, page: RoundStatusPage) {
+  if (sessionTurn.getStore()?.signal.aborted) return;
   const status = statuses.get(spaceId);
   if (status?.state !== "ready" || !status.pages) return;
   status.pages = sortPages([
@@ -147,6 +199,7 @@ export function addRoundStatusPage(spaceId: number, page: RoundStatusPage) {
 
 /** Update a cached ready Page list after a Page was closed in this round. */
 export function removeRoundStatusPage(spaceId: number, label: string) {
+  if (sessionTurn.getStore()?.signal.aborted) return;
   const status = statuses.get(spaceId);
   if (status?.state !== "ready" || !status.pages) return;
   status.pages = status.pages.filter((item) => item.label !== label);
@@ -187,7 +240,8 @@ export async function refreshRoundStatus(
       activeRefresh = undefined;
       // Voluntary handOff() already recorded its terminal status and is
       // excluded from pending. Only a newly observed takeover stops the turn.
-      if (status?.state === "user_control") stopTurn();
+      if (status?.state === "user_control") stopTurn(spaceId);
+      if (status?.state === "finished") stopIfTaskEnded(spaceId);
       if (sessionTurn.getStore()?.signal.aborted) return;
     }
     if (!status) {

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { setOverrides, state } from "./state.js";
+import { readTaskSpaces } from "./browser-runtime.js";
 import {
   buildEgoError,
   invokeEgo,
@@ -10,11 +11,11 @@ import {
   probeAgentControl,
 } from "./ego-errors.js";
 import { isMcpTurn, sessionTurn } from "./session-turn.js";
-import { help as helpRuntime, formatHelp } from "./help-runtime.js";
+import { help as helpRuntime, formatHelp, mcpHelp } from "./help-runtime.js";
 import { validatePublicApiOptions } from "./public-api-schema.js";
 import { createStaleEgoBrowserGuard } from "./skill-migration.js";
 import { bufferOutput } from "./output-sink.js";
-import { observeRoundOwnership } from "./round-status.js";
+import { hasOtherRoundTask, observeRoundOwnership } from "./round-status.js";
 import { cdp, decodeUnserializableJsValue, js } from "./cdp-eval.js";
 import * as pointer from "./driver/pointer.js";
 import * as keyboard from "./driver/keyboard.js";
@@ -94,13 +95,9 @@ export const {
  * @returns {Promise<Array<{taskId:string,id:number,name:string,createdBy?:string,ownership?:string,profileId?:string,profileName?:string,recentTabTitles?:string[]}>>}
  */
 export async function listTaskSpaces() {
-  const ego = globalThis.ego;
-  if (!ego || typeof ego.listTaskSpaces !== "function") {
-    throw new Error("listTaskSpaces requires ego.listTaskSpaces");
-  }
-  const spaces = normalizeTaskSpaces(
-    await invokeEgo("listTaskSpaces", () => ego.listTaskSpaces()),
-  );
+  const spaces = (await readTaskSpaces())
+    .map(normalizeTaskSpace)
+    .filter(Boolean);
   observeRoundOwnership(spaces);
   return spaces;
 }
@@ -196,6 +193,7 @@ export async function switchTaskSpace(nameOrId) {
  */
 export async function newTaskSpace(name, profileId?: string) {
   assertTaskSpaceName("newTaskSpace", name);
+  if (hasOtherRoundTask()) await listTaskSpaces();
   return (await createTaskSpaceResolution(name, profileId)).descriptor;
 }
 
@@ -512,7 +510,11 @@ async function initializeAfterUserControl(descriptor) {
 async function claimResolvedTaskSpace(space, op = "claimTaskSpace") {
   const ego = globalThis.ego;
   if (!ego || typeof ego.claimTaskSpace !== "function") {
-    throw new Error(`${op} requires ego.claimTaskSpace`);
+    throw new Error(
+      isMcpTurn()
+        ? "This browser cannot take over a user workspace. Leave control with the user."
+        : `${op} requires ego.claimTaskSpace`,
+    );
   }
   const id = taskSpaceNumericId(space, op);
   if (
@@ -654,7 +656,7 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
         return initializeResolvedTaskSpace({ descriptor, created: false });
       case "agentDelegatedToUser": {
         const id = taskSpaceNumericId(descriptor, op);
-        await invokeEgo(op, () => ego.takeOverTaskSpace(id));
+        await invokeEgo(op, () => ego.takeOverTaskSpace(id), id);
         return initializeAfterUserControl(descriptor);
       }
       default:
@@ -735,13 +737,6 @@ export async function waitForAgentControl(
   }
 }
 
-function normalizeTaskSpaces(raw) {
-  if (Array.isArray(raw?.taskSpaces)) {
-    return raw.taskSpaces.map(normalizeTaskSpace).filter(Boolean);
-  }
-  throw new Error("listTaskSpaces expected { taskSpaces: [...] }");
-}
-
 // `id` is the native locator. `name` and `taskId` are display values and are
 // empty for a user Space that was never renamed, so they must not gate entries.
 function normalizeTaskSpace(space) {
@@ -794,7 +789,9 @@ function taskSpaceNotFoundError(spaces, nameOrId, op: string) {
         `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} ` +
         `${next} ` +
         "If the space disappeared during the current task or its identity is uncertain, stop and ask the user. " +
-        "If you know the previous task closed the space, there is nothing left to close. For a new follow-up to that task, use createTaskSpace(name) if needed.",
+        (isMcpTurn()
+          ? "Check listTaskSpaces() for the original workspace. Do not switch targets or create another workspace automatically."
+          : "If you know the previous task closed the space, there is nothing left to close. For a new follow-up to that task, use createTaskSpace(name) if needed."),
       error_code: "EGO_TASK_SPACE_NOT_FOUND",
     },
     op,
@@ -899,9 +896,12 @@ export function helperContext(
     // The formal 1.3 Skill starts through egoBrowser.*. Keep a narrow guard so
     // stale conversations get a recovery instruction instead of a ReferenceError.
     egoBrowser: createStaleEgoBrowserGuard(),
-    // help() prints its text so `ego-browser nodejs -e 'help()'` shows it, and
-    // still returns the text for scripts that already log or inspect it.
+    // CLI scripts can inspect the printed text. MCP only delivers it through the turn.
     help: (...names: string[]) => {
+      if (isMcpTurn()) {
+        printHelp(mcpHelp(names));
+        return;
+      }
       const result = helpRuntime(all, ...names);
       const text =
         typeof result === "string"

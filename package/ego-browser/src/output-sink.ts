@@ -3,7 +3,9 @@ import { Writable } from "node:stream";
 
 import { formatCliLogValue } from "./format.js";
 import {
+  closeTurn,
   installMcpRequestAdapter,
+  scriptSettled,
   sessionTurn,
   type SessionTurn,
 } from "./session-turn.js";
@@ -47,7 +49,7 @@ type LifecycleLike = {
 
 export type RoundConsole = Pick<Console, "log" | "info" | "warn" | "error">;
 
-type BufferedChunk = { chunk: string; error: boolean };
+type BufferedChunk = { chunk: string; error: boolean; audience?: "cli" };
 type Screenshot = { spaceId: number; page: string; data?: string };
 const host = globalThis as {
   __egoNodeOutputCapture?: {
@@ -90,8 +92,8 @@ const FINALIZER_TIMEOUT_MS = 5_000;
 const SESSION_FINALIZE_MS = 1_800;
 
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
-export function bufferOutput(chunk: string): void {
-  if (acceptsOutput()) buffer.push({ chunk, error: false });
+export function bufferOutput(chunk: string, audience?: "cli"): void {
+  if (acceptsOutput()) buffer.push({ chunk, error: false, audience });
 }
 
 /** Buffer one chunk for stderr; it keeps its place among the stdout chunks. */
@@ -100,8 +102,43 @@ export function bufferErrorOutput(chunk: string): void {
 }
 
 function acceptsOutput(): boolean {
+  return ownsSink() && !currentScript?.turn.signal.aborted;
+}
+
+function ownsSink(): boolean {
   const origin = sessionTurn.getStore();
   return !flushed && (origin === undefined || origin === currentScript?.turn);
+}
+
+// Until native task instance IDs exist, reject space IDs from another browser process.
+function controlRecord(type: "handoff" | "user_control", spaceId: number) {
+  return { type, spaceId, browserPid: process.ppid };
+}
+
+class Handoff extends Error {
+  readonly error_code = "EGO_HANDOFF";
+  constructor(readonly spaceId: number) {
+    super("Handing the workspace to the user ended this round.");
+  }
+
+  get record() {
+    return controlRecord("handoff", this.spaceId);
+  }
+}
+
+// Seal the output while the native gate is still held. Unlike a takeover,
+// a successful handoff keeps everything produced before this point.
+export function endTurnAfterHandoff(spaceId: number): void {
+  const turn = sessionTurn.getStore();
+  if (!turn?.mcpRequestId) return;
+  turn.signal.throwIfAborted();
+  if (ownsSink()) {
+    const raw = host.__egoNodeOutputCapture?.take();
+    if (raw?.stdout) buffer.unshift({ chunk: raw.stdout, error: false });
+    if (raw?.stderr) buffer.unshift({ chunk: raw.stderr, error: true });
+  }
+  turn.abort(Object.freeze(new Handoff(spaceId)));
+  turn.signal.throwIfAborted();
 }
 
 // Reserve in call order. A late capture only holds its own round's slot.
@@ -113,20 +150,31 @@ export function reserveScreenshot(spaceId: number, page: string) {
   };
 }
 
-function flushScreenshots(stream: WritableLike, errorStream: WritableLike) {
+function flushFrame(
+  stream: WritableLike,
+  errorStream: WritableLike,
+  thrown: boolean,
+  handoff?: Handoff,
+) {
   const requestId = currentScript?.turn.mcpRequestId;
-  if (!requestId || !screenshots.length) return;
+  if (!requestId) return;
   const ready = screenshots.filter((shot) => shot.data);
-  if (!ready.length) return;
+  // Even a thrown string can exactly mimic a native deadline on stderr.
+  // An empty frame proves the original script reached its end listener.
+  if (!ready.length && !thrown && !handoff) return;
 
   // Frame only the start of stdout, even if the script wrote to it directly.
   // Keep CDP's Base64 out of JSON so it can pass through without re-encoding.
+  if (handoff) host.__egoNodeOutputCapture?.clear();
   const raw = host.__egoNodeOutputCapture?.take();
-  const records = ready.map(({ spaceId, page }) => ({
-    type: "image",
-    spaceId,
-    page,
-  }));
+  const records: { type: string; spaceId: number; page?: string }[] = ready.map(
+    ({ spaceId, page }) => ({
+      type: "image",
+      spaceId,
+      page,
+    }),
+  );
+  if (handoff) records.push(handoff.record);
   stream.write(`EGO1 ${requestId} ${JSON.stringify(records)}\n`);
   for (const shot of ready) {
     stream.write(shot.data);
@@ -233,14 +281,27 @@ export function flushSink(
   thrown: boolean,
   errorStream: WritableLike = stream,
 ): void {
-  if (!acceptsOutput()) return;
+  if (!ownsSink()) return;
   flushed = true;
   const pageNotices = consumeUnhandledPageNotices();
-  if (currentScript?.turn.signal.aborted) {
+  const reason = currentScript?.turn.signal.reason;
+  const handoff = reason instanceof Handoff ? reason : undefined;
+  // An earlier hard stop protects business output, never a confirmed handoff.
+  if (
+    currentScript?.turn.signal.aborted &&
+    (!handoff || hardStopMessage !== null)
+  ) {
     // A raw stream write can precede the buffered console output. Discard
     // both streams before reporting the stop, even if the script caught it.
     host.__egoNodeOutputCapture?.clear();
-    errorStream.write("[ego-browser:stopped] USER_CONTROL\n");
+    const { signal, mcpRequestId, deadline } = currentScript.turn;
+    if (!mcpRequestId) {
+      errorStream.write("[ego-browser:stopped] USER_CONTROL\n");
+    } else if (!deadline) {
+      // Only script-end confirms that the original script settled.
+      const record = interruptRecord(signal.reason);
+      stream.write(`EGO1 ${mcpRequestId} ${JSON.stringify([record])}\n`);
+    }
   } else if (hardStopMessage !== null) {
     // Drop every buffered line — business logs, success rows, and the repeated error
     // echoes — so the owned guidance is all that remains.
@@ -252,16 +313,20 @@ export function flushSink(
       );
     }
   } else {
-    flushScreenshots(stream, errorStream);
+    flushFrame(stream, errorStream, thrown, handoff);
     if (!thrown) for (const chunk of preface) stream.write(chunk);
-    for (const { chunk, error } of buffer) {
+    for (const { chunk, error, audience } of buffer) {
+      // The update probe can finish before script-start identifies the first turn.
+      if (audience === "cli" && currentScript?.turn.mcpRequestId) continue;
       (error ? errorStream : stream).write(chunk);
     }
-    const status = formatRoundStatus(pageNotices);
-    if (status.remainingNotices.length > 0) {
-      stream.write(formatPageNotices(status.remainingNotices));
+    if (!handoff) {
+      const status = formatRoundStatus(pageNotices);
+      if (status.remainingNotices.length > 0) {
+        stream.write(formatPageNotices(status.remainingNotices));
+      }
+      if (status.line) stream.write(status.line);
     }
-    if (status.line) stream.write(status.line);
   }
   buffer = [];
   screenshots = [];
@@ -298,6 +363,16 @@ export function resetSink(): void {
   resetRoundStatus();
 }
 
+function interruptRecord(reason: { error_code: string; spaceId?: number }) {
+  if (reason instanceof Handoff) return reason.record;
+  if (reason.error_code === "EGO_TASK_SPACE_INACTIVE")
+    return { type: "task_ended", spaceId: reason.spaceId };
+  if (reason.error_code === "EGO_TURN_TIMEOUT") return { type: "turn_timeout" };
+  return reason.spaceId === undefined
+    ? { type: "user_control" }
+    : controlRecord("user_control", reason.spaceId);
+}
+
 function formatPageNotices(notices: UnhandledPageNotice[]): string {
   const lines = notices.map((notice) => {
     const source = notice.openerLabel ? ` from ${notice.openerLabel}` : "";
@@ -324,7 +399,7 @@ export function installLifecycleFlush(
 ): void {
   if (lifecycleHooked) return;
   lifecycleHooked = true;
-  const getRequestId = installMcpRequestAdapter();
+  const beginTurn = installMcpRequestAdapter();
 
   // Temporary until ego lite's nodejs --session awaits the last expression
   // without printing it. The host writes its echo after the end listeners
@@ -340,23 +415,24 @@ export function installLifecycleFlush(
   const mute = discard.write.bind(discard);
 
   lifecycle.on("ego:script-start", ({ id }) => {
+    const previous = currentScript;
+    if (previous) closeTurn(previous.turn);
+    const turn = beginTurn();
+    currentScript = { id, turn };
+    sessionTurn.enterWith(turn);
     // Preload already prepared the first round, including any update notice.
-    if (currentScript !== undefined) {
+    if (previous) {
       stream.write = write;
       errorStream.write = writeError;
       startRound();
     }
-    const turn = Object.assign(new AbortController(), {
-      mcpRequestId: getRequestId(),
-    });
-    currentScript = { id, turn };
-    sessionTurn.enterWith(currentScript.turn);
   });
   lifecycle.on("ego:script-end", async ({ id, thrown }) => {
     if (currentScript?.id !== id) return;
-    const { turn } = currentScript;
+    const turn = scriptSettled(currentScript.turn);
+    currentScript.turn = turn;
     await sessionTurn.run(turn, async () => {
-      if (!acceptsOutput()) return;
+      if (!ownsSink()) return;
       stream.write = mute;
       try {
         await finalizeRoundStatus({
@@ -368,6 +444,7 @@ export function installLifecycleFlush(
         // The native host may still append an uncaught exception.
         if (turn.signal.aborted && currentScript?.turn === turn)
           errorStream.write = mute;
+        closeTurn(turn);
       }
     });
   });

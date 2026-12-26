@@ -7,6 +7,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { sessionTurn } from "./session-turn.js";
 
 export type PluginRunner = (
   page: unknown,
@@ -63,6 +64,15 @@ export function ambientAbortSignal(): AbortSignal | undefined {
   return ambientAbort.getStore();
 }
 
+// A wait belongs to both its plugin and its MCP turn. Keep plugin ownership
+// (in particular held inputs and cleanup) keyed by the original signal.
+export function waitAbortSignal(): AbortSignal | undefined {
+  const plugin = ambientAbort.getStore();
+  const turn = sessionTurn.getStore();
+  if (!turn?.mcpRequestId) return plugin;
+  return plugin ? AbortSignal.any([plugin, turn.signal]) : turn.signal;
+}
+
 /**
  * Throw when the code running now belongs to a cancelled site plugin. Called
  * before every browser command and native call, so a timed-out plugin's
@@ -81,7 +91,7 @@ export function throwIfAmbientAborted(): void {
  * plain timer would keep the caller's next Page action queued after TIMEOUT.
  */
 export function abortableSleep(ms: number): Promise<void> {
-  const signal = ambientAbort.getStore();
+  const signal = waitAbortSignal();
   if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
@@ -105,7 +115,7 @@ export function abortableSleep(ms: number): Promise<void> {
  * attachment kept every task space's next action queued after TIMEOUT.
  */
 export function abortableWait<T>(promise: Promise<T>): Promise<T> {
-  const signal = ambientAbort.getStore();
+  const signal = waitAbortSignal();
   if (!signal) return promise;
   if (signal.aborted) {
     promise.catch(() => {});

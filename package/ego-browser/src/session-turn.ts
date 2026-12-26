@@ -1,50 +1,167 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { performance } from "node:perf_hooks";
 
 // Timers and promise continuations keep the turn that scheduled them. A saved
 // helper, in contrast, runs in the turn that calls it.
 export type SessionTurn = AbortController & {
   mcpRequestId?: string;
-  observedTasks?: Set<number>;
+  deadline?: { at: number; timer: ReturnType<typeof setTimeout> };
+  observedTasks?: Map<number, "listed" | "used" | "finished">;
 };
 export const sessionTurn = new AsyncLocalStorage<SessionTurn>();
+
+/** The native gate reports the task space the current operation runs in. */
+export let gateSpaceProvider: () => number | undefined = () => undefined;
+export function setGateSpaceProvider(provider: () => number | undefined) {
+  gateSpaceProvider = provider;
+}
 
 export function isMcpTurn(): boolean {
   return sessionTurn.getStore()?.mcpRequestId !== undefined;
 }
 
-// Temporary until nodejs --session passes mcpRequestId on ego:script-start.
-// Then delete this adapter and the matching MCP source header. The host emits
-// start synchronously, before evaluating the original (unwrapped) source.
-export function installMcpRequestAdapter(): () => string | undefined {
+// Native deadlines destroy the runtime. Once the host passes request IDs
+// and can interrupt one turn and report its outcome, drop the private header
+// and SDK timer. Keep the turn signal for control checks and late callbacks.
+export function installMcpRequestAdapter(): () => SessionTurn {
   const host = globalThis as {
     __egoEvaluateProgram?: (file: string, source: string) => unknown;
   };
   const evaluate = host.__egoEvaluateProgram;
-  let requestId: string | undefined;
+  let request: RegExpExecArray | undefined;
   if (evaluate) {
+    // The native session installs one reporter for both errors just before
+    // script-start. Until it attributes errors to the originating script,
+    // keep detached failures out of its next result. Leave other listeners alone.
+    const existing = new Set(process.rawListeners("unhandledRejection"));
+    process.once("ego:script-start", () => {
+      if (!request) return;
+      const report = process
+        .listeners("unhandledRejection")
+        .find(
+          (fn) =>
+            !existing.has(fn) &&
+            process.rawListeners("uncaughtException").includes(fn),
+        );
+      if (!report) return;
+      const forward: typeof report = (...args) => {
+        const turn = sessionTurn.getStore();
+        if (!turn?.mcpRequestId || !turn.signal.aborted) report(...args);
+      };
+      for (const event of ["unhandledRejection", "uncaughtException"]) {
+        process.off(event, report).on(event, forward);
+      }
+    });
     host.__egoEvaluateProgram = (file, source) => {
-      const header = /^#!ego-js-repl-v1 ([0-9a-f]{32})\n/.exec(source);
+      const header = /^#!ego-js-repl-v1 ([0-9a-f]{32})(?: (\d{1,6}))?\n/.exec(
+        source,
+      );
       if (!header) return evaluate(file, source);
-      requestId = header[1];
+      request = header;
       try {
         return evaluate(file, source.slice(header[0].length));
       } finally {
-        requestId = undefined;
+        request = undefined;
       }
     };
   }
-  return () => requestId;
+  // The host emits script-start synchronously, after any queueing.
+  return () => {
+    const turn: SessionTurn = new AbortController();
+    if (request) turn.mcpRequestId = request[1];
+    if (request?.[2]) {
+      const ms = Number(request[2]);
+      turn.deadline = {
+        at: performance.now() + ms,
+        timer: setTimeout(expireTurn, ms, turn),
+      };
+    }
+    return turn;
+  };
 }
 
-export function stopTurn(turn = sessionTurn.getStore()): void {
-  if (!turn || turn.signal.aborted) return;
+function expireTurn(turn: SessionTurn) {
+  if (!turn.deadline || turn.signal.aborted) return;
   turn.abort(
-    Object.assign(new Error("Turn stopped. The user controls a task space."), {
-      error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+    Object.assign(new Error("The script timed out."), {
+      error_code: "EGO_TURN_TIMEOUT",
     }),
   );
 }
 
+export function closeTurn(turn: SessionTurn): void {
+  if (turn.mcpRequestId && !turn.signal.aborted)
+    turn.abort(new Error("This round has ended."));
+}
+
+export function scriptSettled(turn: SessionTurn): SessionTurn {
+  if (turn.deadline) {
+    // Synchronous JS can outlast its budget without yielding to the timer.
+    clearTimeout(turn.deadline.timer);
+    if (performance.now() >= turn.deadline.at) expireTurn(turn);
+    turn.deadline = undefined;
+  }
+  if (!turn.mcpRequestId || turn.signal.aborted) return turn;
+  // Only SDK finalizers may still access the browser. Detached script
+  // branches keep their original signal, including after a Promise.all failure.
+  closeTurn(turn);
+  return Object.assign(new AbortController(), {
+    mcpRequestId: turn.mcpRequestId,
+    observedTasks: turn.observedTasks,
+  });
+}
+
+// Only for restoring SDK-owned settings while a timed-out script unwinds.
+// A takeover, an ended task or a late callback never gets this exception.
+export function restoreAfterTimeout<T>(restore: () => T): T {
+  const turn = sessionTurn.getStore();
+  return turn?.deadline && turn.signal.reason?.error_code === "EGO_TURN_TIMEOUT"
+    ? sessionTurn.exit(restore)
+    : restore();
+}
+
+const TASK_ENDED_MESSAGE =
+  "This task has ended. Do not retry, reclaim the workspace, or create another workspace to continue. Starting a new task requires fresh, explicit user authorization.";
+
+// A user-owned window alone says nothing about a previous task. Only a
+// known task can end, and our own finish() is a normal completion.
+export function stopIfTaskEnded(
+  spaceId: number | undefined,
+  turn = sessionTurn.getStore(),
+): Error | undefined {
+  if (spaceId === undefined || !turn?.mcpRequestId) return;
+  const task = turn.observedTasks?.get(spaceId);
+  if (!task || task === "finished") return;
+  turn.abort(
+    Object.assign(new Error(TASK_ENDED_MESSAGE), {
+      error_code: "EGO_TASK_SPACE_INACTIVE",
+      spaceId,
+    }),
+  );
+  return turn.signal.reason;
+}
+
+export function stopTurn(
+  spaceId?: number,
+  turn = sessionTurn.getStore(),
+): void {
+  if (!turn || turn.signal.aborted) return;
+  const reason = Object.assign(
+    new Error("Turn stopped. The user controls a task space."),
+    {
+      error_code: "EGO_TASK_SPACE_USER_IN_CONTROL",
+    },
+  );
+  // A script can catch the same error that identifies the interrupted workspace.
+  turn.abort(
+    turn.mcpRequestId
+      ? Object.freeze(Object.assign(reason, { spaceId }))
+      : reason,
+  );
+}
+
 export function checkTurn(): void {
-  sessionTurn.getStore()?.signal.throwIfAborted();
+  const turn = sessionTurn.getStore();
+  if (turn?.deadline && performance.now() >= turn.deadline.at) expireTurn(turn);
+  turn?.signal.throwIfAborted();
 }

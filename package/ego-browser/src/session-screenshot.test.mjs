@@ -4,6 +4,7 @@ import test from "node:test";
 
 import {
   bufferOutput,
+  endTurnAfterHandoff,
   installLifecycleFlush,
   reserveScreenshot,
 } from "../dist/src/output-sink.js";
@@ -68,6 +69,24 @@ test("frame completed captures in call order before raw output, even on throw", 
   assert.equal(stderr, "raw error\n");
 });
 
+test("handoff seals both raw streams and unfinished captures", async () => {
+  const nonce = "b".repeat(32);
+  start(nonce);
+  const pending = reserveScreenshot(1, "p1");
+  stdout = "before\n";
+  stderr = "warning\n";
+  assert.throws(() => endTurnAfterHandoff(1), { error_code: "EGO_HANDOFF" });
+  stdout += "after";
+  stderr += "after";
+  pending("too late");
+  await end();
+  assert.equal(
+    stdout,
+    `EGO1 ${nonce} [{"type":"handoff","spaceId":1,"browserPid":${process.ppid}}]\nbefore\n`,
+  );
+  assert.equal(stderr, "warning\n");
+});
+
 test("late captures and the MCP marker never leak into another turn", async () => {
   start("b".repeat(32));
   const late = reserveScreenshot(1, "p1");
@@ -99,7 +118,10 @@ test("takeover discards screenshots but voluntary handoff keeps them", async () 
     else
       assert.deepEqual(
         [stdout, stderr],
-        ["", "[ego-browser:stopped] USER_CONTROL\n"],
+        [
+          `EGO1 ${"d".repeat(32)} [{"type":"user_control","spaceId":1,"browserPid":${process.ppid}}]\n`,
+          "",
+        ],
       );
   }
 });

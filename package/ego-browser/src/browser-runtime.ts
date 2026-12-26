@@ -4,9 +4,17 @@ import {
   abortableWait,
   runAsSharedWork,
   throwIfAmbientAborted,
+  waitAbortSignal,
 } from "./plugin-hooks.js";
 import { state } from "./state.js";
-import { checkTurn, sessionTurn, stopTurn } from "./session-turn.js";
+import {
+  checkTurn,
+  gateSpaceProvider,
+  restoreAfterTimeout,
+  sessionTurn,
+  stopIfTaskEnded,
+  stopTurn,
+} from "./session-turn.js";
 import {
   buildEgoError,
   invokeEgo,
@@ -496,6 +504,18 @@ export function browserEgo() {
   return globalThis.ego;
 }
 
+export async function readTaskSpaces() {
+  const ego = globalThis.ego;
+  if (typeof ego?.listTaskSpaces !== "function") {
+    throw new Error("listTaskSpaces requires ego.listTaskSpaces");
+  }
+  const result = await invokeEgo("listTaskSpaces", () => ego.listTaskSpaces());
+  if (!Array.isArray(result?.taskSpaces)) {
+    throw new Error("listTaskSpaces expected { taskSpaces: [...] }");
+  }
+  return result.taskSpaces;
+}
+
 /** Keep exceptions from crossing the native-to-JavaScript callback boundary. */
 function guardNativeCallback(label: string, callback: () => void): void {
   try {
@@ -627,12 +647,6 @@ type HeldInput = {
   spaceId?: number;
 };
 
-let gateSpaceProvider: () => number | undefined = () => undefined;
-
-/** The native gate reports the task space the current operation runs in. */
-export function setGateSpaceProvider(provider: () => number | undefined) {
-  gateSpaceProvider = provider;
-}
 const heldInput = new WeakMap<AbortSignal, Map<string, HeldInput>>();
 /**
  * The cleanup records that hold each pressed key, button or touch now. A press
@@ -808,10 +822,9 @@ function rawCdp(
     params,
     ...(sessionId ? { sessionId } : {}),
   });
-  // A request issued by a site plugin is abandoned on the SDK side when that
-  // plugin is cancelled (the browser may still finish it): the operation
-  // awaiting it unwinds at once and frees its gate lease in order.
-  const cancelSignal = ambientAbortSignal();
+  // Cancellation ends the SDK wait. The browser may still finish a command
+  // it already received.
+  const cancelSignal = waitAbortSignal();
   if (cancelSignal?.aborted) {
     timeoutMs = Math.min(timeoutMs, CLEANUP_AFTER_CANCEL_TIMEOUT_MS);
   }
@@ -841,6 +854,7 @@ function rawCdp(
     }, timeoutMs);
     pending.set(id, {
       turn: sessionTurn.getStore(),
+      spaceId: gateSpaceProvider(),
       method,
       sessionId,
       resolve: (response) => {
@@ -1446,6 +1460,15 @@ export function prepareFileChooser(
   }
 
   let observed: FileChooserOpenedEvent | undefined;
+  const disableChooser = () =>
+    restoreAfterTimeout(() =>
+      rawCdp(
+        "Page.setInterceptFileChooserDialog",
+        { enabled: false },
+        sessionId,
+        CHOOSER_DISABLE_TIMEOUT_MS,
+      ).catch(() => {}),
+    );
   let resolveEvent!: (event: FileChooserOpenedEvent) => void;
   let rejectEvent!: (error: Error) => void;
   const event = new Promise<FileChooserOpenedEvent>((resolve, reject) => {
@@ -1496,12 +1519,7 @@ export function prepareFileChooser(
       interception.disposal = (async () => {
         await interception.ready.catch(() => {});
         await interception.cancelPromise;
-        const disable = rawCdp(
-          "Page.setInterceptFileChooserDialog",
-          { enabled: false },
-          sessionId,
-          CHOOSER_DISABLE_TIMEOUT_MS,
-        ).catch(() => {});
+        const disable = disableChooser();
         if (target.pendingDialog) {
           // Chromium can hold this housekeeping response until the modal
           // dialog closes. Send it now, but do not keep the triggering
@@ -1538,12 +1556,7 @@ export function prepareFileChooser(
         if (target.fileChooserInterception === interception) {
           target.fileChooserInterception = null;
           rejectEvent(error);
-          void rawCdp(
-            "Page.setInterceptFileChooserDialog",
-            { enabled: false },
-            sessionId,
-            CHOOSER_DISABLE_TIMEOUT_MS,
-          ).catch(() => {});
+          void disableChooser();
         }
       }, timeoutMs);
     })
@@ -1553,12 +1566,7 @@ export function prepareFileChooser(
         // The enable may have reached the browser although its response did
         // not (a cancelled site plugin abandons it): turn interception off,
         // or the native file picker stays suppressed.
-        void rawCdp(
-          "Page.setInterceptFileChooserDialog",
-          { enabled: false },
-          sessionId,
-          CHOOSER_DISABLE_TIMEOUT_MS,
-        ).catch(() => {});
+        void disableChooser();
       }
       rejectEvent(error);
       throw error;
@@ -1750,7 +1758,7 @@ function waitForSharedCdpRequest(
           : new CdpRequestTimeoutError(method, callerTimeoutMs, sessionId),
       );
     }, callerTimeoutMs);
-    const signal = ambientAbortSignal();
+    const signal = waitAbortSignal();
     const stop = () => clearTimeout(timer);
     signal?.addEventListener("abort", stop, { once: true });
     const settle = () => {
@@ -1942,6 +1950,24 @@ function recordNetworkEvent(targetId: string, target, data): void {
 function handleSendError(message, error_code) {
   if (pending.size === 0) return;
 
+  // The callback has no request id. Only attribute it to a single known
+  // sender, even if several of its Page commands were in flight.
+  const first = pending.values().next().value;
+  const spaceId =
+    first?.turn?.mcpRequestId &&
+    first.spaceId !== undefined &&
+    [...pending.values()].every(
+      (entry) => entry.turn === first.turn && entry.spaceId === first.spaceId,
+    )
+      ? first.spaceId
+      : undefined;
+  if (error_code === "EGO_TASK_SPACE_INACTIVE" && spaceId !== undefined) {
+    const ended = stopIfTaskEnded(spaceId, first.turn);
+    if (ended) {
+      rejectAllPending(ended);
+      return;
+    }
+  }
   if (error_code !== "EGO_TASK_SPACE_USER_IN_CONTROL") {
     rejectAllPending(buildEgoError({ error: message, error_code }));
     return;
@@ -1951,7 +1977,7 @@ function handleSendError(message, error_code) {
   let stopped = false;
   for (const entry of pending.values()) {
     if (!entry.turn) continue;
-    stopTurn(entry.turn);
+    stopTurn(spaceId, entry.turn);
     stopped = true;
   }
   if (stopped) {

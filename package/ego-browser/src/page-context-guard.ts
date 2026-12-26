@@ -1,3 +1,5 @@
+import { isMcpTurn } from "./session-turn.js";
+
 const PAGE_ONLY_GLOBALS = [
   "document",
   "innerHeight",
@@ -12,6 +14,9 @@ const PAGE_ONLY_GLOBALS = [
 const PAGE_ONLY_GLOBAL_NAMES = new Set<string>(PAGE_ONLY_GLOBALS);
 
 function pageContextHint(globalName: string): string {
+  if (isMcpTurn()) {
+    return `${globalName} belongs to the web page. Use page.evaluate() to access it. See help("evaluate").`;
+  }
   return (
     `The heredoc runs in Node.js, not in the Page. ${globalName} is a Page global. ` +
     "Put browser-side code inside page.evaluate(), for example page.evaluate(() => ...); " +

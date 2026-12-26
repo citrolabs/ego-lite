@@ -16,7 +16,14 @@
  */
 
 import { markHardStop } from "./output-sink.js";
-import { checkTurn, isMcpTurn, sessionTurn, stopTurn } from "./session-turn.js";
+import {
+  checkTurn,
+  gateSpaceProvider,
+  isMcpTurn,
+  sessionTurn,
+  stopIfTaskEnded,
+  stopTurn,
+} from "./session-turn.js";
 import { throwIfAmbientAborted } from "./plugin-hooks.js";
 
 /** Stable error codes emitted by the native ego bindings. */
@@ -47,6 +54,8 @@ export function mcpTakeOverGuidance(id?: number): string {
 
 function inactiveSpaceGuidance(target?: number | "ambiguous"): string {
   if (isMcpTurn()) {
+    if (target === undefined)
+      return "No active task could be verified. Check listTaskSpaces() before continuing.";
     if (
       typeof target === "number" &&
       !sessionTurn.getStore()?.observedTasks?.has(target)
@@ -212,6 +221,8 @@ export async function probeAgentControl(
     result = await invokeSnapshot();
   } catch (error) {
     if (isEgoUserControlError(error)) return false;
+    if (isMcpTurn() && egoErrorCode(error) === "EGO_TASK_SPACE_INACTIVE")
+      throw buildEgoError(error);
     throw error;
   }
   if (isResolvedEgoError(result)) {
@@ -253,15 +264,21 @@ function isEgoHardStopCode(code: string | undefined): boolean {
 export function buildEgoError(
   err: unknown,
   op?: string,
-  inactiveTarget?: number | "ambiguous",
+  target?: number | "ambiguous",
 ): Error & { error_code?: string } {
   const { code, message: resolved } = resolveEgoError(err);
-  if (code === "EGO_TASK_SPACE_USER_IN_CONTROL") stopTurn();
   const message =
-    code === "EGO_TASK_SPACE_INACTIVE" && inactiveTarget !== undefined
-      ? inactiveSpaceGuidance(inactiveTarget)
+    code === "EGO_TASK_SPACE_INACTIVE" && target !== undefined
+      ? inactiveSpaceGuidance(target)
       : resolved;
   if (isEgoHardStopCode(code)) {
+    const spaceId =
+      target === "ambiguous" ? undefined : (target ?? gateSpaceProvider());
+    if (code === "EGO_TASK_SPACE_USER_IN_CONTROL") stopTurn(spaceId);
+    else {
+      const ended = stopIfTaskEnded(spaceId);
+      if (ended) return ended;
+    }
     // buildEgoError is the single birthplace of every ego error — invokeEgo and the
     // CDP-send failure path both route through it — so recording the hard stop here
     // catches it even when the agent's own try/catch later swallows the thrown Error.
@@ -284,6 +301,7 @@ export function buildEgoError(
 export async function invokeEgo<T>(
   op: string,
   invoke: () => T | Promise<T>,
+  spaceId?: number,
 ): Promise<T> {
   throwIfAmbientAborted();
   checkTurn();
@@ -291,7 +309,7 @@ export async function invokeEgo<T>(
   try {
     result = await invoke();
   } catch (error) {
-    throw buildEgoError(error, op);
+    throw buildEgoError(error, op, isMcpTurn() ? spaceId : undefined);
   }
   if (
     result &&
@@ -299,7 +317,7 @@ export async function invokeEgo<T>(
     "error" in result &&
     result.error != null
   ) {
-    throw buildEgoError(result, op);
+    throw buildEgoError(result, op, isMcpTurn() ? spaceId : undefined);
   }
   return result;
 }
