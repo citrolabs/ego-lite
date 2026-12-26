@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { writeSync } from "node:fs";
 
 import { formatCliLogValue } from "./format.js";
@@ -16,8 +17,8 @@ import {
 /**
  * Round output stays buffered until completion because bytes written before a hard
  * stop cannot be recalled. A hard stop discards business output and Page notices,
- * then emits its owned guidance once. The short-lived process makes this state
- * round-local; reset functions exist only for in-process tests.
+ * then emits its owned guidance once. A named session runs one script at a
+ * time and reuses the same console across rounds.
  *
  * The round has two streams. `console.log`, `console.info`, `cliLog`, plugin
  * hints and the status line are the round's result and go to stdout.
@@ -29,12 +30,24 @@ import {
 type WritableLike = { write(chunk: string): unknown; fd?: number };
 type LifecycleLike = {
   on(event: "beforeExit" | "exit", listener: () => void): unknown;
+  on(
+    event: "ego:script-start",
+    listener: (event: { id: number }) => void,
+  ): unknown;
+  on(
+    event: "ego:script-end",
+    listener: (event: { thrown: boolean }) => Promise<void>,
+  ): unknown;
 };
 
 export type RoundConsole = Pick<Console, "log" | "info" | "warn" | "error">;
 
 type BufferedChunk = { chunk: string; error: boolean };
 
+// A callback scheduled by a finished script may run during the next one.
+// Track the caller, so even a saved console.log works in the new script.
+const scriptOrigin = new AsyncLocalStorage<number>();
+let currentScript: number | undefined;
 let buffer: BufferedChunk[] = [];
 let hardStopMessage: string | null = null;
 let flushed = false;
@@ -61,15 +74,23 @@ export type RoundFinalizer = () => Promise<RoundFinalizerResult | undefined>;
  */
 export type RoundFinalizerResult = { text: string; commit?: () => void };
 const FINALIZER_TIMEOUT_MS = 5_000;
+// The session host collects the streams after at most 2 s. Leave room for
+// writing them even if the status refresh (up to 1.5 s) or a plugin is slow.
+const SESSION_FINALIZE_MS = 1_800;
 
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 export function bufferOutput(chunk: string): void {
-  buffer.push({ chunk, error: false });
+  if (acceptsOutput()) buffer.push({ chunk, error: false });
 }
 
 /** Buffer one chunk for stderr; it keeps its place among the stdout chunks. */
 export function bufferErrorOutput(chunk: string): void {
-  buffer.push({ chunk, error: true });
+  if (acceptsOutput()) buffer.push({ chunk, error: true });
+}
+
+function acceptsOutput(): boolean {
+  const origin = scriptOrigin.getStore();
+  return !flushed && (origin === undefined || origin === currentScript);
 }
 
 /**
@@ -98,7 +119,7 @@ export function createRoundConsole(
  * the guidance exactly once.
  */
 export function markHardStop(message: string): void {
-  if (hardStopsSuppressed > 0) return;
+  if (hardStopsSuppressed > 0 || !acceptsOutput()) return;
   if (hardStopMessage === null) {
     hardStopMessage = message;
   }
@@ -106,11 +127,11 @@ export function markHardStop(message: string): void {
 
 /** Register a finalizer for the current round; see RoundFinalizer. */
 export function registerRoundFinalizer(finalizer: RoundFinalizer): void {
-  finalizers.push(finalizer);
+  if (acceptsOutput()) finalizers.push(finalizer);
 }
 
 /** Run registered finalizers once, each bounded by a short timeout. */
-export function runRoundFinalizers(): Promise<void> {
+export function runRoundFinalizers(deadline = Infinity): Promise<void> {
   if (finalizersRun) return finalizersRun;
   const pending = finalizers;
   finalizers = [];
@@ -122,7 +143,9 @@ export function runRoundFinalizers(): Promise<void> {
     hardStopsSuppressed += 1;
     try {
       for (const finalizer of pending) {
-        await runFinalizer(finalizer);
+        const timeoutMs = Math.min(FINALIZER_TIMEOUT_MS, deadline - Date.now());
+        if (timeoutMs <= 0) break;
+        await runFinalizer(finalizer, timeoutMs);
       }
     } finally {
       hardStopsSuppressed -= 1;
@@ -131,13 +154,16 @@ export function runRoundFinalizers(): Promise<void> {
   return finalizersRun;
 }
 
-async function runFinalizer(finalizer: RoundFinalizer): Promise<void> {
+async function runFinalizer(
+  finalizer: RoundFinalizer,
+  timeoutMs: number,
+): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
       finalizer(),
       new Promise<undefined>((resolve) => {
-        timer = setTimeout(resolve, FINALIZER_TIMEOUT_MS, undefined);
+        timer = setTimeout(resolve, timeoutMs, undefined);
       }),
     ]);
     if (result?.text) {
@@ -207,20 +233,21 @@ export function flushSink(
  */
 export async function finalizeRoundStatus({
   thrown = false,
-}: { thrown?: boolean } = {}): Promise<void> {
+  deadline,
+}: { thrown?: boolean; deadline?: number } = {}): Promise<void> {
   if (hardStopMessage !== null) return;
   hardStopsSuppressed += 1;
   try {
     await refreshRoundStatus();
     // A thrown round drops its preface, so its finalizers (plugin hints,
     // which record what they showed) must not run.
-    if (!thrown) await runRoundFinalizers();
+    if (!thrown) await runRoundFinalizers(deadline);
   } finally {
     hardStopsSuppressed -= 1;
   }
 }
 
-/** Clear sink state. Real runs get a fresh process; this is only for in-process tests. */
+/** Clear the previous script's output without replacing the session console. */
 export function resetSink(): void {
   buffer = [];
   hardStopMessage = null;
@@ -247,21 +274,35 @@ function oneLine(value: string): string {
 }
 
 /**
- * Flush on process teardown for the SDK path, where the host runs each heredoc directly
- * and never calls the CLI `execute()` wrapper, so lifecycle events are our only hook.
- *
- * A clean finish drains the event loop and reaches `beforeExit`; an uncaught async
- * rejection skips `beforeExit` but still reaches `exit` (`thrown: true`, so a hard stop
- * stays silent and lets the propagating Error surface the message). The stream still
- * accepts writes in both events, so the same `stream` serves both. Registered once.
+ * The embedded host runs scripts directly, outside the CLI execute() wrapper.
+ * Named sessions await the end listener for each script. One-shot scripts
+ * drain the event loop or reach exit directly on an uncaught error.
  */
 export function installLifecycleFlush(
   stream: WritableLike,
   lifecycle: LifecycleLike = process,
   errorStream: WritableLike = stream,
+  startRound: () => void = resetSink,
 ): void {
   if (lifecycleHooked) return;
   lifecycleHooked = true;
+  lifecycle.on("ego:script-start", ({ id }) => {
+    // Preload already prepared the first round, including any update notice.
+    if (currentScript !== undefined) startRound();
+    currentScript = id;
+    scriptOrigin.enterWith(id);
+  });
+  lifecycle.on("ego:script-end", async ({ thrown }) => {
+    try {
+      await finalizeRoundStatus({
+        thrown,
+        deadline: Date.now() + SESSION_FINALIZE_MS,
+      });
+    } finally {
+      flushSink(stream, thrown, errorStream);
+    }
+  });
+
   const writer = syncWriter(stream);
   const errorWriter = errorStream === stream ? writer : syncWriter(errorStream);
   lifecycle.on("beforeExit", () => {

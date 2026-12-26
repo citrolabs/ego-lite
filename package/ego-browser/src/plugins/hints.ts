@@ -250,7 +250,7 @@ function pruneSeen(seen: SeenFile): SeenFile {
   return Object.fromEntries(entries);
 }
 
-/** Clear round state. Real rounds get a fresh process; tests reuse one. */
+/** Reset per-script hints, preserving the on-disk history for each space. */
 export function resetHints(): void {
   touched.clear();
   usedThisRound.clear();
