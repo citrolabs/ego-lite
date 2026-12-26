@@ -55,6 +55,12 @@ let finalizers: RoundFinalizer[] = [];
 let finalizersRun: Promise<void> | null = null;
 let preface: string[] = [];
 let downloadWarning = false;
+let cliCapture: { clear(): void } | undefined;
+
+/** Only the single-script CLI retains the preload's fatal error handlers. */
+export function setCliCapture(capture?: { clear(): void }): void {
+  cliCapture = capture;
+}
 
 /** A fixed safety warning survives a hard stop. Never include script data. */
 export function warnDownloadRestore(): void {
@@ -225,10 +231,10 @@ export function roundNotices(): string[] {
  * Emit the run's output exactly once.
  *
  * `thrown` separates a completed script from one ending on an uncaught error. On a clean
- * finish we are the only writer, so a hard stop must print its message here. On an
- * uncaught error the propagating Error already surfaces the message (the host prints it),
- * so we stay silent and only drop the buffer. Non-hard-stop output is flushed either way,
- * so an ordinary failure still shows what the script logged before it threw.
+ * finish we are the only writer, so a hard stop must print its message here. Usually
+ * the host prints an uncaught error. For a confirmed takeover in the embedded CLI
+ * we replace that captured error with the original guidance. Ordinary failures
+ * still show what the script logged before it threw.
  *
  * `errorStream` takes what `console.warn` and `console.error` logged and the hard-stop
  * message. It defaults to `stream` for a caller that has one channel; the chunks then
@@ -243,6 +249,16 @@ export function flushSink(
   flushed = true;
   const pageNotices = consumeUnhandledPageNotices();
   if (hardStopMessage !== null) {
+    // The host captures the last uncaught error before exit. It can be a
+    // replacement thrown by the script, so only forward the recorded stop.
+    if (
+      hardStopCode === "EGO_TASK_SPACE_USER_IN_CONTROL" &&
+      cliCapture?.clear &&
+      !isMcpMode()
+    ) {
+      cliCapture.clear();
+      thrown = false;
+    }
     // Drop every buffered line — business logs, success rows, and the repeated error
     // echoes — so the owned guidance is all that remains.
     if (!thrown) {
@@ -330,8 +346,7 @@ function oneLine(value: string): string {
  * and never calls the CLI `execute()` wrapper, so lifecycle events are our only hook.
  *
  * A clean finish drains the event loop and reaches `beforeExit`; an uncaught async
- * rejection skips `beforeExit` but still reaches `exit` (`thrown: true`, so a hard stop
- * stays silent and lets the propagating Error surface the message). The stream still
+ * rejection skips `beforeExit` but still reaches `exit` (`thrown: true`). The stream still
  * accepts writes in both events, so the same `stream` serves both. Registered once.
  */
 export function installLifecycleFlush(

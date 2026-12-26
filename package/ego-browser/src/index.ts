@@ -23,6 +23,7 @@ import {
   installLifecycleFlush,
   hardStop,
   resetSink,
+  setCliCapture,
 } from "./output-sink.js";
 import { runMain } from "./run.js";
 import { installStaleEgoBrowserGuard } from "./skill-migration.js";
@@ -206,6 +207,7 @@ if (isDirectCli()) {
     globalThis.__egoNodeOutputCapture &&
     process.listeners("unhandledRejection")[0];
   if (hostRejection) {
+    setCliCapture(globalThis.__egoNodeOutputCapture);
     const onFatal = (reason: unknown) => {
       if (!isMcpMode() && !hardStop()) appendPageMethodHint(reason);
     };
@@ -214,6 +216,7 @@ if (isDirectCli()) {
     // The host removes its preload handlers before REPL or session input.
     process.on("removeListener", function detach(event, listener) {
       if (event !== "unhandledRejection" || listener !== hostRejection) return;
+      setCliCapture(undefined);
       process.off("removeListener", detach);
       process.off("unhandledRejection", onFatal);
       process.off("uncaughtExceptionMonitor", onFatal);

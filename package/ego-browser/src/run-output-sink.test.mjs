@@ -357,6 +357,92 @@ test("an uncaught hard stop discards output without double-printing the message"
     /Control of this task space is with the user/,
   );
   assert.equal(result.stdout, "");
+  assert.equal(result.stderr, "");
+});
+
+// The embedded CLI's preload writes a fatal exception into the native capture,
+// exits immediately, then forwards the capture after the SDK's exit handlers.
+function embeddedCli(script) {
+  const sdk = new URL("../dist/src/index.js", import.meta.url).href;
+  const input = `
+    let captured = "";
+    globalThis.__egoNodeOutputCapture = { clear() { captured = ""; } };
+    const fatal = error => {
+      captured += error.stack + "\\n";
+      process.exit(1);
+    };
+    process.prependListener("uncaughtException", fatal);
+    process.prependListener("unhandledRejection", fatal);
+    await import(${JSON.stringify(sdk)});
+    process.on("exit", () => process.stderr.write(captured));
+    ${script}
+  `;
+  return spawnSync(process.execPath, ["--input-type=module"], {
+    input,
+    encoding: "utf8",
+  });
+}
+
+for (const [outcome, action, status] of [
+  ["caught", "try { await listTaskSpaces(); } catch {}", 0],
+  ["uncaught", "await listTaskSpaces();", 1],
+  [
+    "replaced",
+    'try { await listTaskSpaces(); } catch { throw new Error("secret"); }',
+    1,
+  ],
+]) {
+  test(`both CLI entry points keep the first user-control guidance once (${outcome})`, () => {
+    const sink = new URL("../dist/src/output-sink.js", import.meta.url).href;
+    const script = `
+      globalThis.ego = (${hardStopEgo})("EGO_TASK_SPACE_USER_IN_CONTROL", "camera");
+      const { warnDownloadRestore } = await import(${JSON.stringify(sink)});
+      warnDownloadRestore();
+      console.log("secret result");
+      console.error("secret diagnostic");
+      ${action}
+    `;
+    const entry = fileURLToPath(
+      new URL("../dist/src/index.js", import.meta.url),
+    );
+    const direct = spawnSync(process.execPath, [entry], {
+      input: script,
+      encoding: "utf8",
+    });
+    const embedded = embeddedCli(`captured = "secret output"; ${script}`);
+    for (const result of [direct, embedded]) {
+      assert.equal(result.status, status, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.doesNotMatch(result.stderr, /secret/);
+      assert.equal(result.stderr.match(/camera access/g)?.length, 1);
+      assert.equal(
+        result.stderr.match(/takeOverTaskSpace\(name\)/g)?.length,
+        1,
+      );
+      assert.equal(result.stderr.match(/next download may go/g)?.length, 1);
+    }
+  });
+}
+
+test("the SDK leaves the host capture alone once the CLI preload detaches", () => {
+  const result = embeddedCli(`
+    process.off("uncaughtException", fatal);
+    process.off("unhandledRejection", fatal);
+    captured = "session marker";
+    globalThis.ego = (${hardStopEgo})("EGO_TASK_SPACE_USER_IN_CONTROL");
+    try { await listTaskSpaces(); } catch {}
+  `);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /session marker/);
+});
+
+test("the embedded CLI keeps ordinary fatal errors and prior output", () => {
+  const result = embeddedCli(
+    'console.log("partial"); throw new Error("ordinary");',
+  );
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "partial\n");
+  assert.equal(result.stderr.match(/Error: ordinary/g)?.length, 1);
 });
 
 test("an ordinary uncaught error still flushes the output logged before it", async () => {

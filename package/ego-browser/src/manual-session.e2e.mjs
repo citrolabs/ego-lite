@@ -130,6 +130,26 @@ function checkCliAndSession() {
   execute(
     'const task=await useTaskSpace("CLI hint");await task.finish({keep:[]})',
   );
+  for (const source of ["stdin", "-e"]) {
+    const output = execute(
+      `const task = await createTaskSpace("CLI stop ${source}");
+       console.log("private output");
+       await task.handOff();
+       try { await task.tabs() } catch { throw new Error("private error") }`,
+      undefined,
+      1,
+      (stderr) => {
+        assert.equal(
+          stderr.match(/takeOverTaskSpace\(name\)/g)?.length,
+          1,
+          stderr,
+        );
+        assert.doesNotMatch(stderr, /private/);
+      },
+      source,
+    );
+    assert.equal(output, "");
+  }
   console.log("CLI passed");
   const session = "manual-" + randomUUID();
   const run = (code, exit) => execute(code, session, exit);

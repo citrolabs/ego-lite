@@ -2,7 +2,7 @@ import {
   appendPageMethodHint,
   resetPageMethodHint,
 } from "./page-method-hint.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -383,7 +383,7 @@ function summaryText(value: string, limit: number): string {
     : value.toWellFormed();
 }
 
-function diagnostic(error: unknown, entered: boolean) {
+function diagnostic(error: unknown) {
   appendPageMethodHint(error);
   try {
     const value = error as Record<string, unknown>;
@@ -393,13 +393,6 @@ function diagnostic(error: unknown, entered: boolean) {
     return {
       code: summaryText(code, 256),
       message: summaryText(message, 8192),
-      // The Node parser can quote a long input line in its error. Verify
-      // that diagnostic against stderr without duplicating it in the receipt.
-      ...(!entered &&
-        message.length > 8192 && {
-          message_bytes: Buffer.byteLength(message),
-          message_sha256: createHash("sha256").update(message).digest("hex"),
-        }),
     };
   } catch {
     return {
@@ -494,6 +487,9 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
   if (stop) discardMcpStreams(OUTPUT_MARKER);
   flushSink(process.stdout, !!thrown || handedOff, process.stderr);
   if (needsReset) discardMcpStreams(OUTPUT_MARKER);
+  // The host formats the exception after this hook. Anything on stderr
+  // before the marker conflicts with a claim that user code never ran.
+  if (!entered && !stop) process.stderr.write(OUTPUT_MARKER);
   publish(round.id + ".ended", round, {
     phase: "ended",
     run_id: round.run_id ?? null,
@@ -514,7 +510,7 @@ async function endRun(round: Round, { thrown, error }: ScriptEvent) {
     file_saves: withheld ? [] : roundFileSaves(),
     error: handedOff
       ? null
-      : (stop ?? (status === "failed" ? diagnostic(error, entered) : null)),
+      : (stop ?? (status === "failed" ? diagnostic(error) : null)),
   });
   if (needsReset) blocked = true;
   return !blocked && result.task?.state === "finished";

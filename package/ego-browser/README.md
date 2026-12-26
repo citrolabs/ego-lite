@@ -38,7 +38,9 @@ Use `-h` or `--help` to print the local CLI usage.
 In ordinary CLI scripts, saving a download to the same file leaves the
 source and download handle intact. In the interactive REPL, a background
 error does not advance queued input. A hard stop displays its reason once
-and withholds the task's output.
+and withholds the task's output. In the ordinary CLI, a confirmed takeover
+still displays the original guidance if a script catches the error and
+throws a different one.
 
 ## MCP sessions
 
@@ -117,6 +119,11 @@ twice in an existing task and all actions and cleanup are confirmed, the server
 returns `SESSION_RESET` with `executed=true`. Call `js_repl_reset({session})`
 and check the original task before proceeding. Stop on `outcome_unknown` to
 avoid repeating actions that may already have taken effect.
+
+If reset reports `TASK_INVALID` after a browser restart, stop using that
+session. Use a new session to check what took effect. Do not reopen a task
+by name or replay the script. If you see `TASK_UNVERIFIED`, stop and check
+the original task in ego lite before trying to recover it.
 
 ## Skill workspace
 

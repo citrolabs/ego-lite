@@ -305,6 +305,7 @@ test("round cancellation before begin blocks user code and does not poison later
     const early = await run(() => assert.fail("cancelled script ran"));
     assert.equal(early.error.code, "EGO_MCP_CANCELLED");
     assert.equal(early.execution.entered, false);
+    assert.equal(early.err, "[ego-mcp-v2]\n");
     assert.match(early.error.message, /script did not start/);
     assert.equal(early.run_id, "r_3");
     assert.equal(fs.existsSync(join(control_dir, "3.entered.json")), false);
@@ -899,6 +900,7 @@ test("MCP handshake, lexical reuse, script errors and isolation of detached outp
   check(async ({ assert, run, read, fs, join, control_dir }) => {
     const bad = await run("const invalid = ;");
     assert.equal(bad.error.code, "SyntaxError");
+    assert.equal(bad.err, "[ego-mcp-v2]\n");
     assert.equal(bad.execution.entered, false);
     assert.equal(bad.run_id, null);
     assert.ok(!fs.existsSync(join(control_dir, "3.entered.json")));
@@ -922,6 +924,7 @@ test("MCP handshake, lexical reuse, script errors and isolation of detached outp
     assert.equal(b.execution.entered, true);
     assert.equal(b.execution.status, "failed");
     assert.equal(b.error.code, "SyntaxError");
+    assert.equal(b.err, "");
     let old;
     await run(() => {
       old = new Promise((resolve) =>

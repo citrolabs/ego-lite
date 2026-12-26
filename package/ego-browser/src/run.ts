@@ -133,11 +133,17 @@ async function execute(
   try {
     await fn(...values);
   } catch (error) {
-    // The thrown Error surfaces the hard-stop message on its own, so flush as a thrown
-    // completion (drop the buffer, stay silent) and let it propagate. A script that
-    // failed for another reason still reports where its task spaces were left.
     await finish(true);
-    if (!hardStop()) appendPageMethodHint(error);
+    // A catch or finally block can replace the original exception. Keep the
+    // nonzero exit, but surface only the recorded user-control guidance.
+    const stop = hardStop();
+    if (stop?.code === "EGO_TASK_SPACE_USER_IN_CONTROL") {
+      throw Object.assign(new Error(stop.message), {
+        error_code: stop.code,
+        stack: stop.message,
+      });
+    }
+    if (!stop) appendPageMethodHint(error);
     throw addPageContextHint(error);
   }
   await finish(false);
