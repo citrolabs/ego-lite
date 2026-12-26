@@ -741,9 +741,38 @@ const mcpScreenshot: PublicApiEntry = {
   },
 };
 
+const mcpOverrides: Record<string, Partial<PublicApiEntry>> = {
+  "Page.screenshot": mcpScreenshot,
+  listTaskSpaces: {
+    summary:
+      "Find workspaces and check ownership. Use a numeric id for unnamed or duplicate workspaces.",
+  },
+  useTaskSpace: {
+    summary:
+      "Get an existing task without changing control. User-owned workspaces have no active task. While the user has control, you cannot read or act on Pages.",
+  },
+  takeOverTaskSpace: {
+    summary:
+      "Take control and return a TaskSpace. Call only when the user explicitly asks you to take over or continue here. After Stop, wait for fresh authorization.",
+  },
+  "TaskSpace.userPage": {
+    summary:
+      "The Page active at takeover, if captured. Use task.tabs() to check the current tabs once you have control.",
+  },
+  "TaskSpace.handOff": {
+    summary: "Give the user control of this workspace in a separate round.",
+  },
+  claimTaskSpace: {
+    deprecated: true,
+    summary:
+      "Compatibility only. Use takeOverTaskSpace(nameOrId) after explicit user authorization.",
+  },
+};
+
 export function publicApiEntry(name: string): PublicApiEntry | undefined {
-  if (name === mcpScreenshot.name && isMcpTurn()) return mcpScreenshot;
-  return entriesByName.get(name);
+  const entry = entriesByName.get(name);
+  const override = isMcpTurn() && mcpOverrides[name];
+  return entry && override ? { ...entry, ...override } : entry;
 }
 
 /** Validate an option object using the same schema shown in help and docs. */
