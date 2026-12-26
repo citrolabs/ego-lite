@@ -173,7 +173,7 @@ export async function captureScreenshotForSession(
   const png = Buffer.from(data, "base64");
   if (outputPath === undefined) return png;
   await mkdir(dirname(outputPath), { recursive: true });
-  await state.writeFile(outputPath, png, mcp ? { flag: "wx" } : undefined);
+  await state.writeFile(outputPath, png);
   return outputPath;
 }
 

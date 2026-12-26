@@ -23,6 +23,8 @@ export type PublicApiEntry = {
   name: string;
   signature: string;
   summary: string;
+  returns: string;
+  example?: string;
   options?: Record<string, PublicApiOption>;
   /**
    * Accept a `label` option and do nothing with it. Only pointer actions show
@@ -43,6 +45,7 @@ const option = (
   values?: readonly string[],
 ): PublicApiOption => ({ kind, description, values });
 
+const actionReceipt = "{ popups?: { label, targetId }[], dialog? }";
 const timeout = option(
   "positiveMilliseconds",
   "Maximum duration in milliseconds.",
@@ -71,17 +74,20 @@ const label = option(
 export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   {
     name: "profiles",
+    returns: "Profile[] with id, name and isDefault",
     signature: "await profiles()",
     summary: "List browser profiles available for new task spaces.",
   },
   {
     name: "listTaskSpaces",
+    returns: "Workspace entries with id, name and ownership when known",
     signature: "await listTaskSpaces()",
     summary:
       "List Agent-owned and user-owned spaces available to reuse or claim.",
   },
   {
     name: "createTaskSpace",
+    returns: "TaskSpace",
     signature: "await createTaskSpace(name, { profileId? })",
     summary:
       "Create a new Agent-owned task space starting with managed Page p1; fails with EGO_TASK_SPACE_NAME_IN_USE if a space with that name already exists.",
@@ -94,12 +100,14 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "useTaskSpace",
+    returns: "TaskSpace",
     signature: "await useTaskSpace(nameOrId)",
     summary:
       "Return the TaskSpace handle for an existing Agent-owned task space. Never creates a new space; fails with EGO_TASK_SPACE_NOT_FOUND if the space does not exist.",
   },
   {
     name: "taskSpace",
+    returns: "TaskSpace",
     signature: "await taskSpace(nameOrId, { profileId? })",
     summary:
       "Deprecated: use createTaskSpace(name, { profileId? }) to create a new space and useTaskSpace(nameOrId) to continue in an existing one. Kept for backward compatibility.",
@@ -113,92 +121,110 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "claimTaskSpace",
+    returns: "TaskSpace",
     signature: "await claimTaskSpace(nameOrId)",
     summary:
       "Claim a user-owned space, or one whose task has ended, after user approval and return TaskSpace.",
   },
   {
     name: "takeOverTaskSpace",
+    returns: "TaskSpace",
     signature: "await takeOverTaskSpace(nameOrId)",
     summary:
       "Resume an Agent-owned space after user approval and return TaskSpace.",
   },
   {
     name: "plugins",
+    returns: "Array of plugin descriptions with commands",
     signature: "await plugins(urlOrHost? | { query?, url? })",
     summary:
       "List site plugins (local, installed, and official ones still downloading in the background) with their page.runPlugin calls, arguments, and result shapes.",
   },
   {
     name: "installPlugin",
+    returns: "Installed plugin description",
     signature: "await installPlugin(source, { allowThirdParty? })",
     summary:
       "Install an official plugin id, or a third-party directory, bundle URL, .git URL, or github:owner/repo[/path][#ref]. Third-party plugins run with your script's full access: install one only when the user explicitly asked, with allowThirdParty: true.",
   },
   {
     name: "updatePlugin",
+    returns: "Update results with id, versions and status",
     signature: "await updatePlugin(id?)",
     summary:
       "Update installed plugins to their newest version now; third-party plugins update only this way.",
   },
   {
     name: "runPluginMaintenance",
+    returns: "Array of maintenance results",
     signature: "await runPluginMaintenance()",
     summary:
       "Download and update official plugins now, and uninstall ones the official index no longer lists. Ego runs this in the background on its own; call it only when the user asks to refresh plugins.",
   },
   {
     name: "removePlugin",
+    returns: "boolean",
     signature: "await removePlugin(id)",
     summary:
       "Remove an installed plugin; background maintenance does not reinstall an official one until you install it again.",
   },
   {
     name: "TaskSpace.spaceId",
+    returns: "number",
     signature: "task.spaceId",
     summary: "Stable numeric identifier for this task space.",
   },
   {
     name: "TaskSpace.name",
+    returns: "string",
     signature: "task.name",
     summary: "Human-readable task-space name.",
   },
   {
     name: "TaskSpace.ownership",
+    returns: "string | undefined",
     signature: "task.ownership",
     summary: "Ownership state captured when this TaskSpace was created.",
   },
   {
     name: "TaskSpace.page",
+    returns: "Page",
+    example: 'var page = task.page("p1")',
     signature: "task.page(label)",
     summary:
       "Create a lazy handle for an existing managed Page label; it neither creates a Page nor checks that the label exists.",
   },
   {
     name: "TaskSpace.userPage",
+    returns: "Page | UnmanagedPage | undefined",
     signature: "task.userPage()",
     summary:
       "Return the Page active at the claim/takeover boundary, when one was captured.",
   },
   {
     name: "TaskSpace.pages",
+    returns: "Page[]",
     signature: "await task.pages()",
     summary:
       "List the Pages in this space. While you control it, every tab is a Page, including tabs the user opened.",
   },
   {
     name: "TaskSpace.tabs",
+    returns: "{ label?, page, active, openedBy, title, url, targetId }[]",
+    example: "console.log(await task.tabs())",
     signature: "await task.tabs()",
     summary:
       "List every tab with its Page, origin (agent or unknown) and active state; the SDK's blank anchor tab has no label.",
   },
   {
     name: "TaskSpace.newPage",
+    returns: "Page",
     signature: "await task.newPage()",
     summary: "Create and durably label a blank Page.",
   },
   {
     name: "TaskSpace.waitForControl",
+    returns: "undefined",
     signature: "await task.waitForControl({ interval?, timeout? })",
     summary: "Wait for Agent control without taking it from the user.",
     options: {
@@ -211,11 +237,14 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "TaskSpace.handOff",
+    returns: "undefined",
     signature: "await task.handOff()",
     summary: "Give control of this space to the user.",
   },
   {
     name: "TaskSpace.finish",
+    returns:
+      "{ spaceId, closedSpace, keptManagedLabels, closedManagedLabels, preservedUnmanagedCount }",
     signature: "await task.finish({ keep })",
     summary:
       "Finish the task: close the agent's Pages not listed in keep and give the space to the user, or close it when nothing is left open. Pages of unknown origin always stay open.",
@@ -228,33 +257,39 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "TaskSpace.cdp",
+    returns: "CDP method result",
     signature: "await task.cdp(method, params?, { timeout? })",
     summary: "Send a Target or Browser domain CDP command.",
     options: { timeout },
   },
   {
     name: "Page.label",
+    returns: "string",
     signature: "page.label",
     summary: "Durable Page label used to restore the tab across rounds.",
   },
   {
     name: "Page.spaceId",
+    returns: "number",
     signature: "page.spaceId",
     summary: "Numeric identifier of the Page's task space.",
   },
   {
     name: "Page.openedBy",
+    returns: '"agent" | "unknown" | undefined',
     signature: "page.openedBy",
     summary: "Conservative origin attribution for this Page.",
   },
   {
     name: "Page.targetId",
+    returns: "string | undefined",
     signature: "page.targetId",
     summary:
       "Internal browser target identifier for advanced Target-domain CDP only.",
   },
   {
     name: "Page.goto",
+    returns: actionReceipt,
     ignoresLabel: true,
     signature: "await page.goto(url, { referer?, timeout?, waitUntil? })",
     summary:
@@ -274,6 +309,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.reload",
+    returns: actionReceipt,
     ignoresLabel: true,
     signature: "await page.reload({ timeout?, waitUntil? })",
     summary:
@@ -289,6 +325,9 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.snapshot",
+    returns: "string",
+    example:
+      'console.log(await page.snapshot({ scope: "subtree", root: "@21" }))',
     signature:
       "await page.snapshot({ scope?, root?, includeActionMarks?, includeStableLocator? })",
     summary:
@@ -309,31 +348,41 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.screenshot",
+    returns: "string",
     signature:
       "await page.screenshot({ path?, fullPage?, clip?, scale?, raw? })",
-    summary: "Capture this Page to a PNG file.",
+    summary:
+      "Save a PNG and return its path. An explicit path overwrites the destination.",
     options: {
       path: option(
         "string",
         "Absolute output path; missing parent directories are created.",
       ),
       fullPage: option("boolean", "Capture the full scrollable page."),
-      clip: option("clip", "CSS-pixel clipping rectangle."),
+      clip: option(
+        "clip",
+        "Document CSS pixels { x, y, width, height, scale? }. Width, height and optional scale must be positive. For viewport coordinates add scrollX and scrollY once. clip.origin is unsupported.",
+      ),
       scale: option(
         "string",
         "Output scale mode; css uses CSS-pixel sizing and is the default.",
         ["css"],
       ),
-      raw: option("boolean", "Bypass device-pixel-ratio correction."),
+      raw: option(
+        "boolean",
+        "Accepted for compatibility. raw alone currently leaves CSS sizing unchanged.",
+      ),
     },
   },
   {
     name: "Page.url",
+    returns: "string",
     signature: "await page.url()",
     summary: "Read this Page's current URL.",
   },
   {
     name: "Page.waitForURL",
+    returns: "undefined",
     signature: "await page.waitForURL(urlMatcher, { timeout? })",
     summary:
       "Wait for an exact URL, Playwright-style glob, RegExp, or synchronous predicate receiving a URL object.",
@@ -341,6 +390,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.waitForEvent",
+    returns: "Page for popup, Download for download",
     signature: "await page.waitForEvent(event, { timeout? })",
     summary:
       'Wait for this Page\'s next "popup" or "download"; arm the promise before the triggering action.',
@@ -348,82 +398,103 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Download.page",
+    returns: "Page",
     signature: "download.page()",
     summary: "Return the Page that started this download.",
   },
   {
     name: "Download.url",
+    returns: "string",
     signature: "download.url()",
     summary: "Return the download URL.",
   },
   {
     name: "Download.suggestedFilename",
+    returns: "string",
     signature: "download.suggestedFilename()",
     summary: "Return Chromium's suggested file name.",
   },
   {
     name: "Download.saveAs",
+    returns: "undefined",
+    example: 'await download.saveAs("/absolute/path/report.pdf")',
     signature: "await download.saveAs(absolutePath)",
     summary:
-      "Wait for completion and copy the download to an absolute path, creating missing parent directories.",
+      "Wait for completion, create missing parent directories and copy to an absolute path. This overwrites the destination.",
   },
   {
     name: "Download.path",
+    returns: "string",
     signature: "await download.path()",
     summary:
-      "Wait for completion and return the round-local temporary file path.",
+      "Wait for completion and return the temporary device path. Reuse it across rounds in this JS runtime. Save a copy before reset or exit.",
   },
   {
     name: "Download.failure",
+    returns: "string | null",
     signature: "await download.failure()",
     summary: "Wait for completion and return null or the failure reason.",
   },
   {
     name: "Download.cancel",
+    returns: "undefined",
     signature: "await download.cancel()",
     summary: "Cancel this download by its Chromium download identifier.",
   },
   {
     name: "Download.delete",
+    returns: "undefined",
     signature: "await download.delete()",
-    summary: "Delete this download's round-local temporary files.",
+    summary:
+      "Wait for completion and delete only the temporary file. Saved copies remain.",
   },
   {
     name: "Page.waitForTimeout",
+    returns: "undefined",
     signature: "await page.waitForTimeout(timeout)",
     summary:
       "Wait a fixed number of milliseconds without activating this Page.",
   },
   {
     name: "Page.title",
+    returns: "string",
     signature: "await page.title()",
     summary: "Read this Page's current title.",
   },
   {
     name: "Page.info",
+    returns: "Page details or { dialog }",
     signature: "await page.info()",
     summary: "Read URL, title, viewport, scroll, and dialog state.",
   },
   {
     name: "Page.acceptDialog",
+    returns: "boolean",
     signature: "await page.acceptDialog(promptText?)",
     summary:
       "Accept this Page's JavaScript dialog, optionally supplying prompt text; return false when none is open.",
   },
   {
     name: "Page.dismissDialog",
+    returns: "boolean",
     signature: "await page.dismissDialog()",
     summary:
       "Dismiss this Page's JavaScript dialog; return false when none is open.",
   },
   {
     name: "Page.evaluate",
+    returns: "Value returned by the page",
+    example:
+      'console.log(await page.evaluate(id => document.getElementById(id)?.textContent, "total"))',
     signature: "await page.evaluate(fnOrString, argument?)",
     summary:
       "Run JavaScript in this Page; callbacks receive JSON data but cannot capture Node.js variables. Safety-timeout errors report executionStopped, pageResponsive, and mayHaveLateEffects.",
   },
   {
     name: "Page.waitForFunction",
+    returns: "true",
+    example:
+      'await page.waitForFunction(() => !!document.querySelector(".ready"), undefined, { timeout: 5000 })',
     signature:
       "await page.waitForFunction(fnOrString, argument?, { timeout?, polling? })",
     summary:
@@ -438,6 +509,10 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.fetch",
+    returns:
+      "{ ok, status, statusText, url, headers, body } or savedPath in place of body",
+    example:
+      'var response = await page.fetch("/report", { saveAs: "/absolute/path/report.pdf" })',
     signature: "await page.fetch(url, options?)",
     summary:
       "Run window.fetch in this Page, obey browser CORS, and return a structured response.",
@@ -445,7 +520,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
       timeout,
       saveAs: option(
         "nonEmptyString",
-        "Write the response body to this absolute path without text conversion.",
+        "Write the body to an absolute path, overwriting any existing file even for HTTP errors. Check ok and the content type.",
       ),
       method: option("string", "HTTP method."),
       headers: option("stringRecord", "Request headers."),
@@ -481,26 +556,29 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.cdp",
+    returns: "CDP method result",
     signature: "await page.cdp(method, params?, { timeout? })",
     summary: "Send a CDP command through this Page's target session.",
     options: { timeout },
   },
   {
     name: "Page.waitForSelector",
+    returns: "true",
+    example: 'await page.waitForSelector(".spinner", { state: "hidden" })',
     signature: "await page.waitForSelector(selector, { timeout?, state? })",
     summary: "Wait for an element state in this Page.",
     options: {
       timeout,
-      state: option("string", "Required element state.", [
-        "attached",
-        "detached",
-        "visible",
-        "hidden",
-      ]),
+      state: option(
+        "string",
+        "Defaults to visible. Hidden also matches removal.",
+        ["attached", "detached", "visible", "hidden"],
+      ),
     },
   },
   {
     name: "Page.waitForLoadState",
+    returns: "undefined",
     signature: "await page.waitForLoadState(state?, { timeout?, idleMs? })",
     summary:
       "Wait for DOM content, load, or network-idle state; no state defaults to load.",
@@ -514,11 +592,14 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.events",
+    returns: "Array of buffered events",
     signature: "await page.events()",
     summary: "Read and clear CDP events buffered for this Page.",
   },
   {
     name: "Page.click",
+    returns: actionReceipt,
+    example: 'await page.click("@21", { label: "Open details" })',
     signature:
       "await page.click(selector, { button?, clickCount?, delay?, position?, force?, timeout?, label? })",
     summary: "Click an element with native CDP input.",
@@ -534,6 +615,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.dblclick",
+    returns: actionReceipt,
     signature:
       "await page.dblclick(selector, { button?, delay?, position?, force?, timeout?, label? })",
     summary: "Double-click an element with native CDP input.",
@@ -541,6 +623,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.hover",
+    returns: actionReceipt,
     signature:
       "await page.hover(selector, { position?, force?, timeout?, label? })",
     summary: "Move the mouse over an element.",
@@ -548,6 +631,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.dragAndDrop",
+    returns: actionReceipt,
     signature:
       "await page.dragAndDrop(source, target, { button?, sourcePosition?, targetPosition?, force?, timeout?, label? })",
     summary: "Drag from one element to another.",
@@ -562,6 +646,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.fill",
+    returns: actionReceipt,
     ignoresLabel: true,
     signature: "await page.fill(selector, value, { clearFirst?, timeout? })",
     summary:
@@ -573,6 +658,9 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.selectOption",
+    returns: "Selected values (string[])",
+    example:
+      'console.log(await page.selectOption("#size", { label: "Large" }))',
     ignoresLabel: true,
     signature: "await page.selectOption(selector, valueOrValues, { timeout? })",
     summary:
@@ -581,6 +669,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.focus",
+    returns: actionReceipt,
     ignoresLabel: true,
     signature: "await page.focus(selector, { timeout? })",
     summary:
@@ -589,6 +678,8 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.press",
+    returns: actionReceipt,
+    example: 'await page.press("#search", "Enter")',
     ignoresLabel: true,
     signature: "await page.press(selector, chord, { delay?, timeout? })",
     summary:
@@ -597,29 +688,36 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.setInputFiles",
+    returns: actionReceipt,
+    example:
+      'await page.setInputFiles("input[type=file]", "/absolute/path/report.csv")',
     signature: "await page.setInputFiles(selector, pathOrPaths)",
     summary:
-      "Set files on a file input resolved from the input, its label, or a unique descendant.",
+      "Use absolute device paths. Select the input, its label or a container with one file input. Selection can start an upload.",
   },
   {
     name: "Page.waitForFileChooser",
+    returns: "Promise<FileChooser>",
     signature: "page.waitForFileChooser({ timeout? })",
     summary: "Wait for a dynamically created file chooser.",
     options: { timeout },
   },
   {
     name: "FileChooser.isMultiple",
+    returns: "boolean",
     signature: "fileChooser.isMultiple()",
     summary: "Report whether the chooser accepts multiple files.",
   },
   {
     name: "FileChooser.setFiles",
+    returns: "{ dialog? }",
     signature: "await fileChooser.setFiles(pathOrPaths)",
     summary:
-      "Set files on an intercepted chooser and return any JavaScript dialog opened by the upload.",
+      "Use absolute paths on the browser device. Handle this chooser once. Check isMultiple() before passing several files. Selection can start an upload.",
   },
   {
     name: "Page.runPlugin",
+    returns: "Plugin command result",
     signature: "await page.runPlugin(ref, args?, { timeout? })",
     summary:
       'Run a site plugin command such as "x/timeline" with this Page and return its structured result. Official plugins install and update silently; errors carry a code and a Next: step. timeout defaults to 120000.',
@@ -627,11 +725,13 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.close",
+    returns: "undefined",
     signature: "await page.close()",
     summary: "Close this Page after confirming its tab disappeared.",
   },
   {
     name: "Page.mouse.click",
+    returns: actionReceipt,
     signature:
       "await page.mouse.click(x, y, { button?, clickCount?, delay?, label? })",
     summary: "Click CSS-pixel coordinates with native CDP input.",
@@ -644,6 +744,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.mouse.move",
+    returns: "undefined",
     signature: "await page.mouse.move(x, y, { steps?, label? })",
     summary: "Move the mouse to CSS-pixel coordinates.",
     options: {
@@ -653,6 +754,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.mouse.down",
+    returns: "undefined",
     ignoresLabel: true,
     signature: "await page.mouse.down({ button?, clickCount? })",
     summary: "Press a mouse button at the current Page position.",
@@ -666,6 +768,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.mouse.up",
+    returns: "undefined",
     ignoresLabel: true,
     signature: "await page.mouse.up({ button?, clickCount? })",
     summary: "Release a mouse button at the current Page position.",
@@ -679,6 +782,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.mouse.wheel",
+    returns: "undefined",
     signature: "await page.mouse.wheel(deltaX, deltaY, { label? })",
     summary:
       "Perform a short wheel-input motion at the current Page position; move or click over the intended scroll container first in each process.",
@@ -686,16 +790,20 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.keyboard.down",
+    returns: "undefined",
     signature: "await page.keyboard.down(key)",
     summary: "Press and hold a keyboard key.",
   },
   {
     name: "Page.keyboard.up",
+    returns: "undefined",
     signature: "await page.keyboard.up(key)",
     summary: "Release a keyboard key.",
   },
   {
     name: "Page.keyboard.press",
+    returns: actionReceipt,
+    example: 'await page.keyboard.press("ControlOrMeta+a")',
     ignoresLabel: true,
     signature: "await page.keyboard.press(chord, { delay? })",
     summary:
@@ -704,6 +812,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.keyboard.type",
+    returns: "undefined",
     ignoresLabel: true,
     signature: "await page.keyboard.type(text, { delay? })",
     summary: "Type text using physical keys where possible.",
@@ -711,11 +820,13 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.keyboard.insertText",
+    returns: "undefined",
     signature: "await page.keyboard.insertText(text)",
     summary: "Insert text without synthesizing key presses.",
   },
   {
     name: "Page.keyboard.paste",
+    returns: actionReceipt,
     signature: "await page.keyboard.paste(textOrContent)",
     summary:
       "Send native paste with a string or { text, html? }, then restore the clipboard.",
@@ -728,10 +839,12 @@ const entriesByName = new Map(
 
 const mcpScreenshot: PublicApiEntry = {
   name: "Page.screenshot",
+  returns: "PNG Buffer without path, absolute path string with path",
+  example: "await page.screenshot()",
   signature:
     "await page.screenshot({ path?, fullPage?, clip?, scale?, raw?, emit? })",
   summary:
-    "Return a PNG Buffer or save the PNG to a new file and return its absolute path.",
+    "Capture the viewport by default. Saving and attaching use the same image. Saving overwrites an existing file.",
   options: {
     ...entriesByName.get("Page.screenshot")!.options,
     emit: option(
@@ -743,9 +856,17 @@ const mcpScreenshot: PublicApiEntry = {
 
 const mcpOverrides: Record<string, Partial<PublicApiEntry>> = {
   "Page.screenshot": mcpScreenshot,
+  "TaskSpace.cdp": {
+    summary:
+      'Use only allowed Target and Browser commands. Change permissions through the target page.cdp after help("permissions"). See help("cdp").',
+  },
+  "Page.cdp": {
+    summary:
+      'Use this Page’s target session. Refresh snapshot refs afterwards. Read help("permissions") before changing permissions and help("clearing-state") before deleting data.',
+  },
   listTaskSpaces: {
     summary:
-      "Find workspaces and check ownership. Use a numeric id for unnamed or duplicate workspaces.",
+      "Find workspaces and check ownership. After USER_CONTROL, match the reported spaceId to id. Use a numeric id for unnamed or duplicate workspaces.",
   },
   useTaskSpace: {
     summary:
@@ -760,7 +881,13 @@ const mcpOverrides: Record<string, Partial<PublicApiEntry>> = {
       "The Page active at takeover, if captured. Use task.tabs() to check the current tabs once you have control.",
   },
   "TaskSpace.handOff": {
-    summary: "Give the user control of this workspace in a separate round.",
+    returns: "no value to the script on successful handoff",
+    summary:
+      "Give the user control in a separate round. This ends the round. While waiting_for_user, call js_repl({ session }) without repeating the handoff.",
+  },
+  "TaskSpace.waitForControl": {
+    summary:
+      "Wait within a script. After a handoff or USER_CONTROL, use js_repl({ session }) when prompted to wait for control.",
   },
   claimTaskSpace: {
     deprecated: true,
@@ -818,11 +945,12 @@ function validationMessage(entry: PublicApiEntry, message: string): string {
   return `${message}. Expected: ${entry.signature}`;
 }
 
-function displayName(name: string): string {
+export function displayName(name: string): string {
   return name
     .replace(/^TaskSpace/, "task")
     .replace(/^Page/, "page")
-    .replace(/^Download/, "download");
+    .replace(/^Download/, "download")
+    .replace(/^FileChooser/, "fileChooser");
 }
 
 function validateOptionValue(

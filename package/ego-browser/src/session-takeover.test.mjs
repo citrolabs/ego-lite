@@ -56,7 +56,10 @@ for (const [ownership, actions] of [
 
 function inactiveTask(error) {
   assert.equal(error.error_code, "EGO_TASK_SPACE_INACTIVE");
-  assert.match(error.message, /Do not retry.*fresh authorization/);
+  assert.match(
+    error.message,
+    /This task has ended.*Do not retry.*fresh, explicit user authorization/,
+  );
   assert.doesNotMatch(error.message, /(?:takeOver|claim)TaskSpace\(/);
   return true;
 }
@@ -86,7 +89,7 @@ test("a Stop observed between listing and takeover requires a fresh turn", async
     space.ownership = "user";
     await assert.rejects(useTaskSpace("Form"), inactiveTask);
     await assert.rejects(takeOverTaskSpace("Form"), inactiveTask);
-    assert.deepEqual(calls, [["list"], ["list"], ["list"]]);
+    assert.deepEqual(calls, [["list"], ["list"]]);
   });
   await inMcp([space], async (calls) => {
     await takeOverTaskSpace("Form");
@@ -142,10 +145,27 @@ test("MCP requires an unambiguous target with known ownership", async () => {
 });
 
 test("MCP help and errors recommend only the authorized takeover entry", async () => {
-  const { help } = helperContext({}, { printHelp() {} });
+  let output;
+  const { help: runHelp } = helperContext(
+    {},
+    {
+      printHelp(text) {
+        output = text;
+      },
+    },
+  );
+  const help = (...names) => {
+    output = undefined;
+    runHelp(...names);
+    return output;
+  };
   const manual = new AbortController();
   const cli = sessionTurn.run(manual, () => help());
   assert.match(cli, /claimTaskSpace\(nameOrId\)/);
+  assert.doesNotMatch(
+    sessionTurn.run(manual, () => help("task.handOff")),
+    /js_repl|waiting_for_user/,
+  );
   await inMcp([{ id: 4, name: "Form", ownership: "user" }], async () => {
     const index = help();
     for (const name of [
@@ -157,11 +177,16 @@ test("MCP help and errors recommend only the authorized takeover entry", async (
       assert.ok(index.includes(name));
     }
     assert.doesNotMatch(index, /claimTaskSpace/);
+    assert.match(help("listTaskSpaces"), /USER_CONTROL.*spaceId/);
     assert.match(help("useTaskSpace"), /without changing control/);
     assert.match(help("useTaskSpace"), /no active task/);
     assert.match(help("takeOverTaskSpace"), /explicitly/);
     assert.match(help("task.userPage"), /if captured/);
-    assert.match(help("task.handOff"), /separate round/);
+    assert.match(
+      help("task.handOff"),
+      /separate round.*waiting_for_user.*js_repl\(\{ session \}\)/,
+    );
+    assert.match(help("task.waitForControl"), /USER_CONTROL.*js_repl/);
     assert.match(help("claimTaskSpace"), /Compatibility only/);
     for (const open of [createTaskSpace, useTaskSpace]) {
       await assert.rejects(open("Form"), (err) => {
