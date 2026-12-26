@@ -96,7 +96,7 @@ export function pluginMaintenanceRequested(): boolean {
   return requested;
 }
 
-/** Forget this round's request. Real rounds get a fresh module; tests reuse one. */
+/** Forget the previous script's request before installing maintenance again. */
 export function resetPluginMaintenanceRequest(): void {
   requested = false;
   runtime = undefined;

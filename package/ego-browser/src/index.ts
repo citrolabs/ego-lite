@@ -20,7 +20,11 @@ import {
 import { runMain } from "./run.js";
 import { installStaleEgoBrowserGuard } from "./skill-migration.js";
 import { emitUpdateNotice } from "./update-notice.js";
-import { installBackgroundMaintenance } from "./plugins/background.js";
+import {
+  installBackgroundMaintenance,
+  resetPluginMaintenanceRequest,
+} from "./plugins/background.js";
+import { resetHints } from "./plugins/hints.js";
 import { installPageContextGuard } from "./page-context-guard.js";
 import { disposeDownloadArtifacts } from "./driver/downloads.js";
 
@@ -136,14 +140,16 @@ export function installEgoSdk(
     enumerable: false,
   });
   if (usingDefaultCliLog) {
-    // SDK path: the host runs each heredoc in a fresh short-lived process and never
-    // calls execute(), so reset the per-run sink and flush it on process teardown.
-    resetSink();
-    installLifecycleFlush(process.stdout, process, process.stderr);
-    // Official plugins download in a background round, never in this one.
-    installBackgroundMaintenance(
-      target.ego && typeof target.ego === "object" ? target.ego : undefined,
-    );
+    const startRound = () => {
+      resetSink();
+      resetHints();
+      resetPluginMaintenanceRequest();
+      installBackgroundMaintenance(
+        target.ego && typeof target.ego === "object" ? target.ego : undefined,
+      );
+    };
+    startRound();
+    installLifecycleFlush(process.stdout, process, process.stderr, startRound);
   }
   if (target.ego && typeof target.ego === "object") {
     void emitUpdateNotice(target.ego, (line) => {
@@ -183,16 +189,14 @@ if (isDirectCli()) {
   }
 } else {
   installEgoSdk();
-  // The host runs each heredoc in a short-lived process and does not have to
-  // call disposeEgoSdk(), so process exit is the only reliable end of the SDK
-  // round. Cleanup is synchronous and idempotent, which `exit` requires.
+  // The host may discard the runtime without calling disposeEgoSdk().
   process.once("exit", disposeDownloadArtifacts);
 }
 
 function createCliLog() {
   return (...args: unknown[]) => {
     // Buffer instead of writing through: a hard stop later in the run must be able to
-    // discard everything logged so far. The buffer is flushed on process teardown.
+    // discard everything logged so far. Flush only at the end of the round.
     bufferOutput(`${args.map(formatCliLogValue).join(" ")}\n`);
   };
 }

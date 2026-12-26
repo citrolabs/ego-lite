@@ -97,7 +97,7 @@ export function consumeUnhandledPageNotices(): UnhandledPageNotice[] {
   return notices;
 }
 
-/** Clear round state. Real runs get a new process; tests can reuse one process. */
+/** Clear the previous script's notices and listeners. */
 export function resetPageNotices(): void {
   pendingPageNotices.clear();
   observedPages.clear();
