@@ -20,8 +20,10 @@ Most methods return a `Promise` and route work to the browser-side
 objects, so result shapes can follow the command implementation that handled the
 request.
 
-Task-scoped APIs operate on the current task context. Select that context with
-`ego.useTaskSpace(id)` inside the script. `id` is the numeric task-space id
+Task-scoped APIs use the current task context by default. Select it with
+`ego.useTaskSpace(id)` inside the script. A call such as
+`ego.sendCDPMessage(id, message)` can specify a space for that call alone.
+`id` is the numeric task-space id
 reported by `ego.createTaskSpace()`, `ego.claimTaskSpace()`, or
 `ego.listTaskSpaces()`. Selecting a task only updates the current Node
 invocation; it does not create, claim, or validate the browser-side task space.
@@ -46,9 +48,8 @@ user-visible name:
 Use `id` when calling APIs that operate on an existing task space. `taskId` is a
 display-name compatibility field and should not be used as a locator.
 
-If no task context is available, task-scoped APIs resolve to an error object or
-reject depending on the underlying operation. Regular task commands usually
-resolve an object like
+If a call has neither an explicit nor a selected task, the error depends on
+the underlying operation. Regular task commands usually resolve an object like
 `{ error: "Task space not selected", error_code: "EGO_TASK_SPACE_NOT_SELECTED" }`;
 `ego.snapshot()` rejects with an `Error` whose `error_code` property is set.
 
@@ -745,42 +746,42 @@ arguments are provided. The thrown error has
 
 ### `ego.sendCDPMessage(message)`
 
-Sends a raw CDP message through the Node CDP channel. The message must already
-be JSON-encoded. The current task must be selected with `ego.useTaskSpace(id)`,
-and its ownership must be `agent`. If the task is missing, inactive, delegated
-to the user, or unavailable, the message is not sent and
-`ego.onSendCDPMessageError` receives the reconstructed error message and code.
+Sends a JSON-encoded CDP message through the Node CDP channel. Both forms
+return `undefined`. The browser delivers replies through `ego.onCDPMessage`.
+
+| Call                                   | Task space the browser checks                                                     |
+| -------------------------------------- | --------------------------------------------------------------------------------- |
+| `ego.sendCDPMessage(message)`          | The current task space selected with `ego.useTaskSpace(id)`                       |
+| `ego.sendCDPMessage(spaceId, message)` | The explicit task space for this send only. The current selection stays unchanged |
+
+`spaceId` is the numeric task-space ID. The `id` inside the JSON string
+identifies the CDP request. For commands on an attached target, keep the
+target's CDP `sessionId` in the message.
 
 ```js
 const task = await ego.createTaskSpace("cdp-demo");
 ego.useTaskSpace(task.id);
+ego.sendCDPMessage(JSON.stringify({ id: 1, method: "Target.getTargets" }));
 ego.sendCDPMessage(
-  JSON.stringify({
-    id: 1,
-    method: "Runtime.enable",
-  }),
+  task.id,
+  JSON.stringify({ id: 2, method: "Target.getTargets" }),
 );
 ```
 
-Arguments:
+The SDK uses the explicit form to restore download settings for the space
+that started a download wait, even if the script has since selected another
+space. Passing an ID neither claims the space nor grants control.
 
-```text
-message: string
-```
+Both forms require agent ownership of the space being checked. If that space
+is missing, inactive, unavailable or under user control, the browser rejects
+the send and reports the error through `ego.onSendCDPMessageError`. Calling
+the one-argument form without a selection reports
+`EGO_TASK_SPACE_NOT_SELECTED` through the same callback.
 
-Returns `undefined`.
-
-Throws `TypeError` when `message` is missing or not a string, or when the CDP
-channel is not connected. The thrown error has `error_code` set to
-`EGO_INVALID_ARGUMENT` for invalid arguments or `EGO_CDP_CHANNEL_UNAVAILABLE`
-when the channel is missing.
-
-Notes:
-
-```text
-Raw CDP user-control checks use the task selected by ego.useTaskSpace(id).
-If no task has been selected, the send fails with EGO_TASK_SPACE_NOT_SELECTED.
-```
+Invalid arguments, such as a missing message or a nonnumeric space ID in the
+two-argument form, throw a synchronous `TypeError` with `error_code` set to
+`EGO_INVALID_ARGUMENT`. A missing CDP channel throws a `TypeError` with
+`EGO_CDP_CHANNEL_UNAVAILABLE`.
 
 ### `ego.onCDPMessage`
 
@@ -834,9 +835,9 @@ including:
 
 ```text
 - the task is currently under user control
-- no task space has been selected
-- the selected task space does not exist
-- the selected task space has not been claimed by the agent
+- the one-argument form was called without a selected task space
+- the explicit or selected task space does not exist
+- the explicit or selected task space has not been claimed by the agent
 - the browser-side CDP agent host is no longer available
 ```
 
