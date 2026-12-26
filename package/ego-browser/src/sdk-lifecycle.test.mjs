@@ -13,6 +13,7 @@ test("a session delivers each script's output before the next script starts", ()
 
     // Like ego-browser nodejs --session, await the end listeners before
     // collecting the streams and reusing the same JavaScript environment.
+    const delimiter = process.stdout.write.bind(process.stdout, "|");
     let id = 0;
     async function run(body, thrown = false) {
       process.emit("ego:script-start", { id: ++id });
@@ -20,7 +21,11 @@ test("a session delivers each script's output before the next script starts", ()
       await Promise.all(process.listeners("ego:script-end").map(
         (listener) => listener({ id, thrown }),
       ));
-      process.stdout.write("|");
+      // Native code prints the final value only after the end listeners.
+      if (!thrown) {
+        await new Promise(done => process.stdout.write("implicit value", done));
+      }
+      delimiter();
       process.stderr.write("|");
     }
 
@@ -33,6 +38,8 @@ test("a session delivers each script's output before the next script starts", ()
       touchRoundSpace(7, "demo", async () => ({ state: "ready", pages: [] }));
     });
     await run(() => console.log(++x));
+    await run(() => {});
+    await run(() => process.stdout.write("explicit"));
     await run(() => {
       cliLog("partial");
       registerRoundFinalizer(async () => ({ text: "skip on throw" }));
@@ -70,6 +77,8 @@ test("a session delivers each script's output before the next script starts", ()
     [
       ['41\n[7 "demo" ready]\n', "[warn] first\n"],
       ["42\n", ""],
+      ["", ""],
+      ["explicit", ""],
       ["partial\n", ""],
       ["", "paused\n"],
       ["42\n", ""],
