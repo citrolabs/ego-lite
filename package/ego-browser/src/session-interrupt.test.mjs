@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { browserCdp, prepareFileChooser } from "../dist/src/browser-runtime.js";
+import { preparePageDownload } from "../dist/src/driver/downloads.js";
 import { invokeEgo } from "../dist/src/ego-errors.js";
 import {
   createTaskSpace,
@@ -15,7 +19,7 @@ import {
 } from "../dist/src/helpers.js";
 import { NativeOperationGate, withSpace } from "../dist/src/native-gate.js";
 import { createTaskSpaceHandle } from "../dist/src/page-model.js";
-import { abortableSleep } from "../dist/src/plugin-hooks.js";
+import { abortableSleep, abortableWait } from "../dist/src/plugin-hooks.js";
 import { sessionTurn, stopTurn } from "../dist/src/session-turn.js";
 import {
   createRoundConsole,
@@ -181,6 +185,48 @@ test("only a soft timeout can unwind the SDK's own chooser interception", async 
     );
     assert.deepEqual(toggles, takeover ? [true] : [true, false]);
     await end({ id, thrown: true });
+  }
+});
+
+test("only SDK download cleanup may restore settings after script settlement", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-turn-download-"));
+  const previous = process.env.EGO_BROWSER_STATE_DIR;
+  process.env.EGO_BROWSER_STATE_DIR = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.EGO_BROWSER_STATE_DIR;
+    else process.env.EGO_BROWSER_STATE_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const thrown of [false, true]) {
+    const calls = [];
+    globalThis.ego = {
+      sendCDPMessage(data) {
+        const { id, params } = JSON.parse(data);
+        calls.push(params.behavior);
+        queueMicrotask(() =>
+          ego.onCDPMessage(JSON.stringify({ id, result: {} })),
+        );
+      },
+    };
+    start(nonce, 30000);
+    const waiter = preparePageDownload(
+      { cdp: browserCdp, subscribePageEvents: () => () => {} },
+      "target",
+      { timeoutMs: 30000 },
+    );
+    await waiter.ready("download");
+    const pending = abortableWait(waiter.event).catch((e) => waiter.dispose(e));
+    await end({ id, thrown });
+    await pending;
+    await assert.rejects(
+      browserCdp(
+        "Page.setDownloadBehavior",
+        { behavior: "default" },
+        "download",
+      ),
+      /round has ended/i,
+    );
+    assert.deepEqual(calls, ["allowAndName", "default"]);
   }
 });
 
@@ -400,6 +446,7 @@ test("a change in A blocks the next operation on B, even after a catch", async (
   for (const [ownership, error, output] of [
     ["agentDelegatedToUser", control, takeover],
     ["user", inactive, ended],
+    [null, inactive, ended],
   ]) {
     let reads = 0;
     const selected = [];
@@ -408,7 +455,8 @@ test("a change in A blocks the next operation on B, even after a catch", async (
       useTaskSpace: (id) => selected.push(id),
       listTaskSpaces() {
         reads++;
-        return { taskSpaces: [a, { id: 1, ownership: "agent" }] };
+        const b = { id: 1, ownership: "agent" };
+        return { taskSpaces: a.ownership === null ? [b] : [a, b] };
       },
     };
     start(nonce);
@@ -475,35 +523,49 @@ test("manual sessions and tasks finished by the script need no cross-space check
   }
 });
 
-test("an external end can be detected by listing or during final refresh", async () => {
-  const finished = { state: "finished", pages: null };
-  for (const listing of [false, true]) {
-    start(nonce);
-    touchRoundSpace(0, "A", async () => finished, "agent");
-    log.log("private");
-    if (listing) {
-      globalThis.ego = {
-        listTaskSpaces: () => ({ taskSpaces: [{ id: 0, ownership: "user" }] }),
-      };
-      await listTaskSpaces();
-      await assert.rejects(listTaskSpaces(), inactive);
+test("an external end or closure is detected by listing or final refresh", async () => {
+  for (const state of ["finished", "closed"]) {
+    for (const listing of [false, true]) {
+      start(nonce);
+      touchRoundSpace(0, "A", async () => ({ state, pages: null }), "agent");
+      log.log("private");
+      if (listing) {
+        globalThis.ego = {
+          listTaskSpaces: () => ({
+            taskSpaces:
+              state === "closed" ? [] : [{ id: 0, ownership: "user" }],
+          }),
+        };
+        await listTaskSpaces();
+        await assert.rejects(listTaskSpaces(), inactive);
+      }
+      await end({ id, thrown: false });
+      assert.deepEqual([stdout, stderr], [ended, ""]);
     }
-    await end({ id, thrown: false });
-    assert.deepEqual([stdout, stderr], [ended, ""]);
   }
 });
 
 test("own finish, unrelated spaces, unknown status and manual sessions are not external stops", async () => {
   const finished = { state: "finished", pages: null };
-  for (const scenario of ["finish", "unknown", "user", "manual"]) {
+  for (const scenario of ["finish", "close", "unknown", "user", "manual"]) {
     start(scenario === "manual" ? undefined : nonce);
     const refresh = async () =>
       scenario === "unknown" ? { state: "unknown", pages: null } : finished;
     touchRoundSpace(0, "A", refresh, scenario === "user" ? "user" : "agent");
     if (scenario === "finish") recordRoundSpaceStatus(0, finished);
+    if (scenario === "close")
+      recordRoundSpaceStatus(0, { state: "closed", pages: [] });
     globalThis.ego = {
       listTaskSpaces: () => ({
-        taskSpaces: [{ id: scenario === "unknown" ? 1 : 0, ownership: "user" }],
+        taskSpaces:
+          scenario === "close"
+            ? []
+            : [
+                {
+                  id: scenario === "unknown" ? undefined : 0,
+                  ownership: "user",
+                },
+              ],
       }),
     };
     await listTaskSpaces();

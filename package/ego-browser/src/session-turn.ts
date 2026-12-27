@@ -89,9 +89,11 @@ function expireTurn(turn: SessionTurn) {
   );
 }
 
+class RoundEnded extends Error {}
+
 export function closeTurn(turn: SessionTurn): void {
   if (turn.mcpRequestId && !turn.signal.aborted)
-    turn.abort(new Error("This round has ended."));
+    turn.abort(new RoundEnded("This round has ended."));
 }
 
 export function scriptSettled(turn: SessionTurn): SessionTurn {
@@ -118,6 +120,14 @@ export function restoreAfterTimeout<T>(restore: () => T): T {
   return turn?.deadline && turn.signal.reason?.error_code === "EGO_TURN_TIMEOUT"
     ? sessionTurn.exit(restore)
     : restore();
+}
+
+// The last download waiter can unwind after script-end. Only its SDK
+// cleanup may restore the shared setting, never an interrupted user task.
+export function restoreDownloadSettings<T>(restore: () => T): T {
+  return sessionTurn.getStore()?.signal.reason instanceof RoundEnded
+    ? sessionTurn.exit(restore)
+    : restoreAfterTimeout(restore);
 }
 
 const TASK_ENDED_MESSAGE =

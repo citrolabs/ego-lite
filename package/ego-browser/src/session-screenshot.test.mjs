@@ -66,7 +66,7 @@ test("frame completed captures in call order before raw output, even on throw", 
     stdout,
     `EGO1 ${nonce} [{"type":"image","spaceId":3,"page":"p1"},{"type":"image","spaceId":4,"page":"p1"}]\nfirst\nsecond\nraw\nlog\n`,
   );
-  assert.equal(stderr, "raw error\n");
+  assert.equal(stderr, `raw error\n\nEGO_PID ${nonce} ${process.pid}\n`);
 });
 
 test("handoff seals both raw streams and unfinished captures", async () => {

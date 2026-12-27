@@ -144,6 +144,7 @@ import {
 import { checkTurn, isMcpTurn, sessionTurn } from "./session-turn.js";
 import {
   addRoundStatusPage,
+  confirmsClosure,
   forgetRoundSpaceStatus,
   recordRoundSpaceStatus,
   rememberRoundTask,
@@ -1018,7 +1019,8 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     const spaces = result?.taskSpaces;
     if (!Array.isArray(spaces)) return undefined;
     const space = spaces.find((item) => item?.id === spaceId);
-    return space ? (space.ownership ?? undefined) : null;
+    if (space) return space.ownership ?? undefined;
+    return !isMcpTurn() || confirmsClosure(spaces, spaceId) ? null : undefined;
   },
   async handOffTaskSpace(spaceId) {
     const ego = browserEgo();

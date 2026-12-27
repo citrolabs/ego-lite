@@ -10,7 +10,7 @@ import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { runtimeStateDir } from "../env.js";
 import { onAmbientCleanup, runWithoutAbortSignal } from "../plugin-hooks.js";
-import { restoreAfterTimeout } from "../session-turn.js";
+import { restoreDownloadSettings } from "../session-turn.js";
 
 type DownloadServices = {
   cdp(
@@ -117,7 +117,7 @@ export function preparePageDownload(
   // housekeeping for every task space, and its bookkeeping is cleared here,
   // so a rejected reset could not be retried later.
   const restoreBehavior = () =>
-    restoreAfterTimeout(() => runWithoutAbortSignal(restoreBehaviorNow));
+    restoreDownloadSettings(() => runWithoutAbortSignal(restoreBehaviorNow));
   const restoreBehaviorNow = async () => {
     const sessions = [...configuredSessions];
     configuredSessions.clear();

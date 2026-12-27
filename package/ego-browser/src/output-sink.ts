@@ -413,6 +413,7 @@ export function installLifecycleFlush(
     write: (_chunk, _encoding, done) => done(),
   });
   const mute = discard.write.bind(discard);
+  let reportedRuntime = false;
 
   lifecycle.on("ego:script-start", ({ id }) => {
     const previous = currentScript;
@@ -441,6 +442,17 @@ export function installLifecycleFlush(
         });
       } finally {
         flushSink(sessionOut, thrown, sessionErr);
+        // Until the CLI can close an existing session without launching ego,
+        // identify its Node process once for the MCP's best-effort cleanup.
+        if (
+          !reportedRuntime &&
+          turn.mcpRequestId &&
+          currentScript?.turn === turn &&
+          host.__egoNodeOutputCapture
+        ) {
+          sessionErr.write(`\nEGO_PID ${turn.mcpRequestId} ${process.pid}\n`);
+          reportedRuntime = true;
+        }
         // The native host may still append an uncaught exception.
         if (turn.signal.aborted && currentScript?.turn === turn)
           errorStream.write = mute;

@@ -95,11 +95,9 @@ export const {
  * @returns {Promise<Array<{taskId:string,id:number,name:string,createdBy?:string,ownership?:string,profileId?:string,profileName?:string,recentTabTitles?:string[]}>>}
  */
 export async function listTaskSpaces() {
-  const spaces = (await readTaskSpaces())
-    .map(normalizeTaskSpace)
-    .filter(Boolean);
+  const spaces = await readTaskSpaces();
   observeRoundOwnership(spaces);
-  return spaces;
+  return spaces.map(normalizeTaskSpace).filter(Boolean);
 }
 
 /**

@@ -123,6 +123,11 @@ export function hasOtherRoundTask(spaceId?: number): boolean {
   return false;
 }
 
+// Only a complete listing can confirm that a previously used window closed.
+export function confirmsClosure(spaces: { id: number }[], id: number) {
+  return spaces.every((s) => Number.isSafeInteger(s?.id) && s.id !== id);
+}
+
 // A listing may reveal a takeover before the next action. Merely seeing an
 // unrelated user-controlled space, or our own handoff, must not stop work.
 export function observeRoundOwnership(
@@ -131,7 +136,15 @@ export function observeRoundOwnership(
 ) {
   const turn = sessionTurn.getStore();
   if (!turn || turn.signal.aborted) return;
-  for (const { id, ownership } of spaces) {
+  for (const [id, state] of turn.observedTasks ?? []) {
+    if (state === "used" && confirmsClosure(spaces, id)) {
+      stopIfTaskEnded(id, turn);
+      return;
+    }
+  }
+  for (const space of spaces) {
+    if (space?.id == null) continue;
+    const { id, ownership } = space;
     if (
       selectedSpace !== undefined &&
       (id === selectedSpace || turn.observedTasks?.get(id) !== "used")
@@ -241,7 +254,8 @@ export async function refreshRoundStatus(
       // Voluntary handOff() already recorded its terminal status and is
       // excluded from pending. Only a newly observed takeover stops the turn.
       if (status?.state === "user_control") stopTurn(spaceId);
-      if (status?.state === "finished") stopIfTaskEnded(spaceId);
+      if (status?.state === "finished" || status?.state === "closed")
+        stopIfTaskEnded(spaceId);
       if (sessionTurn.getStore()?.signal.aborted) return;
     }
     if (!status) {
