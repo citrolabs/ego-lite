@@ -31,6 +31,15 @@ import {
   touchRoundSpace,
 } from "../dist/src/round-status.js";
 
+const dir = mkdtempSync(join(tmpdir(), "ego-turn-"));
+const previous = process.env.EGO_BROWSER_STATE_DIR;
+process.env.EGO_BROWSER_STATE_DIR = dir;
+test.after(() => {
+  if (previous === undefined) delete process.env.EGO_BROWSER_STATE_DIR;
+  else process.env.EGO_BROWSER_STATE_DIR = previous;
+  rmSync(dir, { recursive: true, force: true });
+});
+
 const host = new EventEmitter();
 let stdout = "";
 let stderr = "";
@@ -188,15 +197,7 @@ test("only a soft timeout can unwind the SDK's own chooser interception", async 
   }
 });
 
-test("only SDK download cleanup may restore settings after script settlement", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "ego-turn-download-"));
-  const previous = process.env.EGO_BROWSER_STATE_DIR;
-  process.env.EGO_BROWSER_STATE_DIR = dir;
-  t.after(() => {
-    if (previous === undefined) delete process.env.EGO_BROWSER_STATE_DIR;
-    else process.env.EGO_BROWSER_STATE_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
-  });
+test("only SDK download cleanup may restore settings after script settlement", async () => {
   for (const thrown of [false, true]) {
     const calls = [];
     globalThis.ego = {
@@ -542,6 +543,30 @@ test("an external end or closure is detected by listing or final refresh", async
       await end({ id, thrown: false });
       assert.deepEqual([stdout, stderr], [ended, ""]);
     }
+  }
+});
+
+test("rolling back a new space preserves the initialization error and output", async (t) => {
+  for (const thrown of [true, false]) {
+    const close = t.mock.fn();
+    globalThis.ego = {
+      listTaskSpaces: () => ({ taskSpaces: [] }),
+      createTaskSpace: (name) => ({ id: 7, name }),
+      useTaskSpace() {},
+      listTabs: () => ({ tabs: [{ targetId: "a" }, { targetId: "b" }] }),
+      closeTaskSpace: close,
+    };
+    start(nonce);
+    log.log("kept");
+    await assert.rejects(
+      createTaskSpace("A"),
+      /expected one default tab, found 2/,
+    );
+    assert.equal(close.mock.callCount(), 1);
+    if (!thrown) await listTaskSpaces();
+    await end({ id, thrown });
+    assert.match(stdout, /kept\n/);
+    assert.equal(stderr, "");
   }
 });
 

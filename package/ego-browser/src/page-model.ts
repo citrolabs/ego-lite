@@ -1624,6 +1624,8 @@ class TaskSpace {
   async [rollbackCreatedTaskSpaceToken](): Promise<void> {
     await this.#services.gate.withSpace(this.spaceId, async () => {
       await this.#services.closeTaskSpace();
+      if (isMcpTurn())
+        recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
       await this.#discardTerminalState();
     });
   }
