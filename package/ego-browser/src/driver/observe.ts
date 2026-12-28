@@ -188,7 +188,7 @@ async function capturePng(
   const raw = scale === "css" ? false : (options.raw ?? false);
   const params: any = {
     format: "png",
-    captureBeyondViewport: full,
+    captureBeyondViewport: full || options.clip !== undefined,
   };
   if (raw) {
     if (options.clip) {
