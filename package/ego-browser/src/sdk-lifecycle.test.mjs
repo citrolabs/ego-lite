@@ -88,6 +88,36 @@ test("a session delivers each script's output before the next script starts", ()
   );
 });
 
+test("saved native bindings stay blocked until a fresh turn calls them", () => {
+  const script = `
+    globalThis.ego = {
+      listTaskSpaces: () => ({ taskSpaces: [] }),
+      listProfiles: async () => ({ error: "manual_takeover", error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" }),
+    };
+    await import("./index.js");
+    const end = process.listeners("ego:script-end")[0];
+    process.emit("ego:script-start", { id: 1 });
+    const saved = ego.listTaskSpaces.bind(ego);
+    console.log("private");
+    try { await profiles(); } catch {}
+    let blocked = false;
+    try { saved(); } catch { blocked = true; }
+    await end({ id: 1, thrown: true });
+    process.stderr.write("private stack");
+    process.emit("ego:script-start", { id: 2 });
+    console.log(blocked, saved().taskSpaces.length);
+    await end({ id: 2, thrown: false });
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "--eval", script],
+    { cwd: new URL("../dist/src/", import.meta.url), encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "true 0\n");
+  assert.equal(result.stderr, "[ego-browser:stopped] USER_CONTROL\n");
+});
+
 test("disposeEgoSdk releases native callbacks and rejects pending CDP work", () => {
   const sdkUrl = new URL("../dist/src/index.js", import.meta.url).href;
   const runtimeUrl = new URL("../dist/src/browser-runtime.js", import.meta.url)

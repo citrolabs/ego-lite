@@ -16,6 +16,7 @@
  */
 
 import { markHardStop } from "./output-sink.js";
+import { checkTurn, stopTurn } from "./session-turn.js";
 import { throwIfAmbientAborted } from "./plugin-hooks.js";
 
 /** Stable error codes emitted by the native ego bindings. */
@@ -195,6 +196,7 @@ export function isEgoUserControlError(err: unknown): boolean {
 export async function probeAgentControl(
   invokeSnapshot: () => unknown | Promise<unknown>,
 ): Promise<boolean> {
+  checkTurn();
   let result: unknown;
   try {
     result = await invokeSnapshot();
@@ -244,6 +246,7 @@ export function buildEgoError(
   inactiveTarget?: number | "ambiguous",
 ): Error & { error_code?: string } {
   const { code, message: resolved } = resolveEgoError(err);
+  if (code === "EGO_TASK_SPACE_USER_IN_CONTROL") stopTurn();
   const message =
     code === "EGO_TASK_SPACE_INACTIVE" && inactiveTarget !== undefined
       ? inactiveSpaceGuidance(inactiveTarget)
@@ -273,6 +276,7 @@ export async function invokeEgo<T>(
   invoke: () => T | Promise<T>,
 ): Promise<T> {
   throwIfAmbientAborted();
+  checkTurn();
   let result: T;
   try {
     result = await invoke();
