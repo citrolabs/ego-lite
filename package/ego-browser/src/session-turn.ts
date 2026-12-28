@@ -26,6 +26,7 @@ export function isMcpTurn(): boolean {
 export function installMcpRequestAdapter(): () => SessionTurn {
   const host = globalThis as {
     __egoEvaluateProgram?: (file: string, source: string) => unknown;
+    EGO_DEVICE_DIR?: string;
   };
   const evaluate = host.__egoEvaluateProgram;
   let request: RegExpExecArray | undefined;
@@ -53,12 +54,26 @@ export function installMcpRequestAdapter(): () => SessionTurn {
       }
     });
     host.__egoEvaluateProgram = (file, source) => {
-      const header = /^#!ego-js-repl-v1 ([0-9a-f]{32})(?: (\d{1,6}))?\n/.exec(
-        source,
-      );
+      const header =
+        /^#!ego-js-repl-v1 ([0-9a-f]{32})(?: (\d{1,6}))?(?: (\{[^\n]*\}))?\n/.exec(
+          source,
+        );
       if (!header) return evaluate(file, source);
       request = header;
       try {
+        if (header[3]) {
+          try {
+            const meta = JSON.parse(header[3]) as { deviceDir?: unknown };
+            if (
+              typeof meta?.deviceDir === "string" &&
+              meta.deviceDir.length > 0
+            ) {
+              host.EGO_DEVICE_DIR = meta.deviceDir;
+            }
+          } catch {
+            // Ignore malformed optional metadata rather than aborting evaluation.
+          }
+        }
         return evaluate(file, source.slice(header[0].length));
       } finally {
         request = undefined;

@@ -820,3 +820,130 @@ test("a listing only stops work for a space used in this turn", async () => {
   await end({ id, thrown: false });
   assert.deepEqual([stdout, stderr], ["", marker]);
 });
+
+test("MCP request header injects EGO_DEVICE_DIR and preserves legacy header compatibility", async () => {
+  const previousDeviceDir = globalThis.EGO_DEVICE_DIR;
+  const previousOutputDir = globalThis.EGO_BROWSER_OUTPUT_DIR;
+  delete globalThis.EGO_DEVICE_DIR;
+  delete globalThis.EGO_BROWSER_OUTPUT_DIR;
+  try {
+    const code = "var path = EGO_DEVICE_DIR;\n";
+    assert.equal(
+      globalThis.__egoEvaluateProgram(
+        "turn.js",
+        `#!ego-js-repl-v1 ${nonce} 30000 {"deviceDir":"/var/ego/files"}\n${code}`,
+      ),
+      code,
+    );
+    assert.equal(globalThis.EGO_DEVICE_DIR, "/var/ego/files");
+    assert.equal(globalThis.EGO_BROWSER_OUTPUT_DIR, undefined);
+    assert.equal(sessionTurn.getStore().mcpRequestId, nonce);
+    assert.notEqual(sessionTurn.getStore().deadline, undefined);
+    await end({ id, thrown: false });
+
+    assert.equal(
+      globalThis.__egoEvaluateProgram(
+        "turn.js",
+        `#!ego-js-repl-v1 ${nonce} {"deviceDir":"/var/ego/my {files}"}\n${code}`,
+      ),
+      code,
+    );
+    assert.equal(globalThis.EGO_DEVICE_DIR, "/var/ego/my {files}");
+    assert.equal(globalThis.EGO_BROWSER_OUTPUT_DIR, undefined);
+    assert.equal(sessionTurn.getStore().mcpRequestId, nonce);
+    assert.equal(sessionTurn.getStore().deadline, undefined);
+    await end({ id, thrown: false });
+
+    delete globalThis.EGO_DEVICE_DIR;
+    for (const meta of [
+      '{"deviceDir":""}',
+      '{"deviceDir":123}',
+      "{not-json}",
+    ]) {
+      assert.equal(
+        globalThis.__egoEvaluateProgram(
+          "turn.js",
+          `#!ego-js-repl-v1 ${nonce} 5000 ${meta}\n${code}`,
+        ),
+        code,
+      );
+      assert.equal(globalThis.EGO_DEVICE_DIR, undefined);
+      assert.equal(globalThis.EGO_BROWSER_OUTPUT_DIR, undefined);
+      assert.equal(sessionTurn.getStore().mcpRequestId, nonce);
+      await end({ id, thrown: false });
+    }
+
+    for (const header of [
+      `#!ego-js-repl-v1 ${nonce}\n`,
+      `#!ego-js-repl-v1 ${nonce} 5000\n`,
+    ]) {
+      assert.equal(
+        globalThis.__egoEvaluateProgram("turn.js", header + code),
+        code,
+      );
+      assert.equal(globalThis.EGO_DEVICE_DIR, undefined);
+      assert.equal(sessionTurn.getStore().mcpRequestId, nonce);
+      await end({ id, thrown: false });
+    }
+  } finally {
+    if (previousDeviceDir === undefined) delete globalThis.EGO_DEVICE_DIR;
+    else globalThis.EGO_DEVICE_DIR = previousDeviceDir;
+    if (previousOutputDir === undefined)
+      delete globalThis.EGO_BROWSER_OUTPUT_DIR;
+    else globalThis.EGO_BROWSER_OUTPUT_DIR = previousOutputDir;
+  }
+});
+
+test("MCP request header strips line 1 before VM evaluation so line 1 errors keep zero line-number shift", () => {
+  const sdk = new URL("../dist/src/index.js", import.meta.url).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import vm from "node:vm";
+
+    let id = 0;
+    globalThis.__egoEvaluateProgram = (file, source) => {
+      process.emit("ego:script-start", { id: ++id });
+      return vm.runInThisContext(source, { filename: file });
+    };
+    await import(${JSON.stringify(sdk)});
+
+    const deviceDir = "/tmp/ego-managed/files";
+    const header = \`#!ego-js-repl-v1 ${nonce} 30000 \${JSON.stringify({ deviceDir })}\\n\`;
+    assert.throws(
+      () =>
+        __egoEvaluateProgram(
+          "user-turn.js",
+          header + 'throw new Error("line1:" + EGO_DEVICE_DIR);\\n',
+        ),
+      (error) => {
+        assert.equal(error.message, "line1:" + deviceDir);
+        assert.match(error.stack, /user-turn\\.js:1:/);
+        assert.doesNotMatch(error.stack, /user-turn\\.js:2:/);
+        return true;
+      },
+    );
+    assert.equal(globalThis.EGO_DEVICE_DIR, deviceDir);
+    assert.equal(globalThis.EGO_BROWSER_OUTPUT_DIR, undefined);
+
+    assert.throws(
+      () =>
+        __egoEvaluateProgram(
+          "legacy-turn.js",
+          "#!ego-js-repl-v1 ${nonce} 5000\\nthrow new Error(\\"legacy-line1\\");\\n",
+        ),
+      (error) => {
+        assert.equal(error.message, "legacy-line1");
+        assert.match(error.stack, /legacy-turn\\.js:1:/);
+        return true;
+      },
+    );
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    {
+      encoding: "utf8",
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+});
