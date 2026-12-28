@@ -4,6 +4,7 @@ import test from "node:test";
 
 import {
   bufferOutput,
+  endTurnAfterHandoff,
   installLifecycleFlush,
   reserveScreenshot,
 } from "../dist/src/output-sink.js";
@@ -37,6 +38,7 @@ installLifecycleFlush({ write: (s) => (stdout += s) }, lifecycle, {
 });
 const end = (thrown = false) =>
   lifecycle.listeners("ego:script-end")[0]({ id, thrown });
+const done = (nonce) => `EGO_DONE ${nonce} ${process.pid}\n`;
 function start(nonce) {
   const source = '"use strict";\nvar x = await page.screenshot()';
   const header = nonce ? `#!ego-js-repl-v1 ${nonce}\n` : "";
@@ -65,7 +67,37 @@ test("frame completed captures in call order before raw output, even on throw", 
     stdout,
     `EGO1 ${nonce} [{"type":"image","spaceId":3,"page":"p1"},{"type":"image","spaceId":4,"page":"p1"}]\nfirst\nsecond\nraw\nlog\n`,
   );
-  assert.equal(stderr, "raw error\n");
+  assert.equal(stderr, done(nonce) + "raw error\n");
+});
+
+test("only script-end acknowledges a turn, before even large raw diagnostics", async () => {
+  const nonce = "f".repeat(32);
+  start(nonce);
+  const warning = "w".repeat(2 * 1024 * 1024);
+  stderr = warning;
+  await end();
+  assert.equal(stderr, done(nonce) + warning);
+  start("e".repeat(32));
+  lifecycle.emit("exit", 0);
+  assert.equal(stderr, "");
+});
+
+test("handoff seals both raw streams and unfinished captures", async () => {
+  const nonce = "b".repeat(32);
+  start(nonce);
+  const pending = reserveScreenshot(1, "p1");
+  stdout = "before\n";
+  stderr = "warning\n";
+  assert.throws(() => endTurnAfterHandoff(1), { error_code: "EGO_HANDOFF" });
+  stdout += "after";
+  stderr += "after";
+  pending("too late");
+  await end();
+  assert.equal(
+    stdout,
+    `EGO1 ${nonce} [{"type":"handoff","spaceId":1,"browserPid":${process.ppid}}]\nbefore\n`,
+  );
+  assert.equal(stderr, done(nonce) + "warning\n");
 });
 
 test("late captures and the MCP marker never leak into another turn", async () => {
@@ -75,6 +107,7 @@ test("late captures and the MCP marker never leak into another turn", async () =
   const detached = gate.promise.then(() => reserveScreenshot(1, "p2")("late"));
   await end();
   assert.equal(stdout, "");
+  assert.equal(stderr, done("b".repeat(32)));
   start("c".repeat(32));
   late("late");
   gate.resolve();
@@ -82,9 +115,11 @@ test("late captures and the MCP marker never leak into another turn", async () =
   bufferOutput("next\n");
   await end();
   assert.equal(stdout, "next\n");
+  assert.equal(stderr, done("c".repeat(32)));
   start();
   await end();
   assert.equal(stdout, "");
+  assert.equal(stderr, "");
 });
 
 test("takeover discards screenshots but voluntary handoff keeps them", async () => {
@@ -99,7 +134,10 @@ test("takeover discards screenshots but voluntary handoff keeps them", async () 
     else
       assert.deepEqual(
         [stdout, stderr],
-        ["", "[ego-browser:stopped] USER_CONTROL\n"],
+        [
+          `EGO1 ${"d".repeat(32)} [{"type":"user_control","spaceId":1,"browserPid":${process.ppid}}]\n`,
+          done("d".repeat(32)),
+        ],
       );
   }
 });

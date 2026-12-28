@@ -2,8 +2,11 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parse } from "acorn";
 
+import { HELP_TOPICS } from "./help-topics.js";
+
 import {
   PUBLIC_API_SCHEMA,
+  displayName,
   publicApiEntry,
   type PublicApiEntry,
 } from "./public-api-schema.js";
@@ -29,17 +32,108 @@ export type HelperDoc = {
 
 let cache: Map<string, HelperDoc> | null = null;
 
+const fileMethods = new Set([
+  "Page.setInputFiles",
+  "Page.waitForFileChooser",
+  "Page.waitForEvent",
+  "Page.screenshot",
+  "Page.fetch",
+]);
+
+function methodHelp(entry: PublicApiEntry): string {
+  const options = Object.entries(entry.options ?? {}).map(([key, opt]) => {
+    const type = opt.values?.join(" | ") ?? opt.kind;
+    return `  ${key} (${type})  ${opt.description}`;
+  });
+  return [
+    entry.signature,
+    entry.summary,
+    ...options,
+    `Returns ${entry.returns}`,
+    entry.example,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function index(entries: PublicApiEntry[]): string {
+  const groups = Map.groupBy(entries, ({ name }) =>
+    name.includes(".")
+      ? displayName(name.slice(0, name.lastIndexOf(".")))
+      : "Functions",
+  );
+  return Array.from(groups, ([title, items]) =>
+    [title, ...items.map((e) => e.signature)].join("\n"),
+  ).join("\n\n");
+}
+
+// Resolve entries in the calling turn so CLI and MCP overrides never leak across calls.
+export function mcpHelp(names: string[]): string {
+  const entries = PUBLIC_API_SCHEMA.map(({ name }) => publicApiEntry(name)!);
+  const visible = entries.filter((entry) => !entry.deprecated);
+  if (!names.length)
+    return [
+      'Use help("page") or help("file") for an index, help("page.click", "download.saveAs") for details.',
+      `Topics: ${Object.keys(HELP_TOPICS).join(", ")}`,
+      index(visible),
+    ].join("\n\n");
+
+  const queries = new Set(
+    names.map((name) =>
+      typeof name === "string" ? displayName(name.trim()) : "",
+    ),
+  );
+  // A detailed lookup takes precedence over the same signature in any index.
+  const covered = new Set(queries);
+  const sections: string[] = [];
+  for (const key of queries) {
+    const entry = entries.find(({ name }) => displayName(name) === key);
+    if (entry) {
+      sections.push(methodHelp(entry));
+      continue;
+    }
+    if (Object.hasOwn(HELP_TOPICS, key)) {
+      sections.push(HELP_TOPICS[key]);
+      continue;
+    }
+    if (key === "file") {
+      sections.push(
+        'Use absolute paths on the browser device. See help("upload", "download"). Saving a screenshot, download or response overwrites the target. Print the path after success if needed. For transfers use search({ query: "files" }).',
+      );
+    }
+    const members = visible.filter(({ name }) =>
+      key === "file"
+        ? fileMethods.has(name) ||
+          name.startsWith("Download.") ||
+          name.startsWith("FileChooser.")
+        : displayName(name).startsWith(key + "."),
+    );
+    if (!members.length) {
+      sections.push(
+        `Unknown help topic ${JSON.stringify(key.slice(0, 80))}. Call help() for the index.`,
+      );
+      continue;
+    }
+    const remaining = members.filter(
+      ({ name }) => !covered.has(displayName(name)),
+    );
+    for (const { name } of remaining) covered.add(displayName(name));
+    if (remaining.length) sections.push(index(remaining));
+  }
+  return sections.join("\n\n");
+}
+
 export function help(
   helpers: Record<string, unknown>,
   ...names: string[]
 ): HelperDoc | HelperDoc[] | string {
-  const docs = getDocsMap();
   if (names.length === 0) {
     return PUBLIC_API_SCHEMA.map(({ name }) => publicApiEntry(name)!)
       .filter((entry) => !entry.deprecated)
       .map(publicEntryToHelpDoc);
   }
   if (names[0] === "legacy") {
+    const docs = getDocsMap();
     if (names.length === 1) {
       return [...docs.values()].filter(
         (doc) => doc.name in helpers && !publicApiEntry(doc.name),

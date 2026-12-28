@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -289,7 +289,7 @@ test("captureScreenshot creates missing parent directories", async () => {
   }
 });
 
-test("MCP screenshots stay in memory unless saved to a new path", async () => {
+test("MCP screenshots stay in memory or overwrite the specified file", async () => {
   const root = await mkdtemp(join(tmpdir(), "ego-browser-mcp-shot-"));
   const previous = globalThis.EGO_BROWSER_OUTPUT_DIR;
   globalThis.EGO_BROWSER_OUTPUT_DIR = root;
@@ -301,14 +301,16 @@ test("MCP screenshots stay in memory unless saved to a new path", async () => {
       assert.deepEqual(await readdir(root), []);
 
       const path = join(root, "page.png");
+      await writeFile(path, "previous contents");
       const images = [];
       assert.equal(await capture(path, (data) => images.push(data)), path);
-      assert.deepEqual(images, [(await readFile(path)).toString("base64")]);
+      const saved = await readFile(path);
+      assert.deepEqual(saved, Buffer.from("png"));
+      assert.deepEqual(images, [saved.toString("base64")]);
       assert.equal(
         sent.filter(({ method }) => method === "Page.captureScreenshot").length,
         2,
       );
-      await assert.rejects(capture(path), { code: "EEXIST" });
       assert.equal(await captureScreenshot(path), path);
     });
   } finally {

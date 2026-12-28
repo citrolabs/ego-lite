@@ -154,7 +154,7 @@ export function installEgoSdk(
   }
   if (target.ego && typeof target.ego === "object") {
     void emitUpdateNotice(target.ego, (line) => {
-      if (usingDefaultCliLog) bufferOutput(`${line}\n`);
+      if (usingDefaultCliLog) bufferOutput(`${line}\n`, "cli");
       else cliLogFn(line);
     });
     target.ego.helpers = installed;
