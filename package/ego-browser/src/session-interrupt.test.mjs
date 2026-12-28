@@ -947,3 +947,132 @@ test("MCP request header strips line 1 before VM evaluation so line 1 errors kee
   );
   assert.equal(result.status, 0, result.stderr);
 });
+
+test("persistent session allows top-level var bindings to override getter-only globals without shifting line numbers", () => {
+  const sdk = new URL("../dist/src/index.js", import.meta.url).href;
+  const sha256Abc =
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  const script = `
+    import assert from "node:assert/strict";
+    import vm from "node:vm";
+
+    let id = 0;
+    globalThis.__egoEvaluateProgram = (file, source) => {
+      process.emit("ego:script-start", { id: ++id });
+      return vm.runInThisContext(source, { filename: file });
+    };
+    await import(${JSON.stringify(sdk)});
+
+    const header = "#!ego-js-repl-v1 ${nonce}\\n";
+    const runTurn = (file, code) =>
+      __egoEvaluateProgram(file, header + code);
+
+    assert.equal(
+      runTurn("turn1.js", 'typeof crypto.subtle?.digest'),
+      "function",
+    );
+    assert.equal(
+      runTurn("turn2.js", 'var crypto; typeof crypto.subtle?.digest'),
+      "function",
+    );
+    assert.equal(
+      runTurn("turn3.js", 'typeof navigator.userAgent'),
+      "string",
+    );
+    assert.throws(
+      () => runTurn("turn4.js", "document.body"),
+      (error) => {
+        assert.equal(error.name, "ReferenceError");
+        assert.match(error.message, /page\\.evaluate\\(\\)/);
+        return true;
+      },
+    );
+
+    assert.equal(
+      runTurn(
+        "turn5.js",
+        'var crypto = require("crypto"); crypto.createHash("sha256").update("abc").digest("hex");',
+      ),
+      ${JSON.stringify(sha256Abc)},
+    );
+    assert.equal(
+      runTurn("turn6.js", 'typeof crypto.createHash'),
+      "function",
+    );
+    assert.equal(
+      runTurn("turn7.js", 'var crypto = undefined; crypto === undefined'),
+      true,
+    );
+    assert.equal(
+      runTurn("turn8.js", 'var navigator = { custom: true }; navigator.custom'),
+      true,
+    );
+    assert.equal(
+      runTurn("turn9.js", 'navigator.custom'),
+      true,
+    );
+
+    assert.throws(
+      () =>
+        runTurn(
+          "crypto-line1.js",
+          'throw new Error("line1:" + typeof crypto);\\n',
+        ),
+      (error) => {
+        assert.equal(error.message, "line1:undefined");
+        assert.match(error.stack, /crypto-line1\\.js:1:/);
+        assert.doesNotMatch(error.stack, /crypto-line1\\.js:2:/);
+        return true;
+      },
+    );
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    {
+      encoding: "utf8",
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("plain persistent session without MCP header also allows top-level var override of getter-only globals", () => {
+  const sdk = new URL("../dist/src/index.js", import.meta.url).href;
+  const sha256Abc =
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  const script = `
+    import assert from "node:assert/strict";
+    import vm from "node:vm";
+
+    let id = 0;
+    globalThis.__egoEvaluateProgram = (file, source) => {
+      process.emit("ego:script-start", { id: ++id });
+      return vm.runInThisContext(source, { filename: file });
+    };
+    await import(${JSON.stringify(sdk)});
+
+    assert.equal(
+      __egoEvaluateProgram("plain1.js", 'typeof crypto.subtle?.digest'),
+      "function",
+    );
+    assert.equal(
+      __egoEvaluateProgram(
+        "plain2.js",
+        'var crypto = require("crypto"); crypto.createHash("sha256").update("abc").digest("hex");',
+      ),
+      ${JSON.stringify(sha256Abc)},
+    );
+    assert.equal(
+      __egoEvaluateProgram("plain3.js", 'typeof crypto.createHash'),
+      "function",
+    );
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    {
+      encoding: "utf8",
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+});
