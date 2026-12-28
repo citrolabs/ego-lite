@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { writeSync } from "node:fs";
+import { Writable } from "node:stream";
 
 import { formatCliLogValue } from "./format.js";
 import {
@@ -273,22 +274,39 @@ export function installLifecycleFlush(
 ): void {
   if (lifecycleHooked) return;
   lifecycleHooked = true;
+
+  // Temporary until ego lite's nodejs --session awaits the last expression
+  // without printing it. The host writes its echo after the end listeners
+  // settle or time out. Only the SDK flush needs stdout during that interval.
+  const write = stream.write;
+  const sessionOut = { write: write.bind(stream) };
+  const sessionErr = errorStream === stream ? sessionOut : errorStream;
+  const discard = new Writable({
+    decodeStrings: false,
+    write: (_chunk, _encoding, done) => done(),
+  });
+  const mute = discard.write.bind(discard);
+
   lifecycle.on("ego:script-start", ({ id }) => {
     // Preload already prepared the first round, including any update notice.
-    if (currentScript !== undefined) startRound();
+    if (currentScript !== undefined) {
+      stream.write = write;
+      startRound();
+    }
     currentScript = id;
     scriptOrigin.enterWith(id);
   });
   lifecycle.on("ego:script-end", ({ id, thrown }) =>
     scriptOrigin.run(id, async () => {
       if (!acceptsOutput()) return;
+      stream.write = mute;
       try {
         await finalizeRoundStatus({
           thrown,
           deadline: Date.now() + SESSION_FINALIZE_MS,
         });
       } finally {
-        flushSink(stream, thrown, errorStream);
+        flushSink(sessionOut, thrown, sessionErr);
       }
     }),
   );
