@@ -54,6 +54,7 @@ export function installMcpRequestAdapter(): () => SessionTurn {
       }
     });
     host.__egoEvaluateProgram = (file, source) => {
+      ensureWritableSessionGlobals(host);
       const header =
         /^#!ego-js-repl-v1 ([0-9a-f]{32})(?: (\d{1,6}))?(?: (\{[^\n]*\}))?\n/.exec(
           source,
@@ -93,6 +94,41 @@ export function installMcpRequestAdapter(): () => SessionTurn {
     }
     return turn;
   };
+}
+
+const writableSessionGlobals = new WeakSet<object>();
+
+// Node 20+ defines globals such as `crypto` and `navigator` as configurable
+// getter-only accessors. In sloppy-mode vm.runInThisContext(), top-level
+// `var crypto = require("crypto")` silently no-ops against a getter-only
+// global. Adding a setter keeps the original getter lazy until first write.
+function ensureWritableSessionGlobals(target: object): void {
+  if (writableSessionGlobals.has(target)) return;
+  writableSessionGlobals.add(target);
+  for (const key of Reflect.ownKeys(target)) {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (
+      !descriptor?.configurable ||
+      typeof descriptor.get !== "function" ||
+      descriptor.set !== undefined
+    ) {
+      continue;
+    }
+    const originalGet = descriptor.get;
+    let hasOverride = false;
+    let overrideValue: unknown;
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: descriptor.enumerable,
+      get() {
+        return hasOverride ? overrideValue : originalGet.call(target);
+      },
+      set(value: unknown) {
+        hasOverride = true;
+        overrideValue = value;
+      },
+    });
+  }
 }
 
 function expireTurn(turn: SessionTurn) {
