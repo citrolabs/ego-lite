@@ -5,6 +5,80 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+test("a session delivers each script's output before the next script starts", () => {
+  const script = `
+    import "./index.js";
+    import { markHardStop, registerRoundFinalizer } from "./output-sink.js";
+    import { touchRoundSpace } from "./round-status.js";
+
+    // Like ego-browser nodejs --session, await the end listeners before
+    // collecting the streams and reusing the same JavaScript environment.
+    let id = 0;
+    async function run(body, thrown = false) {
+      process.emit("ego:script-start", { id: ++id });
+      await body();
+      await Promise.all(process.listeners("ego:script-end").map(
+        (listener) => listener({ id, thrown }),
+      ));
+      process.stdout.write("|");
+      process.stderr.write("|");
+    }
+
+    let x, release, late;
+    const log = console.log;
+    await run(() => {
+      x = 41;
+      console.log(x);
+      console.warn("first");
+      touchRoundSpace(7, "demo", async () => ({ state: "ready", pages: [] }));
+    });
+    await run(() => console.log(++x));
+    await run(() => {
+      cliLog("partial");
+      registerRoundFinalizer(async () => ({ text: "skip on throw" }));
+    }, true);
+    await run(() => {
+      console.log("private");
+      markHardStop("paused");
+      console.error("private");
+    });
+    await run(() => {
+      console.info(x);
+      late = new Promise(resolve => { release = resolve }).then(() => {
+        log("late");
+        cliLog("late");
+        console.warn("late");
+        registerRoundFinalizer(async () => ({ text: "late hint" }));
+        markHardStop("late stop");
+      });
+    });
+    await run(async () => {
+      release();
+      await late;
+      log("current");
+    });
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "--eval", script],
+    { cwd: new URL("../dist/src/", import.meta.url), encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const stderr = result.stderr.split("|");
+  assert.deepEqual(
+    result.stdout.split("|").map((out, i) => [out, stderr[i]]),
+    [
+      ['41\n[7 "demo" ready]\n', "[warn] first\n"],
+      ["42\n", ""],
+      ["partial\n", ""],
+      ["", "paused\n"],
+      ["42\n", ""],
+      ["current\n", ""],
+      ["", ""], // No replay on exit.
+    ],
+  );
+});
+
 test("disposeEgoSdk releases native callbacks and rejects pending CDP work", () => {
   const sdkUrl = new URL("../dist/src/index.js", import.meta.url).href;
   const runtimeUrl = new URL("../dist/src/browser-runtime.js", import.meta.url)

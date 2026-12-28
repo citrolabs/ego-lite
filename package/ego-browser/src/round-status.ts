@@ -12,8 +12,8 @@ import type { UnhandledPageNotice } from "./page-discovery.js";
  * the other states list none (the user's tabs are not read). A `ready` space
  * where the agent has many Pages open for the task ends with a suggestion to
  * reuse or close them, and a `finished` space of the agent's that keeps its
- * Pages says to close them once the user is done. Like the rest of the round
- * output, this state is per process.
+ * Pages says to close them once the user is done. Only spaces touched by
+ * the current script appear, even when a session reuses Page handles.
  */
 
 export type RoundSpaceState =
@@ -70,6 +70,7 @@ const REUSE_HINT_PAGE_COUNT = 5;
 
 const touched = new Map<number, TouchedSpace>();
 const statuses = new Map<number, RoundSpaceStatus>();
+let activeRefresh: AbortController | undefined;
 /** A failed final check freezes the status and explains why it is unknown. */
 const refreshFailures = new Map<
   number,
@@ -146,6 +147,7 @@ export async function refreshRoundStatus(
     let status: RoundSpaceStatus | undefined;
     let checkFailed = false;
     if (remaining > 0) {
+      activeRefresh = controller;
       try {
         status = await withTimeout(
           space.refresh!(controller.signal),
@@ -154,6 +156,8 @@ export async function refreshRoundStatus(
       } catch {
         checkFailed = true;
       }
+      if (controller.signal.aborted) return;
+      activeRefresh = undefined;
     }
     if (!status) {
       controller.abort();
@@ -223,8 +227,10 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
   };
 }
 
-/** Clear round state. Real runs get a new process; tests can reuse one. */
+/** Clear the previous script's status and refresh callbacks. */
 export function resetRoundStatus(): void {
+  activeRefresh?.abort();
+  activeRefresh = undefined;
   touched.clear();
   statuses.clear();
   refreshFailures.clear();
