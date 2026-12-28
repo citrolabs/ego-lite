@@ -164,9 +164,23 @@ export async function captureScreenshotForSession(
   path?: string,
   options: CaptureScreenshotOptions = {},
   sessionId?: string,
+  mcp?: { emit?: (data: string) => void },
 ) {
   assertScreenshotScale(options.scale);
-  const outputPath = path ?? defaultScreenshotPath();
+  const outputPath = path ?? (mcp ? undefined : defaultScreenshotPath());
+  const data = await capturePng(options, sessionId);
+  mcp?.emit?.(data);
+  const png = Buffer.from(data, "base64");
+  if (outputPath === undefined) return png;
+  await mkdir(dirname(outputPath), { recursive: true });
+  await state.writeFile(outputPath, png, mcp ? { flag: "wx" } : undefined);
+  return outputPath;
+}
+
+async function capturePng(
+  options: CaptureScreenshotOptions,
+  sessionId?: string,
+): Promise<string> {
   const full = options.full ?? false;
   // CSS-pixel sizing is the default and the only declarative scale mode. Keep
   // the legacy raw flag as an internal compatibility escape hatch.
@@ -227,9 +241,7 @@ export async function captureScreenshotForSession(
     }
   }
   const result = await cdp("Page.captureScreenshot", params, sessionId);
-  await mkdir(dirname(outputPath), { recursive: true });
-  await state.writeFile(outputPath, Buffer.from(result.data, "base64"));
-  return outputPath;
+  return result.data;
 }
 
 function assertScreenshotScale(

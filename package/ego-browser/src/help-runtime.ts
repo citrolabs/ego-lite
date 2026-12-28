@@ -36,7 +36,7 @@ export function help(
   const docs = getDocsMap();
   if (names.length === 0) {
     return PUBLIC_API_SCHEMA.filter((entry) => !entry.deprecated).map(
-      publicEntryToHelpDoc,
+      ({ name }) => publicEntryToHelpDoc(publicApiEntry(name)!),
     );
   }
   if (names[0] === "legacy") {

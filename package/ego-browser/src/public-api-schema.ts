@@ -1,3 +1,5 @@
+import { isMcpTurn } from "./session-turn.js";
+
 export type PublicApiOptionKind =
   | "boolean"
   | "clip"
@@ -724,7 +726,23 @@ const entriesByName = new Map(
   PUBLIC_API_SCHEMA.map((entry) => [entry.name, entry]),
 );
 
+const mcpScreenshot: PublicApiEntry = {
+  name: "Page.screenshot",
+  signature:
+    "await page.screenshot({ path?, fullPage?, clip?, scale?, raw?, emit? })",
+  summary:
+    "Return a PNG Buffer or save the PNG to a new file and return its absolute path.",
+  options: {
+    ...entriesByName.get("Page.screenshot")!.options,
+    emit: option(
+      "boolean",
+      "Attach the image to this turn's result. Defaults to true.",
+    ),
+  },
+};
+
 export function publicApiEntry(name: string): PublicApiEntry | undefined {
+  if (name === mcpScreenshot.name && isMcpTurn()) return mcpScreenshot;
   return entriesByName.get(name);
 }
 
