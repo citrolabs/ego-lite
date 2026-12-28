@@ -2,7 +2,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 // Timers and promise continuations keep the turn that scheduled them. A saved
 // helper, in contrast, runs in the turn that calls it.
-export type SessionTurn = AbortController & { mcpRequestId?: string };
+export type SessionTurn = AbortController & {
+  mcpRequestId?: string;
+  observedTasks?: Set<number>;
+};
 export const sessionTurn = new AsyncLocalStorage<SessionTurn>();
 
 export function isMcpTurn(): boolean {

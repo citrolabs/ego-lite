@@ -16,7 +16,7 @@
  */
 
 import { markHardStop } from "./output-sink.js";
-import { checkTurn, stopTurn } from "./session-turn.js";
+import { checkTurn, isMcpTurn, sessionTurn, stopTurn } from "./session-turn.js";
 import { throwIfAmbientAborted } from "./plugin-hooks.js";
 
 /** Stable error codes emitted by the native ego bindings. */
@@ -41,7 +41,20 @@ export const EGO_ERROR_CODES = [
 
 export type EgoErrorCode = (typeof EGO_ERROR_CODES)[number];
 
+export function mcpTakeOverGuidance(id?: number): string {
+  return `Use takeOverTaskSpace(${id ?? "nameOrId"}) only if the user explicitly asks you to take over or continue here. Questions about progress or results don't count.`;
+}
+
 function inactiveSpaceGuidance(target?: number | "ambiguous"): string {
+  if (isMcpTurn()) {
+    if (
+      typeof target === "number" &&
+      !sessionTurn.getStore()?.observedTasks?.has(target)
+    ) {
+      return `This workspace belongs to the user. ${mcpTakeOverGuidance(target)} After Stop, wait for fresh authorization.`;
+    }
+    return "This task is no longer active. Do not retry. A new task requires fresh authorization.";
+  }
   return [
     "This task space is no longer assigned to the agent. The task ended through task.finish() or by the user.",
     "This is a hard stop. Do not retry, take ownership back on your own, or create another space to continue. takeOverTaskSpace() cannot resume an ended task.",
@@ -53,7 +66,7 @@ function inactiveSpaceGuidance(target?: number | "ambiguous"): string {
 }
 
 /**
- * Codes whose wording ego-browser owns. A listed code returns this static, id-less
+ * Codes whose wording ego-browser owns. A listed code returns an id-less
  * message instead of the native error message — reserved for the two business signals
  * an agent must react to, not just report. Every other code is absent here and defers
  * to the native error message (and any unknown future code does too), which is more
@@ -63,7 +76,9 @@ const EGO_ERROR_MESSAGES: Partial<Record<EgoErrorCode, string>> = {
   // The native code does not say who ended the task or moved control: the
   // agent's own task.finish() / task.handOff() produce the same codes as user
   // actions in the browser. Keep this wording neutral about the cause.
-  EGO_TASK_SPACE_INACTIVE: inactiveSpaceGuidance(),
+  get EGO_TASK_SPACE_INACTIVE() {
+    return inactiveSpaceGuidance();
+  },
   EGO_TASK_SPACE_USER_IN_CONTROL: [
     "Control of this task space is with the user, either through task.handOff() or a takeover in the browser, so browser commands are paused.",
     "This is a hard stop, not an obstacle to route around — do not retry and do not take control back on your own.",
@@ -86,33 +101,24 @@ const USER_CONTROL_REASON_MESSAGES = Object.freeze({
     "camera control and microphone access",
   ),
   midi: permissionPrompt("MIDI device access"),
-  bluetooth: userPromptGuidance(
-    "A browser device chooser for Bluetooth has appeared.",
-  ),
-  usb: userPromptGuidance("A browser device chooser for USB has appeared."),
-  serial: userPromptGuidance(
-    "A browser port chooser for serial access has appeared.",
-  ),
-  hid: userPromptGuidance("A browser device chooser for HID has appeared."),
+  bluetooth: "A browser device chooser for Bluetooth has appeared.",
+  usb: "A browser device chooser for USB has appeared.",
+  serial: "A browser port chooser for serial access has appeared.",
+  hid: "A browser device chooser for HID has appeared.",
   protocol_handler: permissionPrompt("protocol handler registration"),
   clipboard: permissionPrompt("clipboard access"),
   local_network_access: permissionPrompt("local network access"),
   storage_access: permissionPrompt("storage access"),
   window_management: permissionPrompt("window management"),
   local_fonts: permissionPrompt("local font access"),
-  permission_prompt: userPromptGuidance(
+  permission_prompt:
     "A browser permission prompt or device chooser has appeared.",
-  ),
-  proxy_auth: userPromptGuidance(
+  proxy_auth:
     "A proxy sign-in prompt has appeared (the proxy needs a username and password).",
-  ),
-  manual_takeover: USER_CONTROL_GUIDANCE,
 });
 
 function permissionPrompt(access: string): string {
-  return userPromptGuidance(
-    `A browser permission prompt for ${access} has appeared.`,
-  );
+  return `A browser permission prompt for ${access} has appeared.`;
 }
 
 function userPromptGuidance(firstLine: string): string {
@@ -175,12 +181,16 @@ export function resolveEgoError(err: unknown): {
 
 function resolveUserControlMessage(err: unknown): string {
   const nativeText = nativeErrorText(err);
-  if (nativeText && Object.hasOwn(USER_CONTROL_REASON_MESSAGES, nativeText)) {
-    return USER_CONTROL_REASON_MESSAGES[
-      nativeText as keyof typeof USER_CONTROL_REASON_MESSAGES
-    ];
+  const prompt =
+    nativeText && Object.hasOwn(USER_CONTROL_REASON_MESSAGES, nativeText)
+      ? USER_CONTROL_REASON_MESSAGES[
+          nativeText as keyof typeof USER_CONTROL_REASON_MESSAGES
+        ]
+      : undefined;
+  if (isMcpTurn()) {
+    return `${prompt ?? "The user controls this workspace."} Wait for Return to agent. ${mcpTakeOverGuidance()}`;
   }
-  return USER_CONTROL_GUIDANCE;
+  return prompt ? userPromptGuidance(prompt) : USER_CONTROL_GUIDANCE;
 }
 
 /** Whether an ego error means the task is currently under user control. */
