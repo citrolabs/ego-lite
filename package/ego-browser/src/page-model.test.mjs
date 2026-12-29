@@ -9613,9 +9613,17 @@ test("newPage rejects before creating a tab when the managed budget is full", as
     await assert.rejects(
       () => openTestPage(task, "https://example.test/third"),
       (error) => {
+        assert.equal(error.name, "PageBudgetError");
+        assert.equal(error.code, "EGO_PAGE_BUDGET_REACHED");
+        assert.equal(error.spaceId, 7);
+        assert.equal(error.limit, 2);
         assert.match(
           error.message,
           /Page budget reached \(2\/2\) in space "research"/,
+        );
+        assert.match(
+          error.message,
+          /Close finished Pages with await page\.close\(\), and reuse existing Pages \(createTaskSpace\(\) already opens task\.page\("p1"\)\)/,
         );
         assert.match(error.message, /p1\s+"https:\/\/example\.test\/first"/);
         assert.match(

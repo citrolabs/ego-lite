@@ -883,7 +883,7 @@ const mcpOverrides: Record<string, Partial<PublicApiEntry>> = {
   "TaskSpace.handOff": {
     returns: "no value to the script on successful handoff",
     summary:
-      "Give the user control in a separate round. This ends the round. While waiting_for_user, call js_repl({ session }) without repeating the handoff.",
+      "Give the user control in a separate round (returns waiting_for_user). Tell the user in chat what to complete and end your turn — do not poll js_repl({ session }) in a loop; once they confirm done, resume with takeOverTaskSpace(nameOrId) (or call js_repl({ session }) after Return to agent).",
   },
   "TaskSpace.waitForControl": {
     summary:

@@ -10,7 +10,12 @@ import {
   mcpTakeOverGuidance,
   probeAgentControl,
 } from "./ego-errors.js";
-import { isMcpTurn, sessionTurn } from "./session-turn.js";
+import {
+  clearMcpFinishedWithKept,
+  isMcpFinishedWithKept,
+  isMcpTurn,
+  sessionTurn,
+} from "./session-turn.js";
 import { help as helpRuntime, formatHelp, mcpHelp } from "./help-runtime.js";
 import { validatePublicApiOptions } from "./public-api-schema.js";
 import { createStaleEgoBrowserGuard } from "./skill-migration.js";
@@ -218,6 +223,7 @@ async function createTaskSpaceResolution(
     throw new Error(`${op} returned an invalid task space`);
   }
   taskSpaceNumericId(created, op);
+  clearMcpFinishedWithKept(created.id);
   // The native create response currently omits ownership on some ego lite
   // builds. Creation through this Agent API is itself authoritative.
   const createdByAgent = {
@@ -346,6 +352,23 @@ export async function createTaskSpace(
       );
     }
     if (existing.ownership === "user") {
+      if (
+        isMcpTurn() &&
+        Number.isSafeInteger(existing.id) &&
+        isMcpFinishedWithKept(existing.id)
+      ) {
+        throw buildEgoError(
+          {
+            error: [
+              `A workspace named ${JSON.stringify(name)} (id ${existing.id}) was finished earlier with kept Pages.`,
+              `To continue this goal or close its kept Pages, call takeOverTaskSpace(${existing.id}) instead of opening a duplicate workspace. Questions about progress or results alone do not need the browser.`,
+              "Otherwise choose a different workspace name for a genuinely new goal.",
+            ].join("\n"),
+            error_code: "EGO_TASK_SPACE_NAME_IN_USE",
+          },
+          "createTaskSpace",
+        );
+      }
       throw buildEgoError(
         {
           error: [
@@ -407,6 +430,7 @@ export async function useTaskSpace(nameOrId: string | number, extra?: unknown) {
     throw taskSpaceNotFoundError(spaces, nameOrId, "useTaskSpace");
   }
   if (isAgentOwned(existing.ownership)) {
+    clearMcpFinishedWithKept(existing.id);
     return initializeResolvedTaskSpace({
       descriptor: existing,
       created: false,
@@ -535,6 +559,7 @@ async function claimResolvedTaskSpace(space, op = "claimTaskSpace") {
     throw new Error(`${op} returned an invalid task space`);
   }
   taskSpaceNumericId(claimed, op);
+  clearMcpFinishedWithKept(id);
   return selectTaskSpace(ego, claimed, op);
 }
 
@@ -651,10 +676,12 @@ export async function takeOverTaskSpace(nameOrId?: string | number) {
       case "user":
         return claimTaskSpaceHandle(descriptor, op);
       case "agent":
+        clearMcpFinishedWithKept(descriptor.id);
         return initializeResolvedTaskSpace({ descriptor, created: false });
       case "agentDelegatedToUser": {
         const id = taskSpaceNumericId(descriptor, op);
         await invokeEgo(op, () => ego.takeOverTaskSpace(id), id);
+        clearMcpFinishedWithKept(id);
         return initializeAfterUserControl(descriptor);
       }
       default:

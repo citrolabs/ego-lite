@@ -8,6 +8,7 @@ import {
   resetRoundStatus,
   touchRoundSpace,
 } from "../dist/src/round-status.js";
+import { sessionTurn } from "../dist/src/session-turn.js";
 
 function page(label, title, openedBy = "agent") {
   return { label, title, targetId: `target-${label}`, openedBy };
@@ -175,6 +176,60 @@ test("a finished space says to close the Pages the agent kept for the user", () 
 
   recordRoundSpaceStatus(7, { state: "ready", pages: [page("p1", "A")] });
   assert.doesNotMatch(line(), /kept/, "a ready space keeps nothing yet");
+});
+
+test("MCP turns emit keptHint using unified takeOverTaskSpace(spaceId) for agent-created spaces only", () => {
+  const mcpTurn = Object.assign(new AbortController(), {
+    mcpRequestId: "b".repeat(32),
+  });
+  sessionTurn.run(mcpTurn, () => {
+    resetRoundStatus();
+    touchRoundSpace(7, "trip");
+    recordRoundSpaceStatus(7, {
+      state: "finished",
+      pages: [page("p1", "A"), page("p2", "Sign in", "unknown")],
+    });
+    assert.equal(
+      line(),
+      '[7 "trip" finished: p1 "A", p2 "Sign in" (user)' +
+        " | kept p1 for the user; when the user is done with it, call takeOverTaskSpace(7) and finish({ keep: [] })]\n",
+    );
+
+    recordRoundSpaceStatus(7, {
+      state: "finished",
+      pages: [
+        page("p1", "A"),
+        page("p2", "Sign in", "unknown"),
+        page("p3", "B"),
+      ],
+    });
+    assert.equal(
+      line(),
+      '[7 "trip" finished: p1 "A", p2 "Sign in" (user), p3 "B"' +
+        " | kept p1, p3 for the user; when the user is done with them, call takeOverTaskSpace(7) and finish({ keep: [] })]\n",
+    );
+
+    recordRoundSpaceStatus(7, {
+      state: "finished",
+      pages: [page("p2", "Sign in", "unknown")],
+    });
+    assert.equal(
+      line(),
+      '[7 "trip" finished: p2 "Sign in" (user)]\n',
+      "only user Pages remain in MCP mode: no kept hint",
+    );
+
+    recordRoundSpaceStatus(7, {
+      state: "finished",
+      pages: [page("p1", "A")],
+      createdByUser: true,
+    });
+    assert.equal(
+      line(),
+      '[7 "trip" finished: p1 "A"]\n',
+      "a user-created space never emits keptHint in MCP mode",
+    );
+  });
 });
 
 test("refresh reads only spaces the agent may still operate", async () => {

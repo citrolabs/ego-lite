@@ -2,6 +2,7 @@ import type { UnhandledPageNotice } from "./page-discovery.js";
 import {
   checkTurn,
   isMcpTurn,
+  pruneMcpFinishedWithKept,
   sessionTurn,
   stopIfTaskEnded,
   stopTurn,
@@ -131,11 +132,12 @@ export function confirmsClosure(spaces: { id: number }[], id: number) {
 // A listing may reveal a takeover before the next action. Merely seeing an
 // unrelated user-controlled space, or our own handoff, must not stop work.
 export function observeRoundOwnership(
-  spaces: { id: number; ownership?: string }[],
+  spaces: { id: number; ownership?: string; createdBy?: string }[],
   selectedSpace?: number,
 ) {
   const turn = sessionTurn.getStore();
   if (!turn || turn.signal.aborted) return;
+  if (turn.mcpRequestId) pruneMcpFinishedWithKept(spaces);
   for (const [id, state] of turn.observedTasks ?? []) {
     if (state === "used" && confirmsClosure(spaces, id)) {
       stopIfTaskEnded(id, turn);
@@ -318,7 +320,7 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
       const tags = pageTags(page, notice);
       return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
     });
-    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}${keptHint(status)}`;
+    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}${keptHint(spaceId, status)}`;
   });
   return {
     line: `[${parts.join("; ")}]\n`,
@@ -357,13 +359,16 @@ function reuseHint(status: RoundSpaceStatus): string {
  * no other browser work, and the kept Pages then stay open for good. Say what
  * to do at the moment they are kept.
  */
-function keptHint(status: RoundSpaceStatus): string {
-  if (status.state !== "finished" || status.createdByUser || isMcpTurn())
-    return "";
+function keptHint(spaceId: number, status: RoundSpaceStatus): string {
+  if (status.state !== "finished" || status.createdByUser) return "";
   const kept = (status.pages ?? []).filter((page) => page.openedBy === "agent");
   if (kept.length === 0) return "";
   const labels = kept.map((page) => page.label).join(", ");
-  return ` | kept ${labels} for the user; when the user is done with ${kept.length === 1 ? "it" : "them"}, claim the space and call finish({ keep: [] })`;
+  const pronoun = kept.length === 1 ? "it" : "them";
+  const action = isMcpTurn()
+    ? `call takeOverTaskSpace(${spaceId}) and finish({ keep: [] })`
+    : "claim the space and call finish({ keep: [] })";
+  return ` | kept ${labels} for the user; when the user is done with ${pronoun}, ${action}`;
 }
 
 function pageTags(
