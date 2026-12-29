@@ -98,7 +98,7 @@ export function mcpHelp(names: string[]): string {
     }
     if (key === "file") {
       sections.push(
-        'Use absolute paths on the browser device. See help("upload", "download"). Saving a screenshot, download or response overwrites the target. Print the path after success if needed. For transfers use search({ query: "files" }).',
+        'Use absolute paths under EGO_DEVICE_DIR on the browser device (synthesized text/JSON/CSV can be written there with node:fs/promises). See help("upload", "download"). Saving a screenshot, download or response overwrites the target. Print the path after success if needed. For transfers use search({ query: "files" }).',
       );
     }
     const members = visible.filter(({ name }) =>

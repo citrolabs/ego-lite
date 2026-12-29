@@ -769,11 +769,26 @@ function normalizeTaskSpace(space) {
     return null;
   }
   const name = space.name ?? space.taskId ?? "";
-  return {
+  const normalized = {
     ...space,
     taskId: space.taskId ?? name,
     name,
   };
+  // TaskSpace handles, finish() receipts, and status headers expose `spaceId`.
+  // Attach a non-enumerable alias so `s.spaceId` works without altering
+  // Object.keys, JSON.stringify, or deep-equality output.
+  if (
+    typeof normalized.id === "number" &&
+    Number.isFinite(normalized.id) &&
+    !Object.hasOwn(normalized, "spaceId")
+  ) {
+    Object.defineProperty(normalized, "spaceId", {
+      value: normalized.id,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return normalized;
 }
 
 function taskSpaceNumericId(space, op: string) {

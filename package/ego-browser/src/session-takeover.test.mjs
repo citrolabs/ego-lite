@@ -230,6 +230,9 @@ test("MCP help and errors recommend only the authorized takeover entry", async (
       recoveryTopic,
       /takeOverTaskSpace\(nameOrId\) instead of opening a duplicate/,
     );
+    const fileTopic = help("file");
+    assert.match(fileTopic, /EGO_DEVICE_DIR/);
+    assert.match(fileTopic, /node:fs\/promises/);
     assert.match(help("task.waitForControl"), /USER_CONTROL.*js_repl/);
     assert.match(help("claimTaskSpace"), /Compatibility only/);
     for (const open of [createTaskSpace, useTaskSpace]) {
@@ -543,4 +546,54 @@ test("MCP never treats user-created or closed spaces as finished-with-kept", asy
       });
     },
   );
+});
+
+test("listTaskSpaces exposes a non-enumerable spaceId alias without changing serialization", async () => {
+  const frozenSpace = Object.freeze({
+    id: 26,
+    name: "Vault",
+    ownership: "agent",
+  });
+  const zeroSpace = Object.freeze({
+    id: 0,
+    name: "",
+    ownership: "user",
+  });
+  const customSpace = Object.freeze({
+    id: 9,
+    name: "Custom",
+    ownership: "agent",
+    spaceId: 99,
+  });
+
+  await inMcp([frozenSpace, zeroSpace, customSpace], async () => {
+    const spaces = await listTaskSpaces();
+    assert.equal(spaces.length, 3);
+    assert.equal(spaces[0].spaceId, spaces[0].id);
+    assert.equal(spaces[0].spaceId, 26);
+    assert.equal(spaces.find((s) => s.spaceId === 26)?.name, "Vault");
+    assert.equal(Object.keys(spaces[0]).includes("spaceId"), false);
+    assert.equal(
+      JSON.stringify(spaces[0]),
+      JSON.stringify({
+        id: 26,
+        name: "Vault",
+        ownership: "agent",
+        taskId: "Vault",
+      }),
+    );
+    assert.deepEqual(spaces[0], {
+      id: 26,
+      name: "Vault",
+      ownership: "agent",
+      taskId: "Vault",
+    });
+
+    assert.equal(spaces[1].spaceId, 0);
+    assert.equal(Object.keys(spaces[1]).includes("spaceId"), false);
+
+    // Pre-existing spaceId property on the source entry is preserved.
+    assert.equal(spaces[2].spaceId, 99);
+    assert.equal(Object.keys(spaces[2]).includes("spaceId"), true);
+  });
 });
