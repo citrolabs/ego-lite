@@ -200,6 +200,36 @@ test("MCP help and errors recommend only the authorized takeover entry", async (
       help("task.handOff"),
       /separate round.*waiting_for_user.*js_repl\(\{ session \}\)/,
     );
+    assert.match(
+      help("task.handOff"),
+      /do not poll js_repl\(\{ session \}\).*takeOverTaskSpace\(nameOrId\)/,
+    );
+    const handoffTopic = help("handoff");
+    assert.doesNotMatch(
+      handoffTopic,
+      /I'm done|Repeat while waiting_for_user/i,
+    );
+    assert.match(
+      handoffTopic,
+      /end your turn — do not poll js_repl\(\{ session \}\)/,
+    );
+    assert.match(handoffTopic, /takeOverTaskSpace\(nameOrId\)/);
+    assert.match(handoffTopic, /task\.userPage\(\)/);
+    const pagesTopic = help("pages");
+    assert.match(pagesTopic, /createTaskSpace\(\) already opens Page "p1"/);
+    assert.match(pagesTopic, /task\.page\("p1"\)/);
+    assert.match(pagesTopic, /at most 8 open Pages/);
+    assert.match(pagesTopic, /finish\(\{ keep: \[\] \}\)/);
+    assert.doesNotMatch(pagesTopic, /keep: "all"/);
+    const recoveryTopic = help("recovery");
+    assert.match(
+      recoveryTopic,
+      /TASK_ENDED invalidates prior authorization.*stop immediately/,
+    );
+    assert.match(
+      recoveryTopic,
+      /takeOverTaskSpace\(nameOrId\) instead of opening a duplicate/,
+    );
     assert.match(help("task.waitForControl"), /USER_CONTROL.*js_repl/);
     assert.match(help("claimTaskSpace"), /Compatibility only/);
     for (const open of [createTaskSpace, useTaskSpace]) {

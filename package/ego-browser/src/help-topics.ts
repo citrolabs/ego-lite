@@ -17,8 +17,9 @@ Use a short label to explain pointer actions. See help("page.mouse") for signatu
 type sends keystrokes where possible. insertText inserts plain text directly. On macOS and Windows, paste uses the system clipboard and attempts to restore it. For rich text pass { text, html } with a plain-text fallback. Verify one edit before applying more.
 See help("page.keyboard") for signatures.`,
 
-  pages: `Start with console.log(await task.tabs()) to check labels, origin and the active tab. Labels are local to a workspace. task.page("p1") creates a handle even for a missing tab. task.pages() gives Page handles.
-Reuse an expendable Agent tab or open a new Page to preserve existing work. Treat unknown origin as user-owned. Keep any Agent pages the user edited. At completion, finish in a separate round with their labels or keep: "all". An empty keep list closes every Agent page, including earlier ones.`,
+  pages: `createTaskSpace() already opens Page "p1" — navigate task.page("p1") instead of calling task.newPage(). Each TaskSpace allows at most 8 open Pages; reuse existing Pages or close finished ones with await page.close().
+Start with console.log(await task.tabs()) to check labels, origin and the active tab. Labels are local to a workspace. task.page("p1") creates a handle even for a missing tab. task.pages() gives Page handles.
+Treat unknown origin as user-owned. At completion, finish in a separate round with await task.finish({ keep: [] }) by default (closes every Agent page, including earlier ones). Pass keep: [page.label] only when the user explicitly asked to keep it, edited an Agent page, or must keep viewing it.`,
 
   popups: `A popup is another Page. For an expected popup, arm the wait on its opener before the click.
 var pending = page.waitForEvent("popup")
@@ -29,13 +30,13 @@ Check the destination before acting. A click receipt can also list immediate pop
   dialogs: `A JavaScript alert, confirm or prompt blocks its Page. Inspect receipt.dialog or (await page.info()).dialog. Check what accepting would do. Use page.acceptDialog() or page.dismissDialog() when authorized. Only prompts take text. Both methods return false if no dialog is open. After handling one, refresh the snapshot. Use ordinary selectors for a DOM overlay.
 Use help("popups") for new tabs, help("upload") for file choosers and help("handoff") for browser permission prompts.`,
 
-  handoff: `For sign-in, verification or a browser prompt, tell the user which workspace to use, what to do and how to return control. In a separate round run only await task.handOff(). It ends the round.
-On waiting_for_user or a USER_CONTROL wait prompt, pause and call js_repl({ session }). Repeat while waiting_for_user. Do not repeat the handoff or replay the interrupted script. Do not inspect the workspace during user control.
-After Return to agent, check the current tabs, account and edits. Only use takeOverTaskSpace(nameOrId) on an explicit request to take over or continue in that workspace. A progress question or “I'm done” alone is insufficient. If resuming fails, stop. TASK_ENDED requires fresh authorization for a new task.`,
+  handoff: `For sign-in, CAPTCHA, human verification or a browser prompt, run only await task.handOff() in a separate round. It ends the round.
+On waiting_for_user or USER_CONTROL, tell the user in chat which workspace to use and what to complete, then end your turn — do not poll js_repl({ session }) in a loop before they reply, repeat the handoff or replay the interrupted script. Do not inspect the workspace during user control.
+Once the user confirms done in chat, resume with var task = await takeOverTaskSpace(nameOrId) and var page = task.userPage(), then check the current tabs, account and edits (or call js_repl({ session }) if they clicked Return to agent). Questions about progress or results alone do not authorize takeover. If resuming fails, stop. TASK_ENDED requires fresh authorization.`,
 
   recovery: `If running or a reply was lost, call js_repl({ session }) to check the last operation. For USER_CONTROL or waiting_for_user, see help("handoff"). After wait_timeout, check ownership without taking control.
 TURN_TIMEOUT preserves variables and handles. RUNTIME_TIMEOUT loses them. Reuse the same session, listTaskSpaces(), then useTaskSpace(nameOrId) and task.tabs() if the original workspace is still under Agent control.
-On outcome_unknown, verify the original operation and site before proceeding. Never replay automatically. TASK_ENDED invalidates prior authorization. Do not resume, reclaim or create another workspace to continue.
+On outcome_unknown, verify the original operation and site before proceeding. Never replay automatically. TASK_ENDED invalidates prior authorization — stop immediately in this turn. Only if the user later explicitly asks to continue or close those pages, check listTaskSpaces() and reclaim that workspace with takeOverTaskSpace(nameOrId) instead of opening a duplicate.
 Reset only an idle runtime when necessary. js_repl_reset({ session }) clears all JS handles across that session and leaves workspaces and control unchanged.`,
 
   upload: `Choosing a file may upload it immediately. Check the site, account, contents and user approval first. Use absolute paths on the browser device. For an existing input use page.setInputFiles. For a dynamic chooser, start page.waitForFileChooser() before the click and await it afterwards.
