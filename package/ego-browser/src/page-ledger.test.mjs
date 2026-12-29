@@ -1283,3 +1283,95 @@ test("an aborted reconcile writes nothing once its read returns late", async () 
     );
   });
 });
+
+test("replaceAgentPageTarget rebinds an agent page in place, retires old refs without resetting nextRef, and tracks the old target as unmanaged", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.initializeCreatedSpace(7, "target-ext-newtab");
+    await store.setPageRefs(7, "p1", {
+      nextRef: 2,
+      refs: [
+        {
+          refId: "1",
+          backendNodeId: 10,
+          documentId: "doc-1",
+          active: true,
+        },
+      ],
+    });
+    await store.keepUnmanaged(7, "target-blank", "agent");
+
+    const updated = await store.replaceAgentPageTarget(
+      7,
+      "p1",
+      "target-ext-newtab",
+      "target-blank",
+    );
+
+    const expectedRefs = {
+      nextRef: 2,
+      refs: [
+        {
+          refId: "1",
+          backendNodeId: 10,
+          documentId: "doc-1",
+          frameProvenance: "unknown",
+          active: false,
+        },
+      ],
+    };
+    assert.deepEqual(updated, {
+      label: "p1",
+      targetId: "target-blank",
+      openedBy: "agent",
+      createdInTask: true,
+      refs: expectedRefs,
+    });
+    const ledger = await store.read(7);
+    assert.deepEqual(ledger.usedLabels, ["p1"]);
+    assert.equal(ledger.nextLabel, 2);
+    assert.deepEqual(ledger.unmanagedTargets, {
+      "target-ext-newtab": "agent",
+    });
+    assert.deepEqual(ledger.pages, {
+      p1: {
+        targetId: "target-blank",
+        openedBy: "agent",
+        createdInTask: true,
+        refs: expectedRefs,
+      },
+    });
+
+    const reconciled = await store.reconcile(7, ["target-blank"]);
+    assert.deepEqual(reconciled.unmanagedTargets, {});
+  });
+});
+
+test("replaceAgentPageTarget rejects non-agent pages, mismatched targets, and duplicate targets", async () => {
+  await withTempLedger(async (rootDir) => {
+    const store = new PageLedgerStore({ rootDir });
+    await store.addPage(7, "target-user", { openedBy: "unknown" });
+    await store.addPage(7, "target-agent", { openedBy: "agent" });
+
+    await assert.rejects(
+      () =>
+        store.replaceAgentPageTarget(7, "p1", "target-user", "target-fresh"),
+      /not agent-owned/,
+    );
+    await assert.rejects(
+      () =>
+        store.replaceAgentPageTarget(7, "p2", "target-stale", "target-fresh"),
+      /target changed before replacement/,
+    );
+    await assert.rejects(
+      () =>
+        store.replaceAgentPageTarget(7, "p2", "target-agent", "target-agent"),
+      /must differ/,
+    );
+    await assert.rejects(
+      () =>
+        store.replaceAgentPageTarget(7, "p2", "target-agent", "target-user"),
+      /already page p1/,
+    );
+  });
+});

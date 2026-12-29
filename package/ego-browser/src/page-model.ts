@@ -102,6 +102,7 @@ import {
   resolveElementBackendNode,
 } from "./element-resolver.js";
 import {
+  egoErrorCode,
   invokeEgo,
   mcpTakeOverGuidance,
   probeAgentControl,
@@ -503,6 +504,12 @@ type LedgerPort = {
     spaceId: number,
     targetId: string,
     options?: { openedBy?: PageOrigin },
+  ): Promise<ManagedPage>;
+  replaceAgentPageTarget?(
+    spaceId: number,
+    label: string,
+    expectedOldTargetId: string,
+    newTargetId: string,
   ): Promise<ManagedPage>;
   getPage(
     spaceId: number,
@@ -2309,9 +2316,10 @@ class Page {
     const page = await this.#resolve();
     const deadline = startedAt + timeoutMs;
     const host = navigationTimeoutHost(url);
-    try {
-      const { receipt } = await this.#runActionBoundary(
-        page,
+    const runNavigate = (target: PageTarget) => {
+      const remainingMs = Math.max(1, deadline - this.#services.now());
+      return this.#runActionBoundary(
+        target,
         async (sessionId) => {
           await navigateInPage(this.#services, sessionId, url, {
             referer: options.referer,
@@ -2321,8 +2329,25 @@ class Page {
             startedAt,
           });
         },
-        { inputAction: false, sessionTimeoutMs: timeoutMs },
+        { inputAction: false, sessionTimeoutMs: remainingMs },
       );
+    };
+    try {
+      let result: { value: void; receipt: PageActionReceipt };
+      try {
+        result = await runNavigate(page);
+      } catch (error) {
+        if (
+          !isExtensionCdpBlockedError(error) ||
+          isExtensionNewTabUrl(url.trim()) ||
+          /^\s*chrome-extension:/i.test(url)
+        ) {
+          throw error;
+        }
+        const replaced = await this.#replaceExtensionNewTab(page, deadline);
+        if (!replaced) throw error;
+        result = await runNavigate(replaced);
+      }
       if (host) {
         clearHostNavigationTimeout(
           this.#services.hostNavigationTimeouts,
@@ -2330,7 +2355,7 @@ class Page {
           host,
         );
       }
-      return receipt;
+      return result.receipt;
     } catch (error) {
       if (
         host &&
@@ -3406,6 +3431,106 @@ class Page {
       this.#services.pageRefs.clear(page.targetId);
       await this.#services.ledger.closePage(this.spaceId, this.label);
       removeRoundStatusPage(this.spaceId, this.label);
+    });
+  }
+
+  /**
+   * Stopgap until ego lite creates a TaskSpace's initial tab at `about:blank`
+   * (or supports navigating an extension-overridden New Tab natively): when a
+   * profile installs a New Tab extension, `createTaskSpace()`'s default `p1`
+   * tab blocks CDP attach. Replace that initial agent tab in place with a
+   * clean `about:blank` tab on `goto()` without weakening CDP extension
+   * blocking or consuming an extra Page label/budget slot.
+   */
+  async #replaceExtensionNewTab(
+    page: PageTarget,
+    deadline: number,
+  ): Promise<PageTarget | undefined> {
+    if (
+      this.#openedBy !== "agent" ||
+      this.#task.ownership !== "agent" ||
+      this.#waiters.download ||
+      typeof this.#services.ledger.replaceAgentPageTarget !== "function"
+    ) {
+      return undefined;
+    }
+    return this.#services.gate.withSpace(this.spaceId, async () => {
+      const entry = await this.#services.ledger
+        .getPage(this.spaceId, this.label)
+        .catch(() => undefined);
+      if (
+        !entry ||
+        entry.targetId !== page.targetId ||
+        entry.openedBy !== "agent"
+      ) {
+        return undefined;
+      }
+      const tabs = await this.#services.listTabs();
+      const liveTab = tabs.find((tab) => tab.targetId === page.targetId);
+      if (!liveTab || !isExtensionNewTabUrl(liveTab.url)) {
+        return undefined;
+      }
+
+      const replacementTargetId = await this.#services.createTab("about:blank");
+      const existedBeforeCreate = tabs.some(
+        (tab) => tab.targetId === replacementTargetId,
+      );
+      let updated: ManagedPage;
+      try {
+        updated = await this.#services.ledger.replaceAgentPageTarget!(
+          this.spaceId,
+          this.label,
+          page.targetId,
+          replacementTargetId,
+        );
+      } catch (error) {
+        if (!existedBeforeCreate) {
+          await this.#services
+            .cdp("Target.closeTarget", { targetId: replacementTargetId })
+            .catch(() => {});
+          this.#services.invalidateSession(replacementTargetId);
+        }
+        throw error;
+      }
+
+      this.#services.invalidateSession(page.targetId);
+      this.#services.pageRefs.clear(page.targetId);
+      this.#services.pageRefs.clear(replacementTargetId);
+      forgetPageNotice(this.spaceId, page.targetId);
+      this.#targetId = replacementTargetId;
+      markPageObserved(this.spaceId, replacementTargetId);
+      this.#services.setPreferredTarget(replacementTargetId);
+      addRoundStatusPage(this.spaceId, {
+        label: updated.label,
+        title: "",
+        targetId: replacementTargetId,
+        openedBy: updated.openedBy,
+        createdInTask: updated.createdInTask,
+      });
+
+      // replaceAgentPageTarget atomically recorded page.targetId as an
+      // agent-owned unmanaged target before closing it, so even a hard stop or
+      // failed close leaves durable ownership tracking until reconcile prunes it.
+      try {
+        const result = await this.#services.cdp("Target.closeTarget", {
+          targetId: page.targetId,
+        });
+        if (result?.success === true) {
+          await waitForTargetToDisappear(
+            this.#services,
+            page.targetId,
+            Math.min(
+              PAGE_CLOSE_CONFIRM_TIMEOUT_MS,
+              Math.max(0, deadline - this.#services.now()),
+            ),
+          );
+        }
+      } catch (error) {
+        if (isEgoHardStopError(error)) throw error;
+        checkTurn();
+      }
+
+      return { spaceId: this.spaceId, targetId: replacementTargetId };
     });
   }
 
@@ -5025,6 +5150,32 @@ function assertUrl(url: string): void {
   if (typeof url !== "string" || url.length === 0) {
     throw new TypeError("page URL must be a non-empty string");
   }
+}
+
+function isExtensionCdpBlockedError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /blocks CDP access to all extensions/i.test(error.message)
+  );
+}
+
+function isExtensionNewTabUrl(url: string | undefined): boolean {
+  if (typeof url !== "string") return false;
+  const lower = url.toLowerCase();
+  return (
+    lower === "" ||
+    lower === "chrome://newtab/" ||
+    lower === "chrome://newtab" ||
+    lower.startsWith("chrome-extension://")
+  );
+}
+
+function isEgoHardStopError(error: unknown): boolean {
+  const code = egoErrorCode(error);
+  return (
+    code === "EGO_TASK_SPACE_USER_IN_CONTROL" ||
+    code === "EGO_TASK_SPACE_INACTIVE"
+  );
 }
 
 function asError(value: unknown): Error {
