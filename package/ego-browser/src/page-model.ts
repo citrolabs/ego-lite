@@ -3495,6 +3495,7 @@ class Page {
 
       this.#services.invalidateSession(page.targetId);
       this.#services.pageRefs.clear(page.targetId);
+      this.#services.pageRefs.clear(replacementTargetId);
       forgetPageNotice(this.spaceId, page.targetId);
       this.#targetId = replacementTargetId;
       markPageObserved(this.spaceId, replacementTargetId);
@@ -3507,13 +3508,15 @@ class Page {
         createdInTask: updated.createdInTask,
       });
 
-      let closedOldTarget = false;
+      // replaceAgentPageTarget atomically recorded page.targetId as an
+      // agent-owned unmanaged target before closing it, so even a hard stop or
+      // failed close leaves durable ownership tracking until reconcile prunes it.
       try {
         const result = await this.#services.cdp("Target.closeTarget", {
           targetId: page.targetId,
         });
         if (result?.success === true) {
-          closedOldTarget = await waitForTargetToDisappear(
+          await waitForTargetToDisappear(
             this.#services,
             page.targetId,
             Math.min(
@@ -3525,21 +3528,6 @@ class Page {
       } catch (error) {
         if (isEgoHardStopError(error)) throw error;
         checkTurn();
-      }
-      if (!closedOldTarget) {
-        let stillLive = true;
-        try {
-          const currentTabs = await this.#services.listTabs();
-          stillLive = currentTabs.some((tab) => tab.targetId === page.targetId);
-        } catch (error) {
-          if (isEgoHardStopError(error)) throw error;
-          checkTurn();
-        }
-        if (stillLive) {
-          await this.#services.ledger
-            .keepUnmanaged(this.spaceId, page.targetId, "agent")
-            .catch(() => {});
-        }
       }
 
       return { spaceId: this.spaceId, targetId: replacementTargetId };

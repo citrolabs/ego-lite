@@ -10924,3 +10924,102 @@ test("Page.goto extension New Tab swap rolls back replacement tab on ledger fail
     );
   });
 });
+
+test("Page.goto extension New Tab swap preserves monotonic ref ids and tracks old target even on user-control hard stop", async () => {
+  await withFixture(async (fixture) => {
+    const extensionBlockError =
+      "ego-browser blocks CDP access to all extensions by default.";
+    fixture.addExternalTab("target-ext-refs", "chrome-extension://ext/page", {
+      active: true,
+    });
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const blockedEnsureSession = async (targetId, timeoutMs) => {
+      if (targetId === "target-ext-refs" || targetId === "target-ext-stop") {
+        throw new Error(extensionBlockError);
+      }
+      return fixture.services.ensureSession(targetId, timeoutMs);
+    };
+    const gate = new NativeOperationGate({
+      async selectSpace(spaceId) {
+        await fixture.gate.withSpace(spaceId, () => {});
+      },
+      ensureSession: blockedEnsureSession,
+    });
+    const task = taskForRound(fixture, "round-ext-refs", {
+      ledger,
+      gate,
+      ensureSession: blockedEnsureSession,
+    });
+    await initializeTaskSpaceHandle(task, { created: true });
+
+    // Seed saved refs as if p1 had a prior snapshot before landing on an extension page.
+    await ledger.setPageRefs(7, "p1", {
+      nextRef: 22,
+      refs: [
+        {
+          refId: "21",
+          backendNodeId: 21,
+          documentId: "old-doc",
+          active: true,
+        },
+      ],
+    });
+
+    const page = task.page("p1");
+    await page.goto("https://example.test/after-swap");
+
+    // Old ref @21 must stay stale and never address the replacement page.
+    await assert.rejects(
+      () => page.click("@21"),
+      /Stale ref: @21; take a new snapshot/,
+    );
+
+    // Next snapshot allocates from nextRef (22), never reusing @21 even with matching backendNodeId.
+    const snap = await page.snapshot();
+    assert.match(snap, /snapshot:https:\/\/example\.test\/after-swap/);
+    const afterSnap = await ledger.getPage(7, "p1");
+    assert.ok(afterSnap.refs);
+    assert.equal(afterSnap.refs.nextRef, 23);
+    assert.equal(
+      afterSnap.refs.refs.find((ref) => ref.refId === "21")?.active,
+      false,
+    );
+    assert.equal(
+      afterSnap.refs.refs.find((ref) => ref.refId === "22")?.active,
+      true,
+    );
+
+    // Hard stop during Target.closeTarget still leaves old target tracked as agent unmanaged.
+    fixture.addExternalTab("target-ext-stop", "chrome://newtab/");
+    const stopEntry = await ledger.addPage(7, "target-ext-stop", {
+      openedBy: "agent",
+    });
+    const baseCdp = fixture.services.cdp;
+    const stopTask = taskForRound(fixture, "round-ext-stop", {
+      ledger,
+      gate,
+      ensureSession: blockedEnsureSession,
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (
+          method === "Target.closeTarget" &&
+          params?.targetId === "target-ext-stop"
+        ) {
+          const err = new Error("user took control");
+          err.error_code = "EGO_TASK_SPACE_USER_IN_CONTROL";
+          throw err;
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    await assert.rejects(
+      () => stopTask.page(stopEntry.label).goto("https://example.test/stop"),
+      (error) => error.error_code === "EGO_TASK_SPACE_USER_IN_CONTROL",
+    );
+    const storedAfterStop = await ledger.read(7);
+    assert.notEqual(
+      storedAfterStop.pages[stopEntry.label]?.targetId,
+      "target-ext-stop",
+    );
+    assert.equal(storedAfterStop.unmanagedTargets["target-ext-stop"], "agent");
+  });
+});

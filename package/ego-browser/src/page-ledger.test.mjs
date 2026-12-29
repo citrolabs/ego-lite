@@ -1284,7 +1284,7 @@ test("an aborted reconcile writes nothing once its read returns late", async () 
   });
 });
 
-test("replaceAgentPageTarget rebinds an agent page in place without consuming a label or budget slot", async () => {
+test("replaceAgentPageTarget rebinds an agent page in place, retires old refs without resetting nextRef, and tracks the old target as unmanaged", async () => {
   await withTempLedger(async (rootDir) => {
     const store = new PageLedgerStore({ rootDir });
     await store.initializeCreatedSpace(7, "target-ext-newtab");
@@ -1308,23 +1308,42 @@ test("replaceAgentPageTarget rebinds an agent page in place without consuming a 
       "target-blank",
     );
 
+    const expectedRefs = {
+      nextRef: 2,
+      refs: [
+        {
+          refId: "1",
+          backendNodeId: 10,
+          documentId: "doc-1",
+          frameProvenance: "unknown",
+          active: false,
+        },
+      ],
+    };
     assert.deepEqual(updated, {
       label: "p1",
       targetId: "target-blank",
       openedBy: "agent",
       createdInTask: true,
+      refs: expectedRefs,
     });
     const ledger = await store.read(7);
     assert.deepEqual(ledger.usedLabels, ["p1"]);
     assert.equal(ledger.nextLabel, 2);
-    assert.deepEqual(ledger.unmanagedTargets, {});
+    assert.deepEqual(ledger.unmanagedTargets, {
+      "target-ext-newtab": "agent",
+    });
     assert.deepEqual(ledger.pages, {
       p1: {
         targetId: "target-blank",
         openedBy: "agent",
         createdInTask: true,
+        refs: expectedRefs,
       },
     });
+
+    const reconciled = await store.reconcile(7, ["target-blank"]);
+    assert.deepEqual(reconciled.unmanagedTargets, {});
   });
 });
 

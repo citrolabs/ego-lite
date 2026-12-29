@@ -345,10 +345,24 @@ export class PageLedgerStore {
         throw new Error(`target ${newTargetId} is already page ${existing[0]}`);
       }
       delete ledger.unmanagedTargets[newTargetId];
+      ledger.unmanagedTargets[expectedOldTargetId] = "agent";
+      // Preserve the monotonic ref counter so old ref ids from before the swap
+      // can never be reissued for unrelated elements on the replacement target.
+      const retiredRefs: PageRefState | undefined = entry.refs
+        ? {
+            nextRef: entry.refs.nextRef,
+            refs: entry.refs.refs.map((ref) => ({
+              ...ref,
+              active: false,
+              frameProvenance: "unknown" as const,
+            })),
+          }
+        : undefined;
       const nextEntry: PageLedgerEntry = {
         targetId: newTargetId,
         openedBy: "agent",
         ...(entry.createdInTask ? { createdInTask: true } : {}),
+        ...(retiredRefs ? { refs: retiredRefs } : {}),
       };
       ledger.pages[label] = nextEntry;
       updated = { label, ...nextEntry };
