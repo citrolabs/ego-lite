@@ -3410,6 +3410,7 @@ class Page {
   }
 
   async #resolve(mode?: "snapshot"): Promise<PageTarget> {
+    checkTurn();
     const finished = this.#task[finishedTaskToken];
     if (finished) {
       throw new Error(
@@ -5157,13 +5158,20 @@ function finishedPageMcpMessage(
   label: string,
   finished: "closed" | "retained",
 ): string {
+  const turnState = sessionTurn.getStore()?.observedTasks?.get(spaceId);
+  if (turnState === "finished") {
+    if (finished === "retained" && isMcpFinishedWithKept(spaceId)) {
+      return `This Page belongs to a finished task (workspace ${spaceId}). Do not use Pages after task.finish() in the same round; in a later round, re-open the workspace with await takeOverTaskSpace(${spaceId}) and get a fresh Page handle (do not open a duplicate workspace).`;
+    }
+    return "This Page belongs to a finished task. Do not use Pages after task.finish() in the same round; get fresh authorization before starting a new task.";
+  }
   if (finished === "closed") {
     return "This Page belongs to a finished task. Get fresh authorization before starting a new task.";
   }
   if (isMcpFinishedWithKept(spaceId)) {
     return `This Page belongs to a finished task (workspace ${spaceId}). Re-open the workspace with await takeOverTaskSpace(${spaceId}) and get a fresh Page handle (do not open a duplicate workspace).`;
   }
-  if (sessionTurn.getStore()?.observedTasks?.get(spaceId) === "used") {
+  if (turnState === "used") {
     return `This Page belongs to a finished task (workspace ${spaceId}). Get a fresh Page handle from your active task (for example, task.page(${JSON.stringify(label)}) or task.pages()) instead of reusing the old Page variable.`;
   }
   return `This Page belongs to a finished task (workspace ${spaceId}). Only if the user explicitly asks to continue here, re-open the workspace with await takeOverTaskSpace(${spaceId}) and get a fresh Page handle (do not open a duplicate workspace).`;

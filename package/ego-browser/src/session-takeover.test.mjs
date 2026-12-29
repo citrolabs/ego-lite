@@ -310,6 +310,16 @@ test("MCP distinguishes session-finished-with-kept spaces from user-created and 
           formatRoundStatus([]).line,
           '[7 "Form" finished: p1 "Form" | kept p1 for the user; when the user is done with it, call takeOverTaskSpace(7) and finish({ keep: [] })]\n',
         );
+
+        // Immediately reusing the stale Page in the same round must tell the agent
+        // to wait for a later round instead of recommending a forbidden same-round claim.
+        await assert.rejects(stalePage.url(), (error) => {
+          assert.match(
+            error.message,
+            /Do not use Pages after task\.finish\(\) in the same round; in a later round, re-open the workspace with await takeOverTaskSpace\(7\)/,
+          );
+          return true;
+        });
       });
 
       // Turn 2: fresh turn -> useTaskSpace(7), createTaskSpace("Form"), and stale page handle
@@ -373,6 +383,9 @@ test("MCP distinguishes session-finished-with-kept spaces from user-created and 
         // Simulate mid-turn Stop by the user after takeover.
         space.ownership = "user";
         await assert.rejects(useTaskSpace(7), inactiveTask);
+        // After Stop aborted the turn, using the stale Page must surface the abort
+        // rather than describing the stopped workspace as active.
+        await assert.rejects(stalePage.url(), inactiveTask);
       });
 
       // Turn 4: after Stop, space 7 is no longer treated as finished-with-kept.
