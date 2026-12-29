@@ -19,6 +19,7 @@ import { markHardStop } from "./output-sink.js";
 import {
   checkTurn,
   gateSpaceProvider,
+  isMcpFinishedWithKept,
   isMcpTurn,
   sessionTurn,
   stopIfTaskEnded,
@@ -60,7 +61,10 @@ function inactiveSpaceGuidance(target?: number | "ambiguous"): string {
       typeof target === "number" &&
       !sessionTurn.getStore()?.observedTasks?.has(target)
     ) {
-      return `This workspace belongs to the user. ${mcpTakeOverGuidance(target)} After Stop, wait for fresh authorization.`;
+      if (isMcpFinishedWithKept(target)) {
+        return `Workspace ${target} was finished earlier with kept Pages. To continue this goal, inspect or update those Pages, or close them once the user is done viewing, call takeOverTaskSpace(${target}) (then refresh page handles and call finish({ keep: [] }) when done) — do not open a duplicate workspace. Questions about progress or results alone do not need the browser.`;
+      }
+      return `This workspace belongs to the user (or was stopped earlier). Use takeOverTaskSpace(${target}) only if the user explicitly asks you to take over, continue here, or close its Pages — never open a duplicate workspace for the same task. Questions about progress or results don't count. After Stop, wait for fresh authorization.`;
     }
     return "This task is no longer active. Do not retry. A new task requires fresh authorization.";
   }

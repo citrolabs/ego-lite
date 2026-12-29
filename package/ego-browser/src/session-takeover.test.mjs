@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { resolveEgoError } from "../dist/src/ego-errors.js";
@@ -11,7 +14,18 @@ import {
   useTaskSpace,
 } from "../dist/src/helpers.js";
 import { resetSink } from "../dist/src/output-sink.js";
-import { sessionTurn, stopTurn } from "../dist/src/session-turn.js";
+import { PageLedgerStore } from "../dist/src/page-ledger.js";
+import {
+  createTaskSpaceHandle,
+  initializeTaskSpaceHandle,
+} from "../dist/src/page-model.js";
+import { formatRoundStatus } from "../dist/src/round-status.js";
+import {
+  clearMcpFinishedWithKept,
+  isMcpFinishedWithKept,
+  sessionTurn,
+  stopTurn,
+} from "../dist/src/session-turn.js";
 
 function inMcp(taskSpaces, run) {
   resetSink();
@@ -226,4 +240,264 @@ test("MCP use keeps control unchanged and explicit claim still works", async () 
     assert.equal((await claimTaskSpace(0)).spaceId, 0);
     assert.deepEqual(calls, [["list"], ["claim", 0]]);
   });
+});
+
+function withMcpFinishedSpace(descriptor, tabs, run) {
+  const rootDir = mkdtempSync(join(tmpdir(), "ego-mcp-kept-"));
+  const ledger = new PageLedgerStore({ rootDir });
+  const space = { ...descriptor };
+  const currentTabs = tabs.map((tab) => ({ ...tab }));
+  const services = {
+    ledger,
+    gate: {
+      withSpace: (_spaceId, work) => work(),
+      withPage: (_spaceId, _targetId, work) => work({ sessionId: "s1" }),
+    },
+    async listTabs() {
+      return currentTabs.map((tab) => ({ ...tab }));
+    },
+    async completeTaskSpace() {
+      space.ownership = "user";
+    },
+    async closeTaskSpace() {
+      space.ownership = "closed";
+      currentTabs.length = 0;
+    },
+    async cdp(method, params) {
+      if (method === "Target.closeTarget") {
+        const index = currentTabs.findIndex(
+          (tab) => tab.targetId === params.targetId,
+        );
+        if (index >= 0) currentTabs.splice(index, 1);
+        return { success: true };
+      }
+      return {};
+    },
+    invalidateSession() {},
+  };
+  return Promise.resolve()
+    .then(() => run({ space, services, currentTabs }))
+    .finally(() => {
+      clearMcpFinishedWithKept(descriptor.id);
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+}
+
+test("MCP distinguishes session-finished-with-kept spaces from user-created and stopped spaces", async () => {
+  await withMcpFinishedSpace(
+    { id: 7, name: "Form", ownership: "agent", createdBy: "agent" },
+    [
+      {
+        targetId: "t1",
+        url: "https://example.test/form",
+        title: "Form",
+        active: true,
+      },
+    ],
+    async ({ space, services }) => {
+      let stalePage;
+
+      // Turn 1: finish keeping p1 -> records keptHint + session kept-space tracking.
+      await inMcp([space], async () => {
+        const task = createTaskSpaceHandle(space, services);
+        await initializeTaskSpaceHandle(task, { created: true });
+        stalePage = task.page("p1");
+        const receipt = await task.finish({ keep: ["p1"] });
+        assert.equal(receipt.closedSpace, false);
+        assert.deepEqual(receipt.keptManagedLabels, ["p1"]);
+        assert.equal(isMcpFinishedWithKept(7), true);
+        assert.equal(
+          formatRoundStatus([]).line,
+          '[7 "Form" finished: p1 "Form" | kept p1 for the user; when the user is done with it, call takeOverTaskSpace(7) and finish({ keep: [] })]\n',
+        );
+      });
+
+      // Turn 2: fresh turn -> useTaskSpace(7), createTaskSpace("Form"), and stale page handle
+      // all guide the agent to takeOverTaskSpace(7) without scaring it into duplicate spaces.
+      await inMcp([space], async () => {
+        await assert.rejects(useTaskSpace(7), (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_INACTIVE");
+          assert.match(
+            error.message,
+            /Workspace 7 was finished earlier with kept Pages/,
+          );
+          assert.match(error.message, /call takeOverTaskSpace\(7\)/);
+          assert.match(error.message, /do not open a duplicate workspace/);
+          assert.match(
+            error.message,
+            /Questions about progress or results alone do not need the browser/,
+          );
+          assert.doesNotMatch(error.message, /belongs to the user/);
+          return true;
+        });
+
+        await assert.rejects(createTaskSpace("Form"), (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_NAME_IN_USE");
+          assert.match(error.message, /was finished earlier with kept Pages/);
+          assert.match(error.message, /takeOverTaskSpace\(7\)/);
+          assert.match(error.message, /progress or results/);
+          return true;
+        });
+
+        await assert.rejects(stalePage.url(), (error) => {
+          assert.match(
+            error.message,
+            /This Page belongs to a finished task \(workspace 7\)\. Re-open the workspace with await takeOverTaskSpace\(7\) and get a fresh Page handle \(do not open a duplicate workspace\)\./,
+          );
+          return true;
+        });
+      });
+
+      // Turn 3: re-acquiring via takeOverTaskSpace(7) clears kept tracking; using the stale
+      // Turn-1 page handle now points to the active task, and a subsequent Stop reverts to
+      // strict user/stopped protection on the next turn.
+      await inMcp([space], async (calls) => {
+        globalThis.ego.claimTaskSpace = (id) => {
+          calls.push(["claim", id]);
+          space.ownership = "agent";
+          return { id, name: space.name };
+        };
+        const reclaimed = await takeOverTaskSpace(7);
+        assert.equal(reclaimed.spaceId, 7);
+        assert.equal(isMcpFinishedWithKept(7), false);
+
+        await assert.rejects(stalePage.url(), (error) => {
+          assert.match(
+            error.message,
+            /This Page belongs to a finished task \(workspace 7\)\. Get a fresh Page handle from your active task/,
+          );
+          assert.match(error.message, /task\.page\("p1"\)/);
+          return true;
+        });
+
+        // Simulate mid-turn Stop by the user after takeover.
+        space.ownership = "user";
+        await assert.rejects(useTaskSpace(7), inactiveTask);
+      });
+
+      // Turn 4: after Stop, space 7 is no longer treated as finished-with-kept.
+      await inMcp([space], async () => {
+        await assert.rejects(useTaskSpace(7), (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_INACTIVE");
+          assert.match(
+            error.message,
+            /This workspace belongs to the user \(or was stopped earlier\)/,
+          );
+          assert.match(error.message, /never open a duplicate workspace/);
+          assert.match(
+            error.message,
+            /After Stop, wait for fresh authorization/,
+          );
+          return true;
+        });
+      });
+    },
+  );
+});
+
+test("MCP never treats user-created or closed spaces as finished-with-kept", async () => {
+  // User-created space finished with kept page keeps strict user-owned guidance.
+  await withMcpFinishedSpace(
+    { id: 11, name: "UserWork", ownership: "agent", createdBy: "user" },
+    [
+      {
+        targetId: "t11",
+        url: "https://example.test/user",
+        title: "User",
+        active: true,
+      },
+    ],
+    async ({ space, services }) => {
+      let stalePage;
+      await inMcp([space], async () => {
+        const task = createTaskSpaceHandle(space, services);
+        await initializeTaskSpaceHandle(task, { created: true });
+        stalePage = task.page("p1");
+        await task.finish({ keep: ["p1"] });
+        assert.equal(isMcpFinishedWithKept(11), false);
+        assert.equal(
+          formatRoundStatus([]).line,
+          '[11 "UserWork" finished: p1 "User"]\n',
+        );
+      });
+
+      await inMcp([space], async () => {
+        await assert.rejects(useTaskSpace(11), (error) => {
+          assert.equal(error.error_code, "EGO_TASK_SPACE_INACTIVE");
+          assert.match(
+            error.message,
+            /This workspace belongs to the user \(or was stopped earlier\)/,
+          );
+          return true;
+        });
+        await assert.rejects(stalePage.url(), (error) => {
+          assert.match(
+            error.message,
+            /This Page belongs to a finished task \(workspace 11\)\. Only if the user explicitly asks to continue here, re-open the workspace with await takeOverTaskSpace\(11\)/,
+          );
+          return true;
+        });
+      });
+    },
+  );
+
+  // Closed space (finish({ keep: [] })) never suggests takeOverTaskSpace.
+  await withMcpFinishedSpace(
+    { id: 12, name: "ClosedWork", ownership: "agent", createdBy: "agent" },
+    [
+      {
+        targetId: "t12",
+        url: "https://example.test/closed",
+        title: "Closed",
+        active: true,
+      },
+    ],
+    async ({ space, services }) => {
+      let stalePage;
+      await inMcp([space], async () => {
+        const task = createTaskSpaceHandle(space, services);
+        await initializeTaskSpaceHandle(task, { created: true });
+        stalePage = task.page("p1");
+        const receipt = await task.finish({ keep: [] });
+        assert.equal(receipt.closedSpace, true);
+        assert.equal(isMcpFinishedWithKept(12), false);
+      });
+
+      await inMcp([], async () => {
+        await assert.rejects(stalePage.url(), (error) => {
+          assert.equal(
+            error.message,
+            "This Page belongs to a finished task. Get fresh authorization before starting a new task.",
+          );
+          return true;
+        });
+      });
+    },
+  );
+
+  // External closure observed via listTaskSpaces prunes finished-with-kept state.
+  await withMcpFinishedSpace(
+    { id: 13, name: "PrunedWork", ownership: "agent", createdBy: "agent" },
+    [
+      {
+        targetId: "t13",
+        url: "https://example.test/pruned",
+        title: "Pruned",
+        active: true,
+      },
+    ],
+    async ({ space, services }) => {
+      await inMcp([space], async () => {
+        const task = createTaskSpaceHandle(space, services);
+        await initializeTaskSpaceHandle(task, { created: true });
+        await task.finish({ keep: ["p1"] });
+        assert.equal(isMcpFinishedWithKept(13), true);
+      });
+
+      await inMcp([], async () => {
+        await listTaskSpaces();
+        assert.equal(isMcpFinishedWithKept(13), false);
+      });
+    },
+  );
 });

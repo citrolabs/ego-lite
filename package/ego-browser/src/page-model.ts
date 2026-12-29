@@ -141,7 +141,14 @@ import {
   endTurnAfterHandoff,
   reserveScreenshot,
 } from "./output-sink.js";
-import { checkTurn, isMcpTurn, sessionTurn } from "./session-turn.js";
+import {
+  checkTurn,
+  clearMcpFinishedWithKept,
+  isMcpFinishedWithKept,
+  isMcpTurn,
+  recordMcpFinishedWithKept,
+  sessionTurn,
+} from "./session-turn.js";
 import {
   addRoundStatusPage,
   confirmsClosure,
@@ -1185,7 +1192,7 @@ class TaskSpace {
   /** Popup adoptions started by Target.targetCreated, in event order. */
   #popupDiscovery: Promise<void> = Promise.resolve();
   #backgroundDiscoveryInitialized = false;
-  #finished = false;
+  #finished: false | "closed" | "retained" = false;
 
   constructor(descriptor: TaskSpaceDescriptor, services: PageModelServices) {
     this.taskId = descriptor.taskId;
@@ -1220,7 +1227,7 @@ class TaskSpace {
   }
 
   /** Whether finish() ended this handle's task. Internal. */
-  get [finishedTaskToken](): boolean {
+  get [finishedTaskToken](): false | "closed" | "retained" {
     return this.#finished;
   }
 
@@ -1542,6 +1549,7 @@ class TaskSpace {
       if (nothingLeft && protectedTabCount === 0) {
         await this.#services.closeTaskSpace();
         recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
+        clearMcpFinishedWithKept(this.id);
         await this.#discardTerminalState();
         return {
           spaceId: this.spaceId,
@@ -1568,6 +1576,14 @@ class TaskSpace {
         pages: kept,
         createdByUser: this.createdBy === "user",
       });
+      if (
+        this.createdBy !== "user" &&
+        kept.some((page) => page.openedBy === "agent")
+      ) {
+        recordMcpFinishedWithKept(this.id);
+      } else {
+        clearMcpFinishedWithKept(this.id);
+      }
       await this.#discardTerminalState({ retain: true });
       return {
         spaceId: this.spaceId,
@@ -1626,6 +1642,7 @@ class TaskSpace {
       await this.#services.closeTaskSpace();
       if (isMcpTurn())
         recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
+      clearMcpFinishedWithKept(this.id);
       await this.#discardTerminalState();
     });
   }
@@ -1633,7 +1650,7 @@ class TaskSpace {
   async #discardTerminalState(
     options: { retain?: boolean } = {},
   ): Promise<void> {
-    this.#finished = true;
+    this.#finished = options.retain ? "retained" : "closed";
     if (options.retain) {
       await this.#services.ledger.retainForUser(this.spaceId);
     } else {
@@ -3393,10 +3410,11 @@ class Page {
   }
 
   async #resolve(mode?: "snapshot"): Promise<PageTarget> {
-    if (this.#task[finishedTaskToken]) {
+    const finished = this.#task[finishedTaskToken];
+    if (finished) {
       throw new Error(
         isMcpTurn()
-          ? "This Page belongs to a finished task. Get fresh authorization before starting a new task."
+          ? finishedPageMcpMessage(this.spaceId, this.label, finished)
           : `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
       );
     }
@@ -5134,6 +5152,23 @@ function isThenable(value: unknown): boolean {
   );
 }
 
+function finishedPageMcpMessage(
+  spaceId: number,
+  label: string,
+  finished: "closed" | "retained",
+): string {
+  if (finished === "closed") {
+    return "This Page belongs to a finished task. Get fresh authorization before starting a new task.";
+  }
+  if (isMcpFinishedWithKept(spaceId)) {
+    return `This Page belongs to a finished task (workspace ${spaceId}). Re-open the workspace with await takeOverTaskSpace(${spaceId}) and get a fresh Page handle (do not open a duplicate workspace).`;
+  }
+  if (sessionTurn.getStore()?.observedTasks?.get(spaceId) === "used") {
+    return `This Page belongs to a finished task (workspace ${spaceId}). Get a fresh Page handle from your active task (for example, task.page(${JSON.stringify(label)}) or task.pages()) instead of reusing the old Page variable.`;
+  }
+  return `This Page belongs to a finished task (workspace ${spaceId}). Only if the user explicitly asks to continue here, re-open the workspace with await takeOverTaskSpace(${spaceId}) and get a fresh Page handle (do not open a duplicate workspace).`;
+}
+
 function pageBudgetError(
   task: TaskSpace,
   limit: number,
@@ -5155,6 +5190,7 @@ function pageBudgetError(
     limit,
     [
       `Page budget reached (${entries.length}/${limit}) in space ${JSON.stringify(task.name)}.`,
+      'Close finished Pages with await page.close(), and reuse existing Pages (createTaskSpace() already opens task.page("p1")) instead of opening extra tabs.',
       "",
       ...lines,
       "",

@@ -20,6 +20,39 @@ export function isMcpTurn(): boolean {
   return sessionTurn.getStore()?.mcpRequestId !== undefined;
 }
 
+// Workspaces this persistent MCP session itself finished with kept agent Pages
+// (createdBy !== "user" and closedSpace === false). Distinct from user-created
+// workspaces and workspaces stopped by the user, which share ownership === "user".
+const mcpFinishedWithKeptSpaces = new Set<number>();
+
+export function recordMcpFinishedWithKept(spaceId: number): void {
+  const turn = sessionTurn.getStore();
+  if (!turn?.mcpRequestId || turn.signal.aborted) return;
+  mcpFinishedWithKeptSpaces.add(spaceId);
+}
+
+export function clearMcpFinishedWithKept(spaceId: number): void {
+  mcpFinishedWithKeptSpaces.delete(spaceId);
+}
+
+export function isMcpFinishedWithKept(spaceId: number): boolean {
+  return mcpFinishedWithKeptSpaces.has(spaceId);
+}
+
+export function pruneMcpFinishedWithKept(
+  spaces: { id: number; ownership?: string; createdBy?: string }[],
+): void {
+  if (mcpFinishedWithKeptSpaces.size === 0) return;
+  if (!spaces.every((space) => Number.isSafeInteger(space?.id))) return;
+  const byId = new Map(spaces.map((space) => [space.id, space]));
+  for (const id of mcpFinishedWithKeptSpaces) {
+    const space = byId.get(id);
+    if (!space || space.ownership !== "user" || space.createdBy === "user") {
+      mcpFinishedWithKeptSpaces.delete(id);
+    }
+  }
+}
+
 // Native deadlines destroy the runtime. Once the host passes request IDs
 // and can interrupt one turn and report its outcome, drop the private header
 // and SDK timer. Keep the turn signal for control checks and late callbacks.
@@ -193,6 +226,7 @@ export function stopIfTaskEnded(
   if (spaceId === undefined || !turn?.mcpRequestId) return;
   const task = turn.observedTasks?.get(spaceId);
   if (!task || task === "finished") return;
+  clearMcpFinishedWithKept(spaceId);
   turn.abort(
     Object.assign(new Error(TASK_ENDED_MESSAGE), {
       error_code: "EGO_TASK_SPACE_INACTIVE",
