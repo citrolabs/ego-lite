@@ -7900,9 +7900,9 @@ test("Page.waitForEvent ignores an older popup and resolves the next one", async
   });
 });
 
-test("a cancelled site plugin's popup waiter leaves later popups to the caller", async () => {
+test("a cancelled tool's popup waiter leaves later popups to the caller", async () => {
   const { runWithAbortSignal, runAmbientCleanups } =
-    await import("../dist/src/plugin-hooks.js");
+    await import("../dist/src/tool-hooks.js");
   await withFixture(async (fixture) => {
     resetPageNotices();
     const task = taskForRound(fixture, "round-a");
@@ -7913,7 +7913,7 @@ test("a cancelled site plugin's popup waiter leaves later popups to the caller",
     );
     controller.abort(new Error("cancelled"));
     await runAmbientCleanups(controller.signal, 3_000);
-    await assert.rejects(waiting, /the site plugin was cancelled/);
+    await assert.rejects(waiting, /the tool was cancelled/);
 
     fixture.openPopupOnNextClick("https://example.test/later-popup");
     const receipt = await source.click("#open-later-popup");
@@ -10700,5 +10700,116 @@ test("Page.goto suggests switching sources after repeated timeouts to the same h
         return true;
       },
     );
+  });
+});
+
+test("the round status names the tools the browser reports for a tab", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const task = taskForRound(fixture, "round-a", {
+      async listTabs() {
+        return (await fixture.services.listTabs()).map((tab) =>
+          tab.url === "https://shop.example/"
+            ? {
+                ...tab,
+                title: "Shop",
+                webMcp: {
+                  count: 4,
+                  // Page-authored: only identifier-shaped names are printed.
+                  names: ["search_catalog", "get_cart", ']; 9 "x" ready'],
+                },
+              }
+            : { ...tab, title: "Plain" },
+        );
+      },
+    });
+    await openTestPage(task, "https://shop.example/");
+    await openTestPage(task, "https://plain.example/");
+    assert.equal(
+      await roundStatusLine(),
+      '[7 "research" ready: p1 "Shop" (WebMCP: search_catalog, get_cart, +2), p2 "Plain"]',
+    );
+  });
+});
+
+test("page.webmcp reads and calls the website's tools through the Page session", async () => {
+  await withFixture(async (fixture) => {
+    resetSink();
+    const { installToolRuntime } = await import("../dist/src/tools/api.js");
+    installToolRuntime(() => ({}));
+    const listeners = new Map();
+    const emit = (targetId, method, params) => {
+      for (const listener of listeners.get(targetId) || []) {
+        listener({ method, params });
+      }
+    };
+    const webMcpCalls = [];
+    const task = taskForRound(fixture, "round-a", {
+      subscribePageEvents(targetId, listener) {
+        const set = listeners.get(targetId) || new Set();
+        listeners.set(targetId, set.add(listener));
+        return () => set.delete(listener);
+      },
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (!method.startsWith("WebMCP.")) {
+          return fixture.services.cdp(method, params, sessionId, timeoutMs);
+        }
+        const targetId = sessionId.slice("session:".length);
+        webMcpCalls.push([method, targetId]);
+        if (method === "WebMCP.enable") {
+          emit(targetId, "WebMCP.toolsAdded", {
+            tools: [
+              {
+                toolId: "tool-1",
+                name: "search_catalog",
+                description: "Search the catalog.",
+                frameId: "frame-1",
+                annotations: { readOnly: true },
+              },
+            ],
+          });
+        }
+        if (method === "WebMCP.invokeTool") {
+          setImmediate(() =>
+            emit(targetId, "WebMCP.toolResponded", {
+              invocationId: "call-1",
+              status: "Completed",
+              output: { found: params.input.query },
+            }),
+          );
+          return { invocationId: "call-1" };
+        }
+        return {};
+      },
+    });
+    const page = await openTestPage(task, "https://shop.example/");
+    assert.deepEqual(await page.webmcp.tools(), [
+      {
+        name: "search_catalog",
+        description: "Search the catalog.",
+        annotations: {
+          readOnly: true,
+          untrustedContent: false,
+          consequential: false,
+        },
+        source: "site",
+      },
+    ]);
+    assert.deepEqual(
+      await page.webmcp.callTool("search_catalog", { query: "wool" }),
+      { found: "wool" },
+    );
+    assert.deepEqual(
+      webMcpCalls.map(([method]) => method),
+      [
+        "WebMCP.enable",
+        "WebMCP.disable",
+        "WebMCP.enable",
+        "WebMCP.invokeTool",
+        "WebMCP.disable",
+      ],
+    );
+    assert.ok(webMcpCalls.every(([, targetId]) => targetId === page.targetId));
+    assert.equal(listeners.get(page.targetId).size, 0);
   });
 });

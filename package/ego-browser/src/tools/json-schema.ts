@@ -1,9 +1,9 @@
 /**
- * The JSON Schema subset plugin manifests use for `args` and `returns`.
+ * The JSON Schema subset toolset manifests use for `inputSchema` and `outputSchema`.
  *
- * Plugins describe their inputs and outputs so the runtime can reject bad
- * arguments before a plugin touches the site, and detect a site change when a
- * plugin returns data that no longer has the promised shape. A full JSON
+ * Toolsets describe their inputs and outputs so the runtime can reject bad
+ * arguments before a toolset touches the site, and detect a site change when a
+ * toolset returns data that no longer has the promised shape. A full JSON
  * Schema engine is not needed for that, and the SDK has no runtime
  * dependencies besides acorn, so this file implements only the keywords
  * below. Unknown keywords are ignored rather than rejected.
@@ -306,7 +306,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Compact call shape for hints: `{ user?, limit? }`. Required properties have
+ * Compact call shape: `{ user?, limit? }`. Required properties have
  * no question mark. Only top-level properties are shown.
  */
 export function schemaCallShape(schema: JsonSchema | undefined): string {
@@ -320,18 +320,18 @@ export function schemaCallShape(schema: JsonSchema | undefined): string {
 
 /**
  * An executable call: required arguments with placeholder values, e.g.
- * `await page.runPlugin("wikipedia/search", { query: "<query>" })`.
+ * `await page.webmcp.callTool("wikipedia_search", { query: "<query>" })`.
  * Optional arguments are listed separately by schemaOptionalArgs().
  */
 export function schemaCallExample(
-  ref: string,
+  name: string,
   schema: JsonSchema | undefined,
 ): string {
   const properties = schema?.properties || {};
   const required = requiredForExample(schema).filter((name) =>
     Object.hasOwn(properties, name),
   );
-  const head = `await page.runPlugin(${JSON.stringify(ref)}`;
+  const head = `await page.webmcp.callTool(${JSON.stringify(name)}`;
   if (required.length === 0) return `${head})`;
   const fields = required.map(
     (name) =>

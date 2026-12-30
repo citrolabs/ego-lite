@@ -4,7 +4,7 @@ import {
   abortableWait,
   runAsSharedWork,
   throwIfAmbientAborted,
-} from "./plugin-hooks.js";
+} from "./tool-hooks.js";
 import { state } from "./state.js";
 import {
   buildEgoError,
@@ -13,7 +13,7 @@ import {
 } from "./ego-errors.js";
 
 const DEFAULT_RESPONSE_TIMEOUT_MS = 15000;
-// A cleanup request sent after its plugin was cancelled (key up, release an
+// A cleanup request sent after its toolset was cancelled (key up, release an
 // object) may hold the caller's native gate lease while it waits; cancellation
 // can no longer end that wait, so it gets a short timeout instead.
 const CLEANUP_AFTER_CANCEL_TIMEOUT_MS = 1000;
@@ -587,7 +587,7 @@ export function subscribePageEvents(
 }
 
 /**
- * Commands a cancelled site plugin may still send: releasing input already
+ * Commands a cancelled tool may still send: releasing input already
  * pressed (key-up, mouse release, touch end/cancel, drag cancel) and undoing
  * browser state it set up (file chooser interception, remote objects). They
  * only clean up, so letting them through avoids leaving keys held or
@@ -609,9 +609,9 @@ function isAllowedAfterCancel(method: string, params: any): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Input held by cancellable code (site plugins)
+// Input held by cancellable code (tools)
 //
-// A plugin can time out between pressing and releasing input (a key-down,
+// A toolset can time out between pressing and releasing input (a key-down,
 // then a delay before its key-up). Unreferenced timers let the round's
 // process exit before the release, leaving the key or button held in the
 // browser. Input pressed under an ambient abort signal is therefore recorded
@@ -635,7 +635,7 @@ export function setGateSpaceProvider(provider: () => number | undefined) {
 const heldInput = new WeakMap<AbortSignal, Map<string, HeldInput>>();
 /**
  * The cleanup records that hold each pressed key, button or touch now. A press
- * by anyone else (the Agent, another plugin) takes it over, so a plugin's
+ * by anyone else (the Agent, another toolset) takes it over, so a toolset's
  * cleanup never releases input the new owner still holds.
  */
 const pressOwners = new Map<string, Map<string, HeldInput>>();
@@ -735,7 +735,7 @@ function trackHeldInput(
       ...target,
       params: {
         // CDP cannot cancel a press, and a release over the pressed element
-        // clicks it, so a cancelled plugin's click would still happen. The
+        // clicks it, so a cancelled toolset's click would still happen. The
         // browser clicks the common ancestor of the press and release
         // targets: release outside the viewport, where that is only <html>.
         type: "mouseReleased",
@@ -806,8 +806,8 @@ function rawCdp(
     params,
     ...(sessionId ? { sessionId } : {}),
   });
-  // A request issued by a site plugin is abandoned on the SDK side when that
-  // plugin is cancelled (the browser may still finish it): the operation
+  // A request issued by a tool is abandoned on the SDK side when that
+  // toolset is cancelled (the browser may still finish it): the operation
   // awaiting it unwinds at once and frees its gate lease in order.
   const cancelSignal = ambientAbortSignal();
   if (cancelSignal?.aborted) {
@@ -870,7 +870,7 @@ export async function browserCdp(
   timeoutMs = responseTimeoutMs(),
 ) {
   if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
-  // Once a cancelled plugin's held input was released by its cleanup, its own
+  // Once a cancelled toolset's held input was released by its cleanup, its own
   // late releases are dropped: the Agent may have pressed that key since.
   const ambient = ambientAbortSignal();
   if (
@@ -1027,7 +1027,7 @@ export async function ensureSession(
     return abortableWait(target.sessionInflight);
   }
   // Shared by every caller that needs this session: start it as shared work,
-  // so a cancelled plugin's cleanup cannot unref its timers.
+  // so a cancelled toolset's cleanup cannot unref its timers.
   target.sessionInflight = runAsSharedWork(async () => {
     try {
       if (!target.sessionId) {
@@ -1418,7 +1418,7 @@ export async function pageNetworkSessions(
 
 /**
  * Turning interception off is housekeeping, also run by a cancelled site
- * plugin's cleanup, which waits at most 3 s (runAmbientCleanups). A shorter
+ * toolset's cleanup, which waits at most 3 s (runAmbientCleanups). A shorter
  * timeout lets the request settle within that budget, so no response timer
  * outlives the cleanup and keeps the round's process alive.
  */
@@ -1467,7 +1467,7 @@ export function prepareFileChooser(
         // the native picker or changing the input's current selection.
         // Bounded like the disable below: disposal awaits it, and a stalled
         // response would otherwise hold the action's gate for the full CDP
-        // timeout, also after a cancelled site plugin reported TIMEOUT.
+        // timeout, also after a cancelled tool reported TIMEOUT.
         interception.cancelPromise = rawCdp(
           "DOM.setFileInputFiles",
           { files: [], backendNodeId: value.backendNodeId },
@@ -1480,7 +1480,7 @@ export function prepareFileChooser(
       return observed;
     },
     dispose(reason?: Error): Promise<void> {
-      // A second call (a cancelled site plugin's cleanup while the action
+      // A second call (a cancelled tool's cleanup while the action
       // disposes) waits for the disposal in progress instead of returning
       // before it finished.
       if (interception.disposal) return interception.disposal;
@@ -1513,13 +1513,13 @@ export function prepareFileChooser(
     },
   };
   target.fileChooserInterception = interception;
-  // A cancelled site plugin must not leave the Page intercepting choosers,
+  // A cancelled tool must not leave the Page intercepting choosers,
   // also after the chooser opened and before setFiles() disposed it. The
-  // cleanup stays registered until the plugin ends: dispose() waits for a
+  // cleanup stays registered until the toolset ends: dispose() waits for a
   // disposal in progress, and is a no-op once another interception replaced
   // this one.
   onAmbientCleanup(() =>
-    interception.dispose(new Error("the site plugin was cancelled")),
+    interception.dispose(new Error("the tool was cancelled")),
   );
   interception.ready = rawCdp(
     "Page.setInterceptFileChooserDialog",
@@ -1548,7 +1548,7 @@ export function prepareFileChooser(
       if (target.fileChooserInterception === interception) {
         target.fileChooserInterception = null;
         // The enable may have reached the browser although its response did
-        // not (a cancelled site plugin abandons it): turn interception off,
+        // not (a cancelled tool abandons it): turn interception off,
         // or the native file picker stays suppressed.
         void rawCdp(
           "Page.setInterceptFileChooserDialog",
@@ -1706,7 +1706,7 @@ function sharedSetupCommand(
 ): Promise<void> {
   let inflight: Promise<void> | null = target[key];
   if (!inflight) {
-    // Shared with later callers: not owned by a plugin that may be cancelled.
+    // Shared with later callers: not owned by a toolset that may be cancelled.
     inflight = runAsSharedWork(() => rawCdp(method, params, sessionId)).then(
       () => {
         if (target.sessionId === sessionId) onSuccess();
@@ -1723,7 +1723,7 @@ function sharedSetupCommand(
 
 /**
  * Bound one caller's wait without cancelling the shared CDP request. A
- * cancelled site plugin also stops waiting: it may hold the native gate, and
+ * cancelled tool also stops waiting: it may hold the native gate, and
  * the request itself keeps running for the other callers.
  */
 function waitForSharedCdpRequest(

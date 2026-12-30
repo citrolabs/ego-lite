@@ -19,8 +19,8 @@ import {
  * then emits its owned guidance once. The short-lived process makes this state
  * round-local; reset functions exist only for in-process tests.
  *
- * The round has two streams. `console.log`, `console.info`, `cliLog`, plugin
- * hints and the status line are the round's result and go to stdout.
+ * The round has two streams. `console.log`, `console.info`, `cliLog`
+ * and the status line are the round's result and go to stdout.
  * `console.warn`, `console.error` and the hard-stop guidance go to stderr,
  * where the host also reports the error that ended a script, so a caller that
  * reads only stdout gets the result without the diagnostics.
@@ -47,9 +47,9 @@ let preface: string[] = [];
 
 /**
  * Async work that runs once after the script settled and before output is
- * flushed, such as site plugin hints. It may return text, which is written
+ * flushed, such as starting background tool maintenance. It may return text, which is written
  * before the round's own output: hosts that cut long tool output keep its
- * start, so a hint after a large snapshot would never reach the Agent. A hard
+ * start, so a notice after a large snapshot would never reach the Agent. A hard
  * stop or a thrown script skips it.
  */
 export type RoundFinalizer = () => Promise<RoundFinalizerResult | undefined>;
@@ -57,7 +57,7 @@ export type RoundFinalizer = () => Promise<RoundFinalizerResult | undefined>;
 /**
  * Text to put before the round's output, and an optional `commit` that runs only once the sink has
  * accepted the text (a finalizer past its deadline is dropped and never
- * committed), for example to record a hint as shown.
+ * committed), for example to record a notice as shown.
  */
 export type RoundFinalizerResult = { text: string; commit?: () => void };
 const FINALIZER_TIMEOUT_MS = 5_000;
@@ -147,7 +147,7 @@ async function runFinalizer(finalizer: RoundFinalizer): Promise<void> {
       result.commit?.();
     }
   } catch {
-    // Finalizers add hints; their failures must not change the round.
+    // Finalizers are advisory; their failures must not change the round.
   } finally {
     clearTimeout(timer);
   }
@@ -212,8 +212,8 @@ export async function finalizeRoundStatus({
   hardStopsSuppressed += 1;
   try {
     await refreshRoundStatus();
-    // A thrown round drops its preface, so its finalizers (plugin hints,
-    // which record what they showed) must not run.
+    // A thrown round drops its preface, so its finalizers, which may record
+    // what they showed, must not run.
     if (!thrown) await runRoundFinalizers();
   } finally {
     hardStopsSuppressed -= 1;

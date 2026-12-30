@@ -7,6 +7,11 @@ import type { UnhandledPageNotice } from "./page-discovery.js";
  *
  *   [7 "research" ready: p1 "Product", p2 "Sign in" (user); 12 "quotes" closed]
  *
+ * A Page with tools lists their names, so the next script can call one with
+ * page.webmcp.callTool() without first asking what the Page offers:
+ *
+ *   [7 "shop" ready: p1 "Allbirds" (WebMCP: search_catalog, get_product, +10)]
+ *
  * Spaces are listed in the order the script first operated them and joined
  * with `; `. A `ready` or `finished` space lists its open Pages after a colon;
  * the other states list none (the user's tabs are not read). A `ready` space
@@ -28,10 +33,18 @@ export type RoundStatusPage = {
   title: string;
   targetId: string;
   openedBy: string;
-  /** Tab URL from the same inventory read (used by site plugin hints). */
+  /** Tab URL from the same inventory read (matched against toolsets). */
   url?: string;
+  /** Tools the Page offers: the website's own, then installed toolsets'. */
+  tools?: RoundStatusPageTools;
   /** Opened by the agent for the current task, as counted by the Page budget. */
   createdInTask?: boolean;
+};
+
+export type RoundStatusPageTools = {
+  /** Names safe to print; may be fewer than `count`. */
+  names: string[];
+  count: number;
 };
 
 export type RoundSpaceStatus = {
@@ -67,6 +80,14 @@ const REFRESH_TIMEOUT_MS = 1_500;
  * reminds the agent that every open Page costs memory.
  */
 const REUSE_HINT_PAGE_COUNT = 5;
+
+/**
+ * Tool names shown per Page. The line is repeated every round, so a Page with
+ * many tools lists the first ones and counts the rest; page.webmcp.tools()
+ * has them all.
+ */
+const TOOL_NAMES_SHOWN = 12;
+const TOOL_NAMES_MAX_LENGTH = 240;
 
 const touched = new Map<number, TouchedSpace>();
 const statuses = new Map<number, RoundSpaceStatus>();
@@ -166,16 +187,6 @@ export async function refreshRoundStatus(
   }
 }
 
-/** URL of a Page as read by this round's status refresh, if it was read. */
-export function roundStatusPageUrl(
-  spaceId: number,
-  targetId: string,
-): string | undefined {
-  return statuses
-    .get(spaceId)
-    ?.pages?.find((page) => page.targetId === targetId)?.url;
-}
-
 /** Whether a round-end refresh has anything to read. */
 export function roundStatusNeedsRefresh(): boolean {
   return [...touched].some(([spaceId, space]) => {
@@ -269,7 +280,24 @@ function pageTags(
   if (notice) {
     tags.push(notice.openerLabel ? `new from ${notice.openerLabel}` : "new");
   }
+  // Last, so everything after "WebMCP:" up to the bracket is tool names.
+  const tools = toolsTag(page.tools);
+  if (tools) tags.push(tools);
   return tags;
+}
+
+function toolsTag(tools: RoundStatusPageTools | undefined): string {
+  if (!tools || tools.count <= 0) return "";
+  const shown: string[] = [];
+  let length = 0;
+  for (const name of tools.names.slice(0, TOOL_NAMES_SHOWN)) {
+    if (length + name.length > TOOL_NAMES_MAX_LENGTH) break;
+    shown.push(name);
+    length += name.length + 2;
+  }
+  const rest = tools.count - shown.length;
+  if (shown.length === 0) return `WebMCP: ${tools.count} tools`;
+  return `WebMCP: ${shown.join(", ")}${rest > 0 ? `, +${rest}` : ""}`;
 }
 
 function labelNumber(label: string): number {

@@ -11,7 +11,7 @@ import { parse } from "acorn";
 import { formatCliLogValue } from "./format.js";
 import * as helpers from "./helpers.js";
 import { addPageContextHint } from "./page-context-guard.js";
-import { installBackgroundMaintenance } from "./plugins/background.js";
+import { installBackgroundMaintenance } from "./tools/background.js";
 import {
   bufferOutput,
   createRoundConsole,
@@ -97,7 +97,7 @@ async function execute(
 ) {
   resetSink();
   const ego = (globalThis as { ego?: unknown }).ego;
-  // Official plugins download in a background round, never in this one.
+  // Official toolsets download in a background round, never in this one.
   installBackgroundMaintenance(
     ego && typeof ego === "object" ? (ego as object) : undefined,
   );

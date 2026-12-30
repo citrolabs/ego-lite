@@ -20,7 +20,7 @@ import {
 import { runMain } from "./run.js";
 import { installStaleEgoBrowserGuard } from "./skill-migration.js";
 import { emitUpdateNotice } from "./update-notice.js";
-import { installBackgroundMaintenance } from "./plugins/background.js";
+import { installBackgroundMaintenance } from "./tools/background.js";
 import { installPageContextGuard } from "./page-context-guard.js";
 import { disposeDownloadArtifacts } from "./driver/downloads.js";
 
@@ -42,7 +42,7 @@ type InstallEgoSdkOptions = {
 
 export * from "./helpers.js";
 export { runMain } from "./run.js";
-// Run by the background round that plugins/background.ts starts.
+// Run by the background round that tools/background.ts starts.
 
 /** Release native callbacks before the host discards an embedded Node context. */
 export async function disposeEgoSdk(target: InstallTarget = globalThis) {
@@ -140,7 +140,7 @@ export function installEgoSdk(
     // calls execute(), so reset the per-run sink and flush it on process teardown.
     resetSink();
     installLifecycleFlush(process.stdout, process, process.stderr);
-    // Official plugins download in a background round, never in this one.
+    // Official toolsets download in a background round, never in this one.
     installBackgroundMaintenance(
       target.ego && typeof target.ego === "object" ? target.ego : undefined,
     );

@@ -1,6 +1,6 @@
 import { cdp, js } from "../cdp-eval.js";
 import { browserCdp } from "../browser-runtime.js";
-import { abortableSleep } from "../plugin-hooks.js";
+import { abortableSleep } from "../tool-hooks.js";
 import {
   buildFindElementJs,
   ElementResolutionError,

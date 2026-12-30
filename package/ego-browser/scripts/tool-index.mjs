@@ -1,6 +1,6 @@
-// Builds an official-style plugin index from plugin directories, for the unit
+// Builds an official-style toolset index from toolset directories, for the unit
 // tests and the real-browser E2E suite. The official index itself is built and
-// published by citrolabs/ego-plugins (scripts/build-index.mjs); this builder
+// published by citrolabs/ego-tools (scripts/build-index.mjs); this builder
 // writes the same layout but takes the file selection and the integrity hash
 // from the SDK runtime, so the fixtures always match what the runtime checks.
 // Import it after `npm run build`.
@@ -18,15 +18,15 @@ import { join } from "node:path";
 import {
   bundleIntegrity,
   compareVersions,
-} from "../dist/src/plugins/manifest.js";
-import { bundleFromDirectory } from "../dist/src/plugins/store.js";
+} from "../dist/src/tools/manifest.js";
+import { bundleFromDirectory } from "../dist/src/tools/store.js";
 
 /**
- * Add every plugin directory under `sourceDir` to the index in `outDir`.
+ * Add every toolset directory under `sourceDir` to the index in `outDir`.
  * Bundles already in `outDir/bundles` stay listed, so a test can publish
- * several versions of one plugin.
+ * several versions of one toolset.
  */
-export function buildPluginIndex({ sourceDir, outDir }) {
+export function buildToolIndex({ sourceDir, outDir }) {
   const bundlesDir = join(outDir, "bundles");
   mkdirSync(bundlesDir, { recursive: true });
   for (const name of readdirSync(sourceDir).sort()) {
@@ -47,31 +47,34 @@ export function buildPluginIndex({ sourceDir, outDir }) {
     writeFileSync(file, `${JSON.stringify(bundle)}\n`);
   }
 
-  const plugins = new Map();
+  const toolsets = new Map();
   for (const name of readdirSync(bundlesDir).sort()) {
     if (!name.endsWith(".json")) continue;
     const bundle = JSON.parse(readFileSync(join(bundlesDir, name), "utf8"));
     const { manifest } = bundle;
-    const entry = plugins.get(manifest.id) || { id: manifest.id, versions: [] };
+    const entry = toolsets.get(manifest.id) || {
+      id: manifest.id,
+      versions: [],
+    };
     entry.versions.push({
       version: manifest.version,
       integrity: bundleIntegrity(bundle),
       bundle: `bundles/${name}`,
       manifest,
     });
-    plugins.set(manifest.id, entry);
+    toolsets.set(manifest.id, entry);
   }
   const index = {
-    format: 1,
-    plugins: [...plugins.values()].map((plugin) => {
-      plugin.versions.sort((a, b) => compareVersions(b.version, a.version));
-      const latest = plugin.versions[0].manifest;
+    format: 2,
+    toolsets: [...toolsets.values()].map((toolset) => {
+      toolset.versions.sort((a, b) => compareVersions(b.version, a.version));
+      const latest = toolset.versions[0].manifest;
       return {
-        id: plugin.id,
+        id: toolset.id,
         name: latest.name,
         description: latest.description,
         domains: latest.domains,
-        versions: plugin.versions,
+        versions: toolset.versions,
       };
     }),
   };

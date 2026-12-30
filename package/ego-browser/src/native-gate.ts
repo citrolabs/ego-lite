@@ -11,7 +11,7 @@ import {
   ambientAbortSignal,
   runAsSharedWork,
   throwIfAmbientAborted,
-} from "./plugin-hooks.js";
+} from "./tool-hooks.js";
 
 type SpaceScope = {
   spaceId: number;
@@ -145,7 +145,7 @@ export class NativeOperationGate {
           options.sessionTimeoutMs,
         );
       } catch (error) {
-        // A cancelled plugin stops waiting for the session, but the shared
+        // A cancelled toolset stops waiting for the session, but the shared
         // attachment goes on sending setup commands (Page.enable, ...) to
         // this space's Page: keep the space selected until it ends.
         if (ambientAbortSignal()?.aborted) {
@@ -201,7 +201,7 @@ export class NativeOperationGate {
     options: WithSpaceOptions,
     operation: () => T | Promise<T>,
   ): Promise<T> {
-    // Code running under an ambient abort signal (a site plugin) gives up
+    // Code running under an ambient abort signal (a tool) gives up
     // queued operations when it is cancelled, before they reach the browser.
     const ambient = ambientAbortSignal();
     const signal =
@@ -216,7 +216,7 @@ export class NativeOperationGate {
     );
     let releaseWhenSelected = false;
     try {
-      // Selection may stall; a cancelled plugin stops waiting for it, but the
+      // Selection may stall; a cancelled toolset stops waiting for it, but the
       // lease stays held until the selection settles, so a late selection
       // cannot switch the space under the next holder's operation.
       try {
@@ -225,7 +225,7 @@ export class NativeOperationGate {
         if (ambientAbortSignal()?.aborted) releaseWhenSelected = true;
         throw error;
       }
-      // Selecting the space can take a while; a plugin cancelled meanwhile
+      // Selecting the space can take a while; a toolset cancelled meanwhile
       // must not start its operation now.
       throwIfAmbientAborted();
       const acquired: GateOwnership = { spaceId, active: true, lease };
@@ -233,7 +233,7 @@ export class NativeOperationGate {
         try {
           // The lease is held until the operation settles, so its state
           // changes (ledger writes, page creation) keep their order. A
-          // cancelled plugin's operation settles quickly: its pending CDP
+          // cancelled toolset's operation settles quickly: its pending CDP
           // requests are abandoned on cancellation (see rawCdp()).
           return await operation();
         } finally {
@@ -305,7 +305,7 @@ export class NativeOperationGate {
   #join(spaceId: number, mode: GateMode, targetId: string | undefined): Lease {
     if (!this.#lease) {
       // Selection serves the next holder, which may not be cancelled even if
-      // the holder releasing the lease (a timed-out plugin) is.
+      // the holder releasing the lease (a timed-out toolset) is.
       const ready = Promise.resolve().then(() =>
         runAsSharedWork(() => this.#services.selectSpace(spaceId)),
       ) as Promise<void>;

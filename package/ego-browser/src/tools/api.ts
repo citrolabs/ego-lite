@@ -1,18 +1,17 @@
-import { setPageTouchedListener, setPluginRunner } from "../plugin-hooks.js";
+import { setPageToolsRuntime } from "../tool-hooks.js";
 import {
-  describePlugin,
-  filterPlugins,
-  knownPlugins,
-  type PluginInfo,
+  describeToolset,
+  filterToolsets,
+  knownToolsets,
+  type ToolsetInfo,
 } from "./catalog.js";
-import { PluginError } from "./errors.js";
+import { ToolError } from "./errors.js";
 import {
-  maintainPlugins,
+  maintainToolsets,
   nextOfficialStep,
   type MaintenanceResult,
 } from "./maintenance.js";
 import { requireSitePlugins } from "./feature.js";
-import { notePageTouched } from "./hints.js";
 import { apiIncompatibility } from "./manifest.js";
 import {
   bundleFromOrigin,
@@ -28,13 +27,14 @@ import {
   refreshOfficialIndex,
   removeInstalled,
   resolveInstalled,
-  scanLocalPlugins,
+  scanLocalToolsets,
   uninstallDelisted,
 } from "./store.js";
-import { runPluginCommand, setPluginHelperContext } from "./runtime.js";
+import { callPageTool, listPageTools, toolsetToolNames } from "./page-tools.js";
+import { setToolHelperContext } from "./runtime.js";
 
 /**
- * Agent-facing plugin management. These run inside the heredoc like every
+ * Agent-facing toolset management. These run inside the heredoc like every
  * other helper; there are no CLI subcommands, so nothing depends on the
  * launcher that embeds this SDK.
  */
@@ -42,64 +42,73 @@ import { runPluginCommand, setPluginHelperContext } from "./runtime.js";
 const INDEX_REFRESH_MS = 10_000;
 const INSTALL_TIMEOUT_MS = 60_000;
 
-/** Wire the plugin runtime into the Page model and helper context. */
-export function installPluginRuntime(
+/** Wire the toolset runtime into the Page model and helper context. */
+export function installToolRuntime(
   helperContext: () => Record<string, unknown>,
 ): void {
-  setPluginHelperContext(helperContext);
-  setPluginRunner(async (page, task, ref, args, options) => {
-    await requireSitePlugins();
-    return runPluginCommand(page as never, task as never, ref, args, options);
+  setToolHelperContext(helperContext);
+  setPageToolsRuntime({
+    list: (site) => listPageTools(site as never),
+    call: (page, task, site, name, input, options) =>
+      callPageTool(
+        page as never,
+        task as never,
+        site as never,
+        name,
+        input,
+        options,
+      ),
+    toolsetToolNames,
   });
-  setPageTouchedListener(notePageTouched);
 }
 
 /**
- * List site plugins: installed, local, and official ones still downloading
- * in the background (installed: false). Pass a URL or hostname to see the
- * plugins for that site, or { query } to search.
+ * List toolsets: installed, local, and official ones still downloading in the
+ * background (installed: false), each with its tools. Pass a URL or hostname
+ * to see the toolsets for that site, or { query } to search. A Page's tools,
+ * the website's own included, are listed by page.webmcp.tools().
  * @param {string|{query?:string,url?:string}} [filter] URL, hostname, or search options.
- * @returns {Promise<Array<object>>} Plugins with their commands and call signatures.
+ * @returns {Promise<Array<object>>} Toolsets with their tools and call signatures.
  */
-export async function plugins(
+export async function listTools(
   filter?: string | { query?: string; url?: string },
-): Promise<PluginInfo[]> {
-  return filterPlugins(knownPlugins(), filter).map(describePlugin);
+): Promise<ToolsetInfo[]> {
+  return filterToolsets(knownToolsets(), filter).map(describeToolset);
 }
 
 /**
- * Install a site plugin. An official id installs from the official index.
+ * Install a toolset. An official id installs from the official index.
  * Anything else (an absolute directory, a bundle URL, a .git URL, or
  * github:owner/repo[/path][#ref]) is third-party: it runs with the same power
  * as your own scripts, so install one only when the user explicitly asked
- * and pass { allowThirdParty: true }. Third-party plugins never auto-update.
- * @param {string} source Official plugin id or third-party source.
+ * and pass { allowThirdParty: true }. Third-party toolsets never auto-update.
+ * @param {string} source Official toolset id or third-party source.
  * @param {{allowThirdParty?:boolean}} [options]
- * @returns {Promise<object>} The installed plugin.
+ * @returns {Promise<object>} The installed toolset.
  */
-export async function installPlugin(
+export async function installTools(
   source: string,
   options: { allowThirdParty?: boolean } = {},
-): Promise<PluginInfo> {
+): Promise<ToolsetInfo> {
   if (typeof source !== "string" || !source) {
     throw new TypeError(
-      "installPlugin(source, { allowThirdParty? }) needs a source string",
+      "installTools(source, { allowThirdParty? }) needs a source string",
     );
   }
   for (const key of Object.keys(options || {})) {
     if (key !== "allowThirdParty") {
-      throw new TypeError(`installPlugin received unknown option: ${key}`);
+      throw new TypeError(`installTools received unknown option: ${key}`);
     }
   }
   const refresh = await refreshOfficialIndex(INDEX_REFRESH_MS);
   const catalog = loadOfficialCatalog();
-  if (catalog.plugins.has(source)) {
+  if (catalog.toolsets.has(source)) {
     const version = pickOfficialVersion(catalog, source);
     if (!version) {
-      throw new PluginError(
-        "PLUGIN_NOT_FOUND",
+      throw new ToolError(
+        "TOOL_NOT_FOUND",
         `no version of ${source} runs on this ego-browser; update Ego Lite`,
-        { plugin: source },
+        { tool: source },
       );
     }
     try {
@@ -115,26 +124,26 @@ export async function installPlugin(
   if (/^[a-z0-9][a-z0-9.-]*$/.test(source)) {
     // Without an index the SDK cannot tell whether the id is official.
     if (!catalog.indexed) {
-      throw new PluginError(
-        "PLUGIN_INSTALL_FAILED",
-        `the official plugin index is unavailable (${refresh.error ?? "not fetched"}), so ${source} cannot be installed now`,
-        { plugin: source },
+      throw new ToolError(
+        "TOOL_INSTALL_FAILED",
+        `the official toolset index is unavailable (${refresh.error ?? "not fetched"}), so ${source} cannot be installed now`,
+        { tool: source },
       );
     }
-    throw new PluginError(
-      "PLUGIN_NOT_FOUND",
-      `${source} is not an official plugin id`,
-      { plugin: source, nextStep: "Run plugins() to list official plugins." },
+    throw new ToolError(
+      "TOOL_NOT_FOUND",
+      `${source} is not an official toolset id`,
+      { tool: source, nextStep: "Run listTools() to list official toolsets." },
     );
   }
   if (options.allowThirdParty !== true) {
-    throw new PluginError(
-      "PLUGIN_INSTALL_FAILED",
-      `${source} is a third-party plugin. It is not reviewed by Ego and runs with the same access as your own scripts, including the user's signed-in sites`,
+    throw new ToolError(
+      "TOOL_INSTALL_FAILED",
+      `${source} is a third-party toolset. It is not reviewed by Ego and runs with the same access as your own scripts, including the user's signed-in sites`,
       {
-        plugin: source,
+        tool: source,
         nextStep:
-          "Install it only if the user explicitly asked for this plugin, by calling installPlugin(source, { allowThirdParty: true }).",
+          "Install it only if the user explicitly asked for this toolset, by calling installTools(source, { allowThirdParty: true }).",
       },
     );
   }
@@ -146,44 +155,46 @@ export async function installPlugin(
     throw installFailure(source, error);
   }
   const id = bundle.manifest.id;
-  if (catalog.plugins.has(id)) {
-    throw new PluginError(
-      "PLUGIN_INSTALL_FAILED",
-      `${source} declares id ${id}, which belongs to an official plugin`,
+  if (catalog.toolsets.has(id)) {
+    throw new ToolError(
+      "TOOL_INSTALL_FAILED",
+      `${source} declares id ${id}, which belongs to an official toolset`,
       {
-        plugin: id,
-        nextStep: `Use the official plugin: installPlugin(${JSON.stringify(id)}).`,
+        tool: id,
+        nextStep: `Use the official toolset: installTools(${JSON.stringify(id)}).`,
       },
     );
   }
   const incompatible = apiIncompatibility(bundle.manifest);
   if (incompatible) {
-    throw new PluginError("PLUGIN_INSTALL_FAILED", incompatible, {
-      plugin: id,
-      nextStep: "Update Ego Lite, or install an older version of the plugin.",
+    throw new ToolError("TOOL_INSTALL_FAILED", incompatible, {
+      tool: id,
+      nextStep: "Update Ego Lite, or install an older version of the toolset.",
     });
   }
-  if (scanLocalPlugins().plugins.some((plugin) => plugin.manifest.id === id)) {
-    throw new PluginError(
-      "PLUGIN_INSTALL_FAILED",
-      `a local plugin already uses id ${id}; local plugins take precedence`,
+  if (
+    scanLocalToolsets().toolsets.some((toolset) => toolset.manifest.id === id)
+  ) {
+    throw new ToolError(
+      "TOOL_INSTALL_FAILED",
+      `a local toolset already uses id ${id}; local toolsets take precedence`,
       {
-        plugin: id,
+        tool: id,
         nextStep:
           "Remove the local copy first if you want the installed version.",
       },
     );
   }
-  const existing = readLock().plugins[id];
+  const existing = readLock().toolsets[id];
   // Checked against the lockfile too: with the official index off or not
   // fetched yet, the catalog check above cannot see an installed official.
   if (existing?.source === "official") {
-    throw new PluginError(
-      "PLUGIN_INSTALL_FAILED",
-      `third-party plugin ${id} uses the id of an installed official plugin`,
+    throw new ToolError(
+      "TOOL_INSTALL_FAILED",
+      `third-party toolset ${id} uses the id of an installed official toolset`,
       {
-        plugin: id,
-        nextStep: `Use the official ${id} plugin, or give the third-party plugin another id.`,
+        tool: id,
+        nextStep: `Use the official ${id} toolset, or give the third-party toolset another id.`,
       },
     );
   }
@@ -193,12 +204,12 @@ export async function installPlugin(
     existing.origin &&
     existing.origin !== source
   ) {
-    throw new PluginError(
-      "PLUGIN_INSTALL_FAILED",
-      `plugin id ${id} is already installed from ${existing.origin}`,
+    throw new ToolError(
+      "TOOL_INSTALL_FAILED",
+      `toolset id ${id} is already installed from ${existing.origin}`,
       {
-        plugin: id,
-        nextStep: `Run removePlugin(${JSON.stringify(id)}) first if the user wants to replace it.`,
+        tool: id,
+        nextStep: `Run removeTools(${JSON.stringify(id)}) first if the user wants to replace it.`,
       },
     );
   }
@@ -207,27 +218,27 @@ export async function installPlugin(
 }
 
 /**
- * Update official plugins to their newest version, or re-fetch a third-party
- * plugin from where it was installed. An official plugin the official index
+ * Update official toolsets to their newest version, or re-fetch a third-party
+ * toolset from where it was installed. An official toolset the official index
  * no longer lists is uninstalled (status "removed").
- * @param {string} [id] Plugin id; omit to update every installed plugin.
+ * @param {string} [id] Toolset id; omit to update every installed toolset.
  * @returns {Promise<Array<{id:string,from?:string,to?:string,status:string}>>}
  */
 /**
- * Another round removed or changed the plugin while its bundle downloaded;
+ * Another round removed or changed the toolset while its bundle downloaded;
  * installing now would undo that.
  */
 const CHANGED_WHILE_DOWNLOADING =
   "skipped: removed or changed while downloading";
 
-export async function updatePlugin(id?: string) {
+export async function updateTools(id?: string) {
   const refresh = await refreshOfficialIndex(INDEX_REFRESH_MS);
   const catalog = loadOfficialCatalog();
   const lock = readLock();
-  const ids = id ? [id] : Object.keys(lock.plugins);
-  if (id && !lock.plugins[id]) {
-    throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
-      plugin: id,
+  const ids = id ? [id] : Object.keys(lock.toolsets);
+  if (id && !lock.toolsets[id]) {
+    throw new ToolError("TOOL_NOT_FOUND", `${id} is not installed`, {
+      tool: id,
     });
   }
   const results: Array<{
@@ -236,13 +247,13 @@ export async function updatePlugin(id?: string) {
     to?: string;
     status: string;
   }> = [];
-  for (const pluginId of ids) {
-    const entry = lock.plugins[pluginId];
+  for (const toolsetId of ids) {
+    const entry = lock.toolsets[toolsetId];
     try {
       if (entry.source === "official" && !refresh.ok) {
         // A cached index may be stale: do not report "up to date" from it.
         results.push({
-          id: pluginId,
+          id: toolsetId,
           from: entry.version,
           status: `failed: the official index could not be refreshed: ${refresh.error}`,
         });
@@ -250,20 +261,20 @@ export async function updatePlugin(id?: string) {
       }
       if (entry.source === "official") {
         // The same decisions background maintenance makes, applied now.
-        if (isDelisted(catalog, pluginId, entry)) {
+        if (isDelisted(catalog, toolsetId, entry)) {
           results.push({
-            id: pluginId,
+            id: toolsetId,
             from: entry.version,
-            status: uninstallDelisted(pluginId, entry)
+            status: uninstallDelisted(toolsetId, entry)
               ? "removed"
               : "skipped: changed meanwhile",
           });
           continue;
         }
-        const step = nextOfficialStep(catalog, pluginId, entry);
+        const step = nextOfficialStep(catalog, toolsetId, entry);
         if (!step) {
           results.push({
-            id: pluginId,
+            id: toolsetId,
             from: entry.version,
             status: "up to date",
           });
@@ -275,7 +286,7 @@ export async function updatePlugin(id?: string) {
           entry,
         );
         results.push({
-          id: pluginId,
+          id: toolsetId,
           from: entry.version,
           to: installed ? step.version.version : undefined,
           status: installed ? step.status : CHANGED_WHILE_DOWNLOADING,
@@ -283,7 +294,7 @@ export async function updatePlugin(id?: string) {
       } else {
         if (!entry.origin) {
           results.push({
-            id: pluginId,
+            id: toolsetId,
             from: entry.version,
             status: "no origin recorded",
           });
@@ -293,7 +304,7 @@ export async function updatePlugin(id?: string) {
           parseThirdPartyOrigin(entry.origin),
           INSTALL_TIMEOUT_MS,
         );
-        if (bundle.manifest.id !== pluginId) {
+        if (bundle.manifest.id !== toolsetId) {
           throw new Error(
             `${entry.origin} now declares id ${bundle.manifest.id}`,
           );
@@ -307,7 +318,7 @@ export async function updatePlugin(id?: string) {
           entry,
         );
         results.push({
-          id: pluginId,
+          id: toolsetId,
           from: entry.version,
           to: next?.version,
           status: !next
@@ -319,7 +330,7 @@ export async function updatePlugin(id?: string) {
       }
     } catch (error) {
       results.push({
-        id: pluginId,
+        id: toolsetId,
         from: entry.version,
         status: `failed: ${(error as Error)?.message || String(error)}`,
       });
@@ -329,37 +340,37 @@ export async function updatePlugin(id?: string) {
 }
 
 /**
- * Remove an installed plugin. A removed official plugin is not downloaded
- * again until installPlugin(id); local plugins are removed by deleting their
+ * Remove an installed toolset. A removed official toolset is not downloaded
+ * again until installTools(id); local toolsets are removed by deleting their
  * directory.
- * @param {string} id Plugin id.
+ * @param {string} id Toolset id.
  * @returns {Promise<boolean>} Whether anything was removed.
  */
-export async function removePlugin(id: string): Promise<boolean> {
+export async function removeTools(id: string): Promise<boolean> {
   return removeInstalled(id);
 }
 
 /**
- * Download and update official plugins now: install the ones the user did not
+ * Download and update official toolsets now: install the ones the user did not
  * remove, update installed ones to their newest version, reinstall modified
- * files, and uninstall official plugins the index no longer lists. Ego runs this in a background round
- * on its own; call it only when the user asks to refresh plugins.
- * Returns one entry per plugin it changed or failed to change.
+ * files, and uninstall official toolsets the index no longer lists. Ego runs this in a background round
+ * on its own; call it only when the user asks to refresh toolsets.
+ * Returns one entry per toolset it changed or failed to change.
  */
-export async function runPluginMaintenance(): Promise<MaintenanceResult[]> {
-  return maintainPlugins();
+export async function runToolMaintenance(): Promise<MaintenanceResult[]> {
+  return maintainToolsets();
 }
 
-function infoFor(id: string): PluginInfo {
-  const known = knownPlugins().find((plugin) => plugin.id === id);
-  if (known) return describePlugin(known);
+function infoFor(id: string): ToolsetInfo {
+  const known = knownToolsets().find((toolset) => toolset.id === id);
+  if (known) return describeToolset(known);
   let installed;
   try {
     installed = resolveInstalled(id);
   } catch {
     // Damaged files: describe it as not installed.
   }
-  return describePlugin({
+  return describeToolset({
     id,
     source: installed?.source || "third-party",
     installed: Boolean(installed),
@@ -368,7 +379,7 @@ function infoFor(id: string): PluginInfo {
   });
 }
 
-/** Each helper first checks the browser's site plugins switch (feature.ts). */
+/** Each helper first checks the browser's tools switch (feature.ts). */
 function gated<A extends unknown[], R>(
   helper: (...args: A) => Promise<R>,
 ): (...args: A) => Promise<R> {
@@ -378,10 +389,10 @@ function gated<A extends unknown[], R>(
   };
 }
 
-export const pluginHelpers = {
-  plugins: gated(plugins),
-  installPlugin: gated(installPlugin),
-  updatePlugin: gated(updatePlugin),
-  removePlugin: gated(removePlugin),
-  runPluginMaintenance: gated(runPluginMaintenance),
+export const toolHelpers = {
+  listTools: gated(listTools),
+  installTools: gated(installTools),
+  updateTools: gated(updateTools),
+  removeTools: gated(removeTools),
+  runToolMaintenance: gated(runToolMaintenance),
 };

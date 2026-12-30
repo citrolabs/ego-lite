@@ -122,34 +122,34 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
       "Resume an Agent-owned space after user approval and return TaskSpace.",
   },
   {
-    name: "plugins",
-    signature: "await plugins(urlOrHost? | { query?, url? })",
+    name: "listTools",
+    signature: "await listTools(urlOrHost? | { query?, url? })",
     summary:
-      "List site plugins (local, installed, and official ones still downloading in the background) with their page.runPlugin calls, arguments, and result shapes.",
+      "List toolsets (local, installed, and official ones still downloading in the background) with their tools, input, and result shapes. page.webmcp.tools() lists the tools of one Page, the website's own included.",
   },
   {
-    name: "installPlugin",
-    signature: "await installPlugin(source, { allowThirdParty? })",
+    name: "installTools",
+    signature: "await installTools(source, { allowThirdParty? })",
     summary:
-      "Install an official plugin id, or a third-party directory, bundle URL, .git URL, or github:owner/repo[/path][#ref]. Third-party plugins run with your script's full access: install one only when the user explicitly asked, with allowThirdParty: true.",
+      "Install an official toolset id, or a third-party directory, bundle URL, .git URL, or github:owner/repo[/path][#ref]. Third-party toolsets run with your script's full access: install one only when the user explicitly asked, with allowThirdParty: true.",
   },
   {
-    name: "updatePlugin",
-    signature: "await updatePlugin(id?)",
+    name: "updateTools",
+    signature: "await updateTools(id?)",
     summary:
-      "Update installed plugins to their newest version now; third-party plugins update only this way.",
+      "Update installed toolsets to their newest version now; third-party toolsets update only this way.",
   },
   {
-    name: "runPluginMaintenance",
-    signature: "await runPluginMaintenance()",
+    name: "runToolMaintenance",
+    signature: "await runToolMaintenance()",
     summary:
-      "Download and update official plugins now, and uninstall ones the official index no longer lists. Ego runs this in the background on its own; call it only when the user asks to refresh plugins.",
+      "Download and update official toolsets now, and uninstall ones the official index no longer lists. Ego runs this in the background on its own; call it only when the user asks to refresh tools.",
   },
   {
-    name: "removePlugin",
-    signature: "await removePlugin(id)",
+    name: "removeTools",
+    signature: "await removeTools(id)",
     summary:
-      "Remove an installed plugin; background maintenance does not reinstall an official one until you install it again.",
+      "Remove an installed toolset; background maintenance does not reinstall an official one until you install it again.",
   },
   {
     name: "TaskSpace.spaceId",
@@ -617,10 +617,16 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
       "Set files on an intercepted chooser and return any JavaScript dialog opened by the upload.",
   },
   {
-    name: "Page.runPlugin",
-    signature: "await page.runPlugin(ref, args?, { timeout? })",
+    name: "Page.webmcp.tools",
+    signature: "await page.webmcp.tools()",
     summary:
-      'Run a site plugin command such as "x/timeline" with this Page and return its structured result. Official plugins install and update silently; errors carry a code and a Next: step. timeout defaults to 120000.',
+      'List the tools this Page offers as { name, description, inputSchema?, annotations, source }. source is "site" for a tool the website registered through WebMCP, "ego" for an official toolset and "user" for one the user installed.',
+  },
+  {
+    name: "Page.webmcp.callTool",
+    signature: "await page.webmcp.callTool(name, input?, { timeout? })",
+    summary:
+      "Call one of this Page's tools and return its result. A website's tool returns what the site returns, including a result marked isError. A missing tool, invalid input, or a tool that throws raises a ToolError with a code and a Next: step. timeout defaults to 120000.",
     options: { timeout },
   },
   {

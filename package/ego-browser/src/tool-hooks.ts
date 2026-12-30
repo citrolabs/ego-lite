@@ -1,50 +1,54 @@
 /**
- * Late-bound links between the Page model and the plugin runtime.
+ * Late-bound links between the Page model and the tool runtime.
  *
- * The plugin runtime needs the full helper context, which is assembled in
+ * The tool runtime needs the full helper context, which is assembled in
  * helpers.ts, and helpers.ts imports the Page model. Registering the runtime
  * here at load time keeps page-model.ts free of an import cycle.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
-export type PluginRunner = (
-  page: unknown,
-  task: unknown,
-  ref: unknown,
-  args: unknown,
-  options: unknown,
-) => Promise<unknown>;
+/** What `page.webmcp` does, provided by tools/page-tools.ts. */
+export type PageToolsRuntime = {
+  list(site: unknown): Promise<unknown[]>;
+  call(
+    page: unknown,
+    task: unknown,
+    site: unknown,
+    name: unknown,
+    input: unknown,
+    options: unknown,
+  ): Promise<unknown>;
+  /** Names of the toolset tools that fit each tab URL, for the status line. */
+  toolsetToolNames(urls: Array<string | undefined>): Promise<string[][]>;
+};
 
-export type PageTouchedListener = (page: unknown, task: unknown) => void;
+let pageTools: PageToolsRuntime | undefined;
 
-let runner: PluginRunner | undefined;
-let pageTouched: PageTouchedListener | undefined;
-
-export function setPluginRunner(next: PluginRunner | undefined): void {
-  runner = next;
+export function setPageToolsRuntime(next: PageToolsRuntime | undefined): void {
+  pageTools = next;
 }
 
-export function pluginRunner(): PluginRunner {
-  if (!runner) {
-    throw new Error("site plugins are not available in this ego-browser build");
+export function pageToolsRuntime(): PageToolsRuntime {
+  if (!pageTools) {
+    throw new Error("tools are not available in this ego-browser build");
   }
-  return runner;
+  return pageTools;
 }
 
-export function setPageTouchedListener(
-  next: PageTouchedListener | undefined,
-): void {
-  pageTouched = next;
-}
-
-/** Called whenever a Page resolves its tab during a round. */
-export function notifyPageTouched(page: unknown, task: unknown): void {
-  if (!pageTouched) return;
+/**
+ * Toolset tool names for each tab URL, in the same order; none when the
+ * runtime is not installed. Never rejects.
+ */
+export async function toolsetToolNamesFor(
+  urls: Array<string | undefined>,
+): Promise<string[][]> {
+  if (!pageTools) return [];
   try {
-    pageTouched(page, task);
+    return await pageTools.toolsetToolNames(urls);
   } catch {
-    // Discovery hints are advisory and must never fail a Page operation.
+    // The status line is advisory and must never fail a round.
+    return [];
   }
 }
 
@@ -52,7 +56,7 @@ const ambientAbort = new AsyncLocalStorage<AbortSignal>();
 
 /**
  * Run `fn` so that native operations it queues are cancelled when `signal`
- * aborts (a timed-out site plugin must not reach the browser later).
+ * aborts (a timed-out tool must not reach the browser later).
  */
 export function runWithAbortSignal<T>(signal: AbortSignal, fn: () => T): T {
   return ambientAbort.run(signal, fn);
@@ -64,8 +68,8 @@ export function ambientAbortSignal(): AbortSignal | undefined {
 }
 
 /**
- * Throw when the code running now belongs to a cancelled site plugin. Called
- * before every browser command and native call, so a timed-out plugin's
+ * Throw when the code running now belongs to a cancelled tool. Called
+ * before every browser command and native call, so a timed-out toolset's
  * in-flight work (activation, selector retries, input) stops at its next step
  * instead of acting after TIMEOUT was reported.
  */
@@ -76,7 +80,7 @@ export function throwIfAmbientAborted(): void {
 
 /**
  * Wait `ms` milliseconds, or reject at once when the code running now belongs
- * to a site plugin that is cancelled meanwhile. Operations hold the native
+ * to a tool that is cancelled meanwhile. Operations hold the native
  * gate while they wait (a key held with { delay }, a settle pause), so a
  * plain timer would keep the caller's next Page action queued after TIMEOUT.
  */
@@ -99,7 +103,7 @@ export function abortableSleep(ms: number): Promise<void> {
 
 /**
  * Wait for shared work (a session attachment other callers also await), but
- * stop waiting when the code running now belongs to a site plugin that is
+ * stop waiting when the code running now belongs to a tool that is
  * cancelled meanwhile. The work itself continues for the other callers. The
  * caller may hold the native gate while it waits, so without this a stalled
  * attachment kept every task space's next action queued after TIMEOUT.
@@ -134,7 +138,7 @@ const cleanedUp = new WeakSet<AbortSignal>();
 /**
  * Register how to undo browser state that code running under an ambient abort
  * signal set up and still owns, such as an armed file chooser or download
- * waiter. When that code ends, the plugin runtime awaits these cleanups
+ * waiter. When that code ends, the toolset runtime awaits these cleanups
  * outside the cancelled context, so the caller's next wait does not find the
  * Page still claimed and the round does not end before the browser is reset.
  * Returns a function that unregisters the cleanup once the state is released.
@@ -222,26 +226,26 @@ export function resetAmbientInput(signal: AbortSignal): void {
 }
 
 /**
- * Run `fn` outside any ambient abort signal: cleanup of a cancelled plugin
+ * Run `fn` outside any ambient abort signal: cleanup of a cancelled toolset
  * (releasing held input) must not be rejected by its own cancellation, nor
- * by that of an outer plugin that called it.
+ * by that of an outer toolset that called it.
  */
 export function runWithoutAbortSignal<T>(fn: () => T): T {
   return ambientAbort.exit(fn);
 }
 
 /**
- * Async context of the site plugin run that is executing now. The plugin
- * runtime uses it to find timers and handles a plugin created; shared SDK
- * work started on the plugin's behalf is excluded with runAsSharedWork().
+ * Async context of the tool run that is executing now. The toolset
+ * runtime uses it to find timers and handles a toolset created; shared SDK
+ * work started on the toolset's behalf is excluded with runAsSharedWork().
  */
-export const pluginRunContext = new AsyncLocalStorage<unknown>();
+export const toolRunContext = new AsyncLocalStorage<unknown>();
 
 /**
  * Start work whose result other callers share (a session attachment, domain
- * setup): it belongs to no plugin, so neither a plugin's cancellation nor its
- * timeout cleanup (which unrefs the plugin's handles) may affect it.
+ * setup): it belongs to no toolset, so neither a toolset's cancellation nor its
+ * timeout cleanup (which unrefs the toolset's handles) may affect it.
  */
 export function runAsSharedWork<T>(fn: () => T): T {
-  return pluginRunContext.exit(() => ambientAbort.exit(fn));
+  return toolRunContext.exit(() => ambientAbort.exit(fn));
 }

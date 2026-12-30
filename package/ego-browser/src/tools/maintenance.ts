@@ -6,11 +6,12 @@ import {
   isDelisted,
   loadOfficialCatalog,
   pickOfficialVersion,
-  pluginPaths,
+  toolPaths,
   readJsonFile,
   readLock,
   refreshOfficialIndex,
-  scanLocalPlugins,
+  removeLegacyPluginHome,
+  scanLocalToolsets,
   uninstallDelisted,
   writeJsonFile,
   type LockEntry,
@@ -18,9 +19,9 @@ import {
 } from "./store.js";
 
 /**
- * Official plugins are downloaded and updated only here, in a background
+ * Official toolsets are downloaded and updated only here, in a background
  * `ego-browser nodejs` round (see background.ts), never inside an Agent's
- * round: a round uses what is installed and runs without plugins otherwise.
+ * round: a round uses what is installed and runs without toolsets otherwise.
  */
 
 const INDEX_TIMEOUT_MS = 30_000;
@@ -42,25 +43,26 @@ export type MaintenanceResult = {
 };
 
 export function readMaintenanceState(): MaintenanceState {
-  return readJsonFile<MaintenanceState>(pluginPaths().maintenance) || {};
+  return readJsonFile<MaintenanceState>(toolPaths().maintenance) || {};
 }
 
 export function writeMaintenanceState(state: MaintenanceState): void {
   try {
-    writeJsonFile(pluginPaths().maintenance, state);
+    writeJsonFile(toolPaths().maintenance, state);
   } catch {
     // A read-only home only loses the spawn throttle.
   }
 }
 
 /**
- * Fetch the official index, then install every official plugin that is
+ * Fetch the official index, then install every official toolset that is
  * missing and bring installed ones up to date: the newest published version,
- * and a fresh copy of modified files. Installed official plugins the index no
- * longer lists are uninstalled. Plugins the user removed, local overrides and
- * third-party plugins are left alone.
+ * and a fresh copy of modified files. Installed official toolsets the index no
+ * longer lists are uninstalled. Toolsets the user removed, local overrides and
+ * third-party toolsets are left alone.
  */
-export async function maintainPlugins(): Promise<MaintenanceResult[]> {
+export async function maintainToolsets(): Promise<MaintenanceResult[]> {
+  removeLegacyPluginHome();
   const startedAt = Date.now();
   writeMaintenanceState({ ...readMaintenanceState(), startedAt });
   const results: MaintenanceResult[] = [];
@@ -70,13 +72,13 @@ export async function maintainPlugins(): Promise<MaintenanceResult[]> {
     if (!refreshed.ok) error = refreshed.error;
     const catalog = loadOfficialCatalog();
     const local = new Set(
-      scanLocalPlugins().plugins.map((plugin) => plugin.manifest.id),
+      scanLocalToolsets().toolsets.map((toolset) => toolset.manifest.id),
     );
-    for (const id of catalog.plugins.keys()) {
+    for (const id of catalog.toolsets.keys()) {
       if (local.has(id)) continue;
-      // Read per plugin: a round may pin, roll back or remove meanwhile.
+      // Read per toolset: a round may pin, roll back or remove meanwhile.
       const lock = readLock();
-      const entry = lock.plugins[id];
+      const entry = lock.toolsets[id];
       if (!entry && lock.removed?.includes(id)) continue;
       if (entry && entry.source !== "official") continue;
       const step = nextOfficialStep(catalog, id, entry);
@@ -105,7 +107,7 @@ export async function maintainPlugins(): Promise<MaintenanceResult[]> {
         });
       }
     }
-    for (const [id, entry] of Object.entries(readLock().plugins)) {
+    for (const [id, entry] of Object.entries(readLock().toolsets)) {
       if (!isDelisted(catalog, id, entry)) continue;
       try {
         if (uninstallDelisted(id, entry)) {
@@ -134,10 +136,11 @@ export async function maintainPlugins(): Promise<MaintenanceResult[]> {
 }
 
 /**
- * What to install for one official plugin, if anything: always the newest
+ * What to install for one official toolset, if anything: always the newest
  * version this SDK can run. Version numbers do not hold updates back: the
- * Agent reads a plugin's current args and result shape from its hint or
- * plugins(), and INVALID_ARGS lists them when a call no longer matches.
+ * Agent reads a tool's current input and result shape from
+ * page.webmcp.tools(), and INVALID_ARGS lists them when a call no longer
+ * matches.
  */
 export function nextOfficialStep(
   catalog: OfficialCatalog,

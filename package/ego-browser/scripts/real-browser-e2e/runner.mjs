@@ -367,7 +367,7 @@ export async function runRealBrowserE2e() {
     });
 
     await mkdir(artifactDir, { recursive: true });
-    await preparePluginFixtures(context);
+    await prepareToolsetFixtures(context);
     await writeFile(uploadPath, "ego-browser upload fixture\n", "utf8");
     await writeFile(uploadPathTwo, "second upload fixture\n", "utf8");
 
@@ -423,27 +423,27 @@ export async function runRealBrowserE2e() {
 }
 
 /**
- * An isolated plugin home with one local plugin, and an official-style index
- * built from fixtures (scripts/plugin-index.mjs). The site plugin cases point the
+ * An isolated toolset home with one local toolset, and an official-style index
+ * built from fixtures (scripts/tool-index.mjs). The tool cases point the
  * SDK at both, with the network index off, so they never touch the user's
- * plugins or the network.
+ * toolsets or the network.
  */
-async function preparePluginFixtures(context) {
-  const fixtures = join(runnerDir, "fixtures", "plugins");
-  const pluginHome = join(context.tempDir, "plugin-home");
-  const pluginIndexDir = join(context.tempDir, "official-index");
-  await cp(join(fixtures, "local"), join(pluginHome, "local"), {
+async function prepareToolsetFixtures(context) {
+  const fixtures = join(runnerDir, "fixtures", "tools");
+  const toolHome = join(context.tempDir, "toolset-home");
+  const toolIndexDir = join(context.tempDir, "official-index");
+  await cp(join(fixtures, "local"), join(toolHome, "local"), {
     recursive: true,
   });
   // Imported here: the builder reads the SDK build, which the runner makes.
-  const { buildPluginIndex } = await import("../plugin-index.mjs");
-  buildPluginIndex({
+  const { buildToolIndex } = await import("../tool-index.mjs");
+  buildToolIndex({
     sourceDir: join(fixtures, "official"),
-    outDir: pluginIndexDir,
+    outDir: toolIndexDir,
   });
   Object.assign(context, {
-    pluginHome,
-    pluginIndexPath: join(pluginIndexDir, "index.json"),
+    toolHome,
+    toolIndexPath: join(toolIndexDir, "index.json"),
   });
 }
 
