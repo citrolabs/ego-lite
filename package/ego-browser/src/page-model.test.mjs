@@ -2109,7 +2109,7 @@ test("the round status reports finish results without reading the space again", 
     await task.finish({ keep: [p1.label] });
     assert.equal(
       await roundStatusLine(),
-      '[7 "research" finished: p1 "https://example.test/one" | kept p1 for the user; when the user is done with it, claim the space and call finish({ keep: [] })]',
+      '[7 "research" finished: p1 "https://example.test/one" | kept p1 for the user; when the user is done with it (including implicit closure like deciding, buying offline, or cancelling), claim the space and call finish({ keep: [] })]',
     );
 
     const { task: claimed } = finishFixtureTask(fixture, lifecycleCalls);
@@ -2150,7 +2150,7 @@ test("the round status suggests reusing a Page once the task has five open", asy
     assert.match(
       await roundStatusLine(),
       new RegExp(
-        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); to save RAM, consider reusing ones you have already used with goto\\(\\) or closing them with page\\.close\\(\\)\\]$`,
+        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); keep at most 5 open — close finished extra Pages with page\\.close\\(\\) or reuse them with goto\\(\\)\\]$`,
       ),
       "the Page kept by finish() and the user's Page are not offered",
     );
@@ -2383,7 +2383,7 @@ test("finish keep all reports every kept Page in the status line", async () => {
     assert.equal(receipt.preservedUnmanagedCount, 0);
     assert.match(
       capturedRoundOutput(),
-      / finished: p1 "[^"]*", p2 "[^"]*" \(user\) \| kept p1 for the user; when the user is done with it, .*\]\n$/,
+      / finished: p1 "[^"]*", p2 "[^"]*" \(user\) \| kept p1 for the user; when the user is done with it \(including implicit closure like deciding, buying offline, or cancelling\), .*\]\n$/,
     );
   });
 });
@@ -9671,6 +9671,67 @@ test("a tab closed outside the runtime frees budget on the next newPage", async 
       /page p1 was closed/,
     );
   });
+});
+
+test("configured page budget silently defaults to 12 and still honors EGO_BROWSER_PAGE_BUDGET", async () => {
+  const previous = process.env.EGO_BROWSER_PAGE_BUDGET;
+  try {
+    delete process.env.EGO_BROWSER_PAGE_BUDGET;
+    await withFixture(async (fixture) => {
+      const task = taskForRound(fixture, "round-a");
+      for (let index = 0; index < 12; index += 1) {
+        await openTestPage(task, `https://example.test/page-${index + 1}`);
+      }
+      await assert.rejects(
+        () => openTestPage(task, "https://example.test/page-13"),
+        (error) => {
+          assert.equal(error.code, "EGO_PAGE_BUDGET_REACHED");
+          assert.equal(error.limit, 12);
+          assert.match(error.message, /Page budget reached \(12\/12\)/);
+          return true;
+        },
+      );
+    });
+
+    process.env.EGO_BROWSER_PAGE_BUDGET = "0";
+    await withFixture(async (fixture) => {
+      const task = taskForRound(fixture, "round-a");
+      for (let index = 0; index < 12; index += 1) {
+        await openTestPage(task, `https://example.test/fallback-${index + 1}`);
+      }
+      await assert.rejects(
+        () => openTestPage(task, "https://example.test/fallback-13"),
+        (error) => {
+          assert.equal(error.code, "EGO_PAGE_BUDGET_REACHED");
+          assert.equal(error.limit, 12);
+          return true;
+        },
+      );
+    });
+
+    process.env.EGO_BROWSER_PAGE_BUDGET = "3";
+    await withFixture(async (fixture) => {
+      const task = taskForRound(fixture, "round-a");
+      for (let index = 0; index < 3; index += 1) {
+        await openTestPage(task, `https://example.test/override-${index + 1}`);
+      }
+      await assert.rejects(
+        () => openTestPage(task, "https://example.test/override-4"),
+        (error) => {
+          assert.equal(error.code, "EGO_PAGE_BUDGET_REACHED");
+          assert.equal(error.limit, 3);
+          assert.match(error.message, /Page budget reached \(3\/3\)/);
+          return true;
+        },
+      );
+    });
+  } finally {
+    if (previous === undefined) {
+      delete process.env.EGO_BROWSER_PAGE_BUDGET;
+    } else {
+      process.env.EGO_BROWSER_PAGE_BUDGET = previous;
+    }
+  }
 });
 
 test("newPage never closes a managed page when native returns its target again", async () => {

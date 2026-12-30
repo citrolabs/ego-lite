@@ -341,7 +341,7 @@ test("MCP distinguishes session-finished-with-kept spaces from user-created and 
         assert.equal(isMcpFinishedWithKept(7), true);
         assert.equal(
           formatRoundStatus([]).line,
-          '[7 "Form" finished: p1 "Form" | kept p1 for the user; when the user is done with it, call takeOverTaskSpace(7) and finish({ keep: [] })]\n',
+          '[7 "Form" finished: p1 "Form" | kept p1 for the user; when the user is done with it (including implicit closure like deciding, buying offline, or cancelling), call takeOverTaskSpace(7) and finish({ keep: [] })]\n',
         );
 
         // Immediately reusing the stale Page in the same round must tell the agent
