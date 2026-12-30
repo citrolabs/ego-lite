@@ -630,6 +630,11 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     options: { timeout },
   },
   {
+    name: "Page.close",
+    signature: "await page.close()",
+    summary: "Close this Page after confirming its tab disappeared.",
+  },
+  {
     name: "Page.mouse.click",
     signature:
       "await page.mouse.click(x, y, { button?, clickCount?, delay?, label? })",

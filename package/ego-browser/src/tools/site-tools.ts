@@ -1,4 +1,8 @@
-import { abortableWait } from "../tool-hooks.js";
+import {
+  abortableWait,
+  onAmbientCleanup,
+  runWithoutAbortSignal,
+} from "../tool-hooks.js";
 import { ToolError } from "./errors.js";
 
 /**
@@ -20,6 +24,11 @@ export type SiteToolSession = {
   ): Promise<any>;
   /** Session events of this Page; returns the unsubscribe function. */
   subscribe(listener: (event: any) => void): () => void;
+  /**
+   * Called right before a tool of the website is invoked: from then on the
+   * page may have changed. Reading the tools does not call it.
+   */
+  invoking?(): void;
 };
 
 export type SiteTool = {
@@ -93,8 +102,9 @@ async function withWebMcp<T>(
       if (!domainMissing(error)) throw error;
     }
     // Only the main frame's tools, as Playwright's page.webmcp and the
-    // browser's tab list report them.
-    const frame = enabled ? await mainFrame(session) : undefined;
+    // browser's tab list report them. The frame is read either way: toolsets
+    // are matched by its URL, on a browser without the WebMCP domain too.
+    const frame = await mainFrame(session);
     return await fn({
       tools: [...tools.values()].filter(
         (tool) => !frame?.id || !tool.frameId || tool.frameId === frame.id,
@@ -111,9 +121,11 @@ async function withWebMcp<T>(
   } finally {
     unsubscribe();
     if (enabled) {
-      await session
-        .cdp("WebMCP.disable", {}, CANCEL_TIMEOUT_MS)
-        .catch(() => {});
+      // Outside the ambient abort signal: a cancelled calling tool must still
+      // leave the domain disabled.
+      await runWithoutAbortSignal(() =>
+        session.cdp("WebMCP.disable", {}, CANCEL_TIMEOUT_MS),
+      ).catch(() => {});
     }
   }
 }
@@ -152,6 +164,18 @@ export function callSiteTool(
         { tool: displayToolName(name) },
       );
     }
+    // Waiting for the Page and reading its tools can use up the timeout. A
+    // tool that may order or send must not start after the caller was told
+    // the call timed out.
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new ToolError(
+        "TIMEOUT",
+        `the ${timeoutMs} ms timeout passed before the website's tool could be called; it was not started`,
+        { tool: displayToolName(name) },
+      );
+    }
+    session.invoking?.();
     const { invocationId } = await session.cdp(
       "WebMCP.invokeTool",
       {
@@ -159,8 +183,11 @@ export function callSiteTool(
         ...(tool.toolId ? { toolId: tool.toolId } : { toolName: name }),
         input,
       },
-      Math.max(1, deadline - Date.now()),
+      remaining,
     );
+    // A calling tool that times out is not awaited any further, so the page's
+    // work is also stopped by the cleanup its runtime runs.
+    const forget = onAmbientCleanup(() => cancel(session, invocationId));
     let timer: ReturnType<typeof setTimeout> | undefined;
     let response: any;
     try {
@@ -178,6 +205,7 @@ export function callSiteTool(
       throw error;
     } finally {
       clearTimeout(timer);
+      forget();
     }
     if (!response) {
       await cancel(session, invocationId);
@@ -200,10 +228,15 @@ export function callSiteTool(
   });
 }
 
+/**
+ * Stop an invocation in the page. Sent outside the ambient abort signal: when
+ * the calling tool was cancelled, a CDP call under its signal is rejected
+ * before it is answered. Never rejects.
+ */
 function cancel(session: SiteToolSession, invocationId: string) {
-  return session
-    .cdp("WebMCP.cancelInvocation", { invocationId }, CANCEL_TIMEOUT_MS)
-    .catch(() => {});
+  return runWithoutAbortSignal(() =>
+    session.cdp("WebMCP.cancelInvocation", { invocationId }, CANCEL_TIMEOUT_MS),
+  ).catch(() => {});
 }
 
 async function mainFrame(

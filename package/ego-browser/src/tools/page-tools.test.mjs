@@ -16,6 +16,11 @@ import {
 } from "../../dist/src/tools/site-tools.js";
 import { parseToolName } from "../../dist/src/tools/manifest.js";
 import {
+  ambientAbortSignal,
+  runAmbientCleanups,
+  runWithAbortSignal,
+} from "../../dist/src/tool-hooks.js";
+import {
   formatRoundStatus,
   recordRoundSpaceStatus,
   resetRoundStatus,
@@ -173,12 +178,95 @@ test("a website's tools are read with the domain enabled only for the read", asy
 
 test("a browser without the WebMCP domain reads as a page without tools", async () => {
   const { access, calls } = siteSession(undefined);
-  assert.deepEqual((await access(readSiteTools)).tools, []);
+  const read = await access(readSiteTools);
+  assert.deepEqual(read.tools, []);
+  assert.equal(read.url, "https://shop.example/");
   assert.deepEqual(
     calls.map(([method]) => method),
-    ["WebMCP.enable"],
+    ["WebMCP.enable", "Page.getFrameTree"],
   );
   assert.deepEqual(await listPageTools(access), []);
+});
+
+test("toolset tools are listed on a browser without the WebMCP domain", async (t) => {
+  toolHome(t);
+  useEgo(t, true);
+  const { access } = siteSession(undefined);
+  assert.deepEqual(
+    (await listPageTools(access)).map((entry) => entry.name),
+    ["shop_search", "shop_cart"],
+  );
+});
+
+test("only an invoked website tool reports that the page may have changed", async () => {
+  let invoking = 0;
+  const { session } = siteSession([tool("search_catalog")], {
+    respond: () => ({ status: "Completed", output: "ok" }),
+  });
+  session.invoking = () => {
+    invoking += 1;
+  };
+  await readSiteTools(session);
+  assert.deepEqual(
+    (await callSiteTool(session, "shop_search", {}, 1_000, Date.now() + 1_000))
+      .found,
+    false,
+  );
+  await assert.rejects(
+    callSiteTool(session, "search_catalog", "text", 1_000, Date.now() + 1_000),
+    { code: "INVALID_ARGS" },
+  );
+  assert.equal(invoking, 0, "reading and a name the page lacks change nothing");
+  await callSiteTool(session, "search_catalog", {}, 1_000, Date.now() + 1_000);
+  assert.equal(invoking, 1);
+});
+
+test("a website's tool is not started once the timeout has passed", async () => {
+  const { session, calls } = siteSession([tool("checkout")], {
+    respond: () => ({ status: "Completed", output: "ordered" }),
+  });
+  await assert.rejects(
+    callSiteTool(session, "checkout", {}, 50, Date.now() - 1),
+    { code: "TIMEOUT", message: /it was not started/ },
+  );
+  assert.equal(
+    calls.some(([method]) => method === "WebMCP.invokeTool"),
+    false,
+  );
+});
+
+test("a cancelled calling tool still cancels the website's tool", async () => {
+  const { session, calls } = siteSession([tool("slow")]);
+  // As the browser runtime does: a CDP call under an aborted signal is
+  // rejected before it is answered.
+  const cdp = session.cdp;
+  const rejected = [];
+  session.cdp = async (method, params, timeoutMs) => {
+    if (ambientAbortSignal()?.aborted) {
+      rejected.push(method);
+      throw new Error("aborted");
+    }
+    return cdp(method, params, timeoutMs);
+  };
+  const controller = new AbortController();
+  const call = runWithAbortSignal(controller.signal, () =>
+    callSiteTool(session, "slow", {}, 60_000, Date.now() + 60_000),
+  );
+  call.catch(() => {});
+  while (!calls.some(([method]) => method === "WebMCP.invokeTool")) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort(new Error("the calling tool timed out"));
+  // What the toolset runtime awaits after a timeout.
+  await runAmbientCleanups(controller.signal);
+  assert.ok(
+    calls.some(([method]) => method === "WebMCP.cancelInvocation"),
+    "the cleanup the runtime awaits cancels the invocation",
+  );
+  await assert.rejects(call, /the calling tool timed out/);
+  assert.equal(calls.at(-1)[0], "WebMCP.disable");
+  assert.deepEqual(rejected, []);
 });
 
 test("a website's tool is invoked by the id read in the same session", async () => {

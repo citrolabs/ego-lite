@@ -752,6 +752,7 @@ type SiteToolSessionLike = {
     timeoutMs?: number,
   ): Promise<any>;
   subscribe(listener: (event: any) => void): () => void;
+  invoking?(): void;
 };
 
 type SiteToolAccessRunner = <T>(
@@ -3404,15 +3405,21 @@ class Page {
     const page = await this.#resolve();
     return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
+      // Reading the tools changes nothing, and a toolset's tool may be handed
+      // a ref: only a website's tool that ran can have changed the page.
+      let invoked = false;
       try {
         return await operation({
           cdp: (method, params = {}, timeoutMs) =>
             this.#services.cdp(method, params, sessionId, timeoutMs),
           subscribe: (listener) =>
             this.#services.subscribePageEvents(page.targetId, listener),
+          invoking: () => {
+            invoked = true;
+          },
         });
       } finally {
-        await this.#invalidateRefs(page);
+        if (invoked) await this.#invalidateRefs(page);
       }
     });
   }

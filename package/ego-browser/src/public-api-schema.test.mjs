@@ -44,6 +44,9 @@ test("the public API schema contains the v2 entry points and object methods", ()
     "Page.selectOption",
     "Page.keyboard.press",
     "Page.keyboard.paste",
+    "Page.close",
+    "Page.webmcp.tools",
+    "Page.webmcp.callTool",
   ]) {
     assert(names.has(name), `missing public API schema entry: ${name}`);
   }

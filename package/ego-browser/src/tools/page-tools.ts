@@ -18,7 +18,7 @@ import {
   type SiteTool,
   type SiteToolSession,
 } from "./site-tools.js";
-import { requestToolMaintenance } from "./background.js";
+import { maintenanceLaunched, requestToolMaintenance } from "./background.js";
 import {
   officialIndexUnavailable,
   officialIndexUrl,
@@ -124,7 +124,12 @@ export async function callPageTool(
     (await sitePluginsEnabled()) &&
     Boolean(officialIndexUrl()) &&
     officialIndexUnavailable() !== undefined;
-  if (downloading) requestToolMaintenance();
+  if (downloading) {
+    requestToolMaintenance();
+    // A round whose script does not catch this error ends at once, and
+    // would lose a launch that is still being prepared.
+    await maintenanceLaunched();
+  }
   const available = [
     ...fromSite.tools.map((tool) => displayToolName(tool.name)),
     ...(await toolsetToolsFor(fromSite.url)).map((tool) => tool.name),
