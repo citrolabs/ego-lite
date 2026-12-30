@@ -1,7 +1,7 @@
 import { writeFile } from "node:fs/promises";
 
 import { agentWorkspace, loadEnv } from "./env.js";
-import { abortableSleep } from "./plugin-hooks.js";
+import { abortableSleep } from "./tool-hooks.js";
 
 loadEnv();
 

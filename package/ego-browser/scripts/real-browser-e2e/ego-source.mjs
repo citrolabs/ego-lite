@@ -4,10 +4,10 @@ const SDK_ENV_NAMES = [
   "EGO_BROWSER_PAGE_BUDGET",
   // Set by the cases that shorten the CDP response timeout.
   "EGO_BROWSER_RESPONSE_TIMEOUT_MS",
-  // Set by every case (auto update) and the site plugin cases.
-  "EGO_BROWSER_PLUGIN_AUTO_UPDATE",
-  "EGO_BROWSER_PLUGIN_HOME",
-  "EGO_BROWSER_PLUGIN_INDEX",
+  // Set by every case (auto update) and the tool cases.
+  "EGO_BROWSER_TOOL_AUTO_UPDATE",
+  "EGO_BROWSER_TOOL_HOME",
+  "EGO_BROWSER_TOOL_INDEX",
 ];
 // Holds the values the suite found, as JSON, until the final reset.
 const SAVED_ENV = "EGO_BROWSER_E2E_SAVED_ENV";
@@ -20,7 +20,7 @@ const SAVED_ENV = "EGO_BROWSER_E2E_SAVED_ENV";
  * process, and a value a script writes to process.env stays there. Without
  * this, every later call on the machine, from any agent, would keep the
  * suite's three-Page budget, its short response timeout, and a state
- * directory that no longer exists. Values the user had set, such as a plugin
+ * directory that no longer exists. Values the user had set, such as a toolset
  * update opt-out, are restored rather than deleted.
  *
  * It runs once after the last case rather than at the end of each one: the
@@ -94,8 +94,8 @@ export function egoSource(body, context) {
     environmentScreenshotPath,
     metadataPath,
     keepTaskSpace,
-    pluginHome,
-    pluginIndexPath,
+    toolHome,
+    toolIndexPath,
   } = context;
   return `
     const { readFile, readdir, stat, writeFile } = await import("node:fs/promises");
@@ -111,15 +111,15 @@ export function egoSource(body, context) {
     const environmentScreenshotPath = ${JSON.stringify(environmentScreenshotPath)};
     const metadataPath = ${JSON.stringify(metadataPath)};
     const keepTaskSpace = ${JSON.stringify(keepTaskSpace)};
-    const pluginHome = ${JSON.stringify(pluginHome)};
+    const toolHome = ${JSON.stringify(toolHome)};
     ${saveSdkEnvironmentSource()}
 
-    // Only the site plugin cases call this, so the other cases keep the
-    // default plugin setup. The values stay in the shared process until the
-    // runner's final reset; the plugin cases run last for that reason.
-    function usePluginFixtures() {
-      process.env.EGO_BROWSER_PLUGIN_HOME = pluginHome;
-      process.env.EGO_BROWSER_PLUGIN_INDEX = ${JSON.stringify(pluginIndexPath)};
+    // Only the tool cases call this, so the other cases keep the
+    // default toolset setup. The values stay in the shared process until the
+    // runner's final reset; the toolset cases run last for that reason.
+    function useToolsetFixtures() {
+      process.env.EGO_BROWSER_TOOL_HOME = toolHome;
+      process.env.EGO_BROWSER_TOOL_INDEX = ${JSON.stringify(toolIndexPath)};
     }
 
     // Budget for a Page action that has to wheel-scroll its target into view
@@ -136,10 +136,10 @@ export function egoSource(body, context) {
     // removes them after the last case (see resetSdkEnvironmentSource).
     process.env.EGO_BROWSER_STATE_DIR = join(tempDir, "runtime-state");
     process.env.EGO_BROWSER_PAGE_BUDGET = "3";
-    // A round's end may start plugin maintenance in a background round; the
+    // A round's end may start toolset maintenance in a background round; the
     // suite turns that off except in the case that tests it, so it never
-    // works on the user's plugin directory.
-    process.env.EGO_BROWSER_PLUGIN_AUTO_UPDATE = "0";
+    // works on the user's toolset directory.
+    process.env.EGO_BROWSER_TOOL_AUTO_UPDATE = "0";
 
     // Ledger files are scoped by browser instance (this isolated state
     // directory belongs to the one ego lite instance under test) and

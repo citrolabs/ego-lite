@@ -1,6 +1,6 @@
 import { cdp } from "../cdp-eval.js";
 import { browserCdp } from "../browser-runtime.js";
-import { abortableSleep } from "../plugin-hooks.js";
+import { abortableSleep } from "../tool-hooks.js";
 import { state } from "../state.js";
 import { withHandle, resolveAndCall } from "./element-ops.js";
 import { waitForElement } from "./waits.js";

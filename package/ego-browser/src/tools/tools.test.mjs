@@ -18,30 +18,30 @@ import { promisify } from "node:util";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { buildPluginIndex } from "../../scripts/plugin-index.mjs";
-import { maintainPlugins } from "../../dist/src/plugins/maintenance.js";
+import { buildToolIndex } from "../../scripts/tool-index.mjs";
+import { maintainToolsets } from "../../dist/src/tools/maintenance.js";
 import { runMain } from "../../dist/src/run.js";
 import {
   __testing as backgroundTesting,
   installBackgroundMaintenance,
-  pluginMaintenanceRequested,
-  requestPluginMaintenance,
-  resetPluginMaintenanceRequest,
+  toolMaintenanceRequested,
+  requestToolMaintenance,
+  resetToolMaintenanceRequest,
   scheduleBackgroundMaintenance,
   windowsServerArgs,
-} from "../../dist/src/plugins/background.js";
+} from "../../dist/src/tools/background.js";
 import {
   formatSchemaIssues,
   schemaCallExample,
   schemaCallShape,
   schemaResultShape,
   validateJsonSchema,
-} from "../../dist/src/plugins/json-schema.js";
+} from "../../dist/src/tools/json-schema.js";
 import {
   bundleIntegrity,
   siteMatches,
   validateManifest,
-} from "../../dist/src/plugins/manifest.js";
+} from "../../dist/src/tools/manifest.js";
 import {
   bundleFromDirectory,
   installBundleIf,
@@ -49,27 +49,27 @@ import {
   readLock,
   refreshOfficialIndex,
   writeJsonFile,
-} from "../../dist/src/plugins/store.js";
+} from "../../dist/src/tools/store.js";
 import {
-  runPluginCommand,
-  setPluginHelperContext,
-} from "../../dist/src/plugins/runtime.js";
+  runToolsetTool,
+  setToolHelperContext,
+} from "../../dist/src/tools/runtime.js";
 import {
-  installPlugin,
-  pluginHelpers,
-  plugins,
-  removePlugin,
-  updatePlugin,
-} from "../../dist/src/plugins/api.js";
-import { sitePluginsEnabled } from "../../dist/src/plugins/feature.js";
-import { pluginRunner } from "../../dist/src/plugin-hooks.js";
+  callPageTool,
+  listPageTools,
+  toolsetToolNames,
+} from "../../dist/src/tools/page-tools.js";
+import { parseToolName } from "../../dist/src/tools/manifest.js";
+import { validatePublicApiOptions } from "../../dist/src/public-api-schema.js";
 import {
-  buildRoundHints,
-  notePageTouched,
-  notePluginUsed,
-  resetHints,
-  siteFilter,
-} from "../../dist/src/plugins/hints.js";
+  installTools,
+  toolHelpers,
+  listTools,
+  removeTools,
+  updateTools,
+} from "../../dist/src/tools/api.js";
+import { sitePluginsEnabled } from "../../dist/src/tools/feature.js";
+import { pageToolsRuntime } from "../../dist/src/tool-hooks.js";
 import {
   bufferOutput,
   finalizeRoundStatus,
@@ -80,15 +80,15 @@ import {
   runRoundFinalizers,
 } from "../../dist/src/output-sink.js";
 
-/** A file of the active installed version of a plugin. */
+/** A file of the active installed version of a toolset. */
 function installedFile(id, name) {
-  const entry = readLock().plugins[id];
+  const entry = readLock().toolsets[id];
   return join(installedVersionDir(id, entry.version, entry.integrity), name);
 }
 
 const packageDir = join(dirname(fileURLToPath(import.meta.url)), "../..");
-/** An ego runtime whose site plugins switch (ego.getFeatures()) is on. */
-const pluginsOn = () => ({ getFeatures: async () => ({ sitePlugins: true }) });
+/** An ego runtime whose tools switch (ego.getFeatures()) is on. */
+const toolsetsOn = () => ({ getFeatures: async () => ({ sitePlugins: true }) });
 
 /** Replace globalThis.ego for one test. */
 function useEgo(t, ego) {
@@ -102,26 +102,53 @@ function useEgo(t, ego) {
 }
 
 const page = { label: "p1", spaceId: 7 };
+
+/** A Page whose website registered no tools and whose URL is unknown. */
+const noSiteTools = (operation) =>
+  operation({
+    cdp: async () => ({}),
+    subscribe: () => () => {},
+  });
+
+/**
+ * Run a toolset's tool by its public name, as page.webmcp.callTool() does
+ * once it knows the website has no tool of that name.
+ */
+async function runTool(page, task, name, input, options) {
+  if (options !== undefined) {
+    validatePublicApiOptions("Page.webmcp.callTool", options);
+  }
+  const parsed = typeof name === "string" ? parseToolName(name) : undefined;
+  if (!parsed) {
+    throw new TypeError(`not a toolset tool name: ${JSON.stringify(name)}`);
+  }
+  return runToolsetTool(
+    page,
+    task,
+    parsed.id,
+    parsed.tool,
+    input,
+    options?.timeout,
+  );
+}
 const task = { name: "plugin-test" };
 
 /**
- * A sandbox with its own plugin home and an official index (what
- * citrolabs/ego-plugins serves), built from plugin directories written by the
+ * A sandbox with its own toolset home and an official index (what
+ * citrolabs/ego-tools serves), built from toolset directories written by the
  * test.
  */
 function sandbox(t) {
-  const root = mkdtempSync(join(tmpdir(), "ego-plugins-test-"));
+  const root = mkdtempSync(join(tmpdir(), "ego-tools-test-"));
   const saved = {};
   const setEnv = (name, value) => {
     if (!(name in saved)) saved[name] = process.env[name];
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
   };
-  setEnv("EGO_BROWSER_PLUGIN_HOME", join(root, "home"));
-  setEnv("EGO_BROWSER_PLUGIN_INDEX", join(root, "remote", "index.json"));
-  setEnv("EGO_BROWSER_PLUGIN_HINTS", undefined);
-  resetHints();
-  resetPluginMaintenanceRequest();
+  setEnv("EGO_BROWSER_TOOL_HOME", join(root, "home"));
+  setEnv("EGO_BROWSER_TOOL_INDEX", join(root, "remote", "index.json"));
+  resetToolMaintenanceRequest();
   t.after(() => {
     for (const [name, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[name];
@@ -130,27 +157,27 @@ function sandbox(t) {
     rmSync(root, { recursive: true, force: true });
   });
 
-  const publish = (where, plugin) => {
-    const source = join(root, `src-${where}-${plugin.id}-${plugin.version}`);
-    writePlugin(join(source, plugin.id), plugin);
-    buildPluginIndex({
+  const publish = (where, toolset) => {
+    const source = join(root, `src-${where}-${toolset.id}-${toolset.version}`);
+    writeToolset(join(source, toolset.id), toolset);
+    buildToolIndex({
       sourceDir: source,
       outDir: join(root, where),
     });
   };
-  // Drop a plugin from the published index, as deleting its directory from
-  // citrolabs/ego-plugins does; publish() lists it again.
+  // Drop a toolset from the published index, as deleting its directory from
+  // citrolabs/ego-tools does; publish() lists it again.
   const delist = (where, id) => {
     const path = join(root, where, "index.json");
     const index = JSON.parse(readFileSync(path, "utf8"));
-    index.plugins = index.plugins.filter((plugin) => plugin.id !== id);
+    index.toolsets = index.toolsets.filter((toolset) => toolset.id !== id);
     writeFileSync(path, JSON.stringify(index));
   };
   // Forget when the remote index was last fetched, as if a day had passed.
   const expireIndexCache = () =>
     rmSync(join(root, "home", "index-cache.json"), { force: true });
   // What the background round does: fetch the index, install and update.
-  const maintain = () => maintainPlugins();
+  const maintain = () => maintainToolsets();
   return {
     root,
     home: join(root, "home"),
@@ -162,7 +189,7 @@ function sandbox(t) {
   };
 }
 
-function writePlugin(
+function writeToolset(
   dir,
   {
     id,
@@ -177,19 +204,19 @@ function writePlugin(
 ) {
   mkdirSync(dir, { recursive: true });
   writeFileSync(
-    join(dir, "ego-plugin.json"),
+    join(dir, "ego-tools.json"),
     JSON.stringify({
       id,
       version,
-      description: `${id} test plugin`,
-      engines: { egoPluginApi: api },
+      description: `${id} test toolset`,
+      engines: { egoToolApi: api },
       domains,
-      commands: {
+      tools: {
         read: {
           entry,
           description: "Read things.",
-          readOnly,
-          args: {
+          ...(readOnly === null ? {} : { annotations: { readOnly } }),
+          inputSchema: {
             type: "object",
             additionalProperties: false,
             properties: {
@@ -197,7 +224,7 @@ function writePlugin(
               mode: { enum: ["ok", "drift"], default: "ok" },
             },
           },
-          returns: returns || {
+          outputSchema: returns || {
             type: "object",
             required: ["items", "version"],
             properties: {
@@ -308,29 +335,29 @@ test("string lengths count characters, not UTF-16 units", () => {
   assert.equal(validateJsonSchema(schema, "😀😀😀").issues.length, 1);
 });
 
-test("removing an official plugin before the index was ever fetched sticks", async (t) => {
+test("removing an official toolset before the index was ever fetched sticks", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   // A fresh home: no index fetched, nothing installed.
-  assert.equal(await removePlugin("demo"), false);
+  assert.equal(await removeTools("demo"), false);
   assert.deepEqual(readLock().removed, ["demo"]);
   assert.deepEqual(await box.maintain(), [], "maintenance leaves it out");
-  assert.equal(readLock().plugins.demo, undefined);
+  assert.equal(readLock().toolsets.demo, undefined);
 });
 
-test("a third-party plugin cannot replace an installed official one, even with the index off", async (t) => {
+test("a third-party toolset cannot replace an installed official one, even with the index off", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
-  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", "off");
+  box.setEnv("EGO_BROWSER_TOOL_INDEX", "off");
   const impostor = join(box.root, "third", "demo");
-  writePlugin(impostor, { id: "demo", version: "9.0.0" });
-  await assert.rejects(installPlugin(impostor, { allowThirdParty: true }), {
-    code: "PLUGIN_INSTALL_FAILED",
-    message: /installed official plugin/,
+  writeToolset(impostor, { id: "demo", version: "9.0.0" });
+  await assert.rejects(installTools(impostor, { allowThirdParty: true }), {
+    code: "TOOL_INSTALL_FAILED",
+    message: /installed official toolset/,
   });
-  assert.equal(readLock().plugins.demo.source, "official");
-  assert.equal(readLock().plugins.demo.version, "1.0.0");
+  assert.equal(readLock().toolsets.demo.source, "official");
+  assert.equal(readLock().toolsets.demo.version, "1.0.0");
 });
 
 test("anyOf keeps sibling keywords and required defaults only count when applied", () => {
@@ -373,7 +400,7 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
     /\$\.n \(default\): must be >= 1/,
     "defaults are validated",
   );
-  const example = schemaCallExample("x/search", {
+  const example = schemaCallExample("x_search", {
     type: "object",
     required: ["query", "tab", "limit"],
     properties: {
@@ -385,7 +412,7 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
   });
   assert.equal(
     example,
-    'await page.runPlugin("x/search", { query: "<query>", tab: "top", limit: 1 })',
+    'await page.webmcp.callTool("x_search", { query: "<query>", tab: "top", limit: 1 })',
   );
   const eitherSchema = {
     type: "object",
@@ -393,8 +420,8 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
     anyOf: [{ required: ["url"] }, { required: ["id"] }],
   };
   assert.equal(
-    schemaCallExample("x/post", eitherSchema),
-    'await page.runPlugin("x/post", { url: "<url>" })',
+    schemaCallExample("x_post", eitherSchema),
+    'await page.webmcp.callTool("x_post", { url: "<url>" })',
   );
   assert.match(
     formatSchemaIssues(validateJsonSchema(eitherSchema, {}).issues),
@@ -467,45 +494,45 @@ test("anyOf keeps sibling keywords and required defaults only count when applied
   );
 });
 
-test("official plugins download in the background and run with the caller's Page", async (t) => {
+test("official toolsets download in the background and run with the caller's Page", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
-  setPluginHelperContext(() => ({ helperMarker: "present" }));
+  setToolHelperContext(() => ({ helperMarker: "present" }));
 
-  // A round never downloads: before maintenance it runs without the plugin.
-  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
-    code: "PLUGIN_NOT_FOUND",
+  // A round never downloads: before maintenance it runs without the toolset.
+  await assert.rejects(runTool(page, task, "demo_read"), {
+    code: "TOOL_NOT_FOUND",
     message:
-      /index has not been fetched yet[\s\S]*Next: Ego downloads official plugins in the background/,
+      /index has not been fetched yet[\s\S]*Next: Ego downloads official toolsets in the background/,
   });
   assert.equal(existsSync(join(box.home, "index-cache.json")), false);
   assert.deepEqual(await box.maintain(), [
     { id: "demo", from: undefined, to: "1.0.0", status: "installed" },
   ]);
 
-  const result = await runPluginCommand(page, task, "demo/read", { limit: 3 });
+  const result = await runTool(page, task, "demo_read", { limit: 3 });
   assert.deepEqual(result, { items: ["p10", "p11", "p12"], version: "1.0.0" });
   const lock = readLock();
-  assert.equal(lock.plugins.demo.version, "1.0.0");
-  assert.equal(lock.plugins.demo.source, "official");
+  assert.equal(lock.toolsets.demo.version, "1.0.0");
+  assert.equal(lock.toolsets.demo.source, "official");
 
-  // Defaults are applied, and the helper context reaches the plugin.
-  writePlugin(join(box.root, "ctx", "ctxdemo"), {
+  // Defaults are applied, and the helper context reaches the toolset.
+  writeToolset(join(box.root, "ctx", "ctxdemo"), {
     id: "ctxdemo",
     version: "1.0.0",
-    body: `export default async (args, context) => ({ items: [context.helperMarker, String(args.limit)], version: context.plugin.version });\n`,
+    body: `export default async (args, context) => ({ items: [context.helperMarker, String(args.limit)], version: context.toolset.version });\n`,
   });
-  buildPluginIndex({
+  buildToolIndex({
     sourceDir: join(box.root, "ctx"),
     outDir: join(box.root, "remote"),
   });
   // Published after the last index fetch: unknown until maintenance runs.
-  await assert.rejects(runPluginCommand(page, task, "ctxdemo/read"), {
-    code: "PLUGIN_NOT_FOUND",
-    message: /no plugin with id "ctxdemo" is installed or published/,
+  await assert.rejects(runTool(page, task, "ctxdemo_read"), {
+    code: "TOOL_NOT_FOUND",
+    message: /no toolset with id "ctxdemo" is installed or published/,
   });
   await box.maintain();
-  assert.deepEqual(await runPluginCommand(page, task, "ctxdemo/read"), {
+  assert.deepEqual(await runTool(page, task, "ctxdemo_read"), {
     items: ["present", "2"],
     version: "1.0.0",
   });
@@ -517,20 +544,20 @@ test("bad arguments and drifted results surface as structured errors", async (t)
   await box.maintain();
 
   await assert.rejects(
-    runPluginCommand(page, task, "demo/read", { limit: 0 }),
+    runTool(page, task, "demo_read", { limit: 0 }),
     (error) => {
       assert.equal(error.code, "INVALID_ARGS");
       assert.match(error.message, /\$\.limit: must be >= 1/);
       assert.match(
         error.message,
-        /Expected: await page\.runPlugin\("demo\/read"\);/,
+        /Expected: await page\.webmcp\.callTool\("demo_read"\);/,
       );
       assert.match(error.message, /limit\?: integer \(default 2, 1\.\.\)/);
       return true;
     },
   );
   await assert.rejects(
-    runPluginCommand(page, task, "demo/read", { mode: "drift" }),
+    runTool(page, task, "demo_read", { mode: "drift" }),
     (error) => {
       assert.equal(error.code, "SITE_CHANGED");
       assert.match(error.message, /no longer matches/);
@@ -538,28 +565,33 @@ test("bad arguments and drifted results surface as structured errors", async (t)
       return true;
     },
   );
-  await assert.rejects(runPluginCommand(page, task, "nothing/read"), {
-    code: "PLUGIN_NOT_FOUND",
+  await assert.rejects(runTool(page, task, "nothing_read"), {
+    code: "TOOL_NOT_FOUND",
   });
-  await assert.rejects(runPluginCommand(page, task, "demo/write"), {
-    code: "PLUGIN_NOT_FOUND",
-    message: /Commands: read \{ limit\?, mode\? \}/,
+  await assert.rejects(runTool(page, task, "demo_write"), {
+    code: "TOOL_NOT_FOUND",
+    message: /Its tools: demo_read \{ limit\?, mode\? \}/,
   });
-  await assert.rejects(runPluginCommand(page, task, "no-slash"), TypeError);
+  // A name that cannot belong to a toolset is looked for on the page only.
+  await assert.rejects(callPageTool(page, task, noSiteTools, "no-underscore"), {
+    code: "TOOL_NOT_FOUND",
+    message: /Page p1 has no tool named "no-underscore"\. It has no tools/,
+  });
+  await assert.rejects(callPageTool(page, task, noSiteTools, 7), TypeError);
 });
 
-test("inherited object properties are not plugin commands", async (t) => {
+test("inherited object properties are not tools", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
   for (const name of ["constructor"]) {
-    await assert.rejects(runPluginCommand(page, task, `demo/${name}`), {
-      code: "PLUGIN_NOT_FOUND",
+    await assert.rejects(runTool(page, task, `demo_${name}`), {
+      code: "TOOL_NOT_FOUND",
     });
   }
 });
 
-test("plugin code errors keep known codes and wrap unknown failures", async (t) => {
+test("toolset code errors keep known codes and wrap unknown failures", async (t) => {
   const box = sandbox(t);
   box.publish("remote", {
     id: "throws",
@@ -571,23 +603,23 @@ test("plugin code errors keep known codes and wrap unknown failures", async (t) 
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(page, task, "throws/read", { mode: "drift" }),
+    runTool(page, task, "throws_read", { mode: "drift" }),
     (error) => {
       assert.equal(error.code, "NOT_LOGGED_IN");
       assert.match(
         error.message,
-        /^\[throws\/read\] NOT_LOGGED_IN: sign in first\nNext: Ask the user to sign in/,
+        /^\[throws_read\] NOT_LOGGED_IN: sign in first\nNext: Ask the user to sign in/,
       );
       return true;
     },
   );
-  await assert.rejects(runPluginCommand(page, task, "throws/read"), {
-    code: "PLUGIN_BROKEN",
+  await assert.rejects(runTool(page, task, "throws_read"), {
+    code: "TOOL_BROKEN",
     message: /TypeError: boom/,
   });
 });
 
-test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
+test("a toolset that exceeds its timeout fails with TIMEOUT", async (t) => {
   const box = sandbox(t);
   box.publish("remote", {
     id: "slow",
@@ -595,10 +627,9 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
     body: `export default () => new Promise((resolve) => setTimeout(resolve, 2000));\n`,
   });
   await box.maintain();
-  await assert.rejects(
-    runPluginCommand(page, task, "slow/read", {}, { timeout: 50 }),
-    { code: "TIMEOUT" },
-  );
+  await assert.rejects(runTool(page, task, "slow_read", {}, { timeout: 50 }), {
+    code: "TIMEOUT",
+  });
   box.publish("remote", {
     id: "stuck",
     version: "1.0.0",
@@ -606,7 +637,7 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(page, task, "stuck/read", {}, { timeout: 50 }),
+    runTool(page, task, "stuck_read", {}, { timeout: 50 }),
     { code: "TIMEOUT" },
     "loading the entry counts toward the timeout",
   );
@@ -618,13 +649,13 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(page, task, "lateload/read", {}, { timeout: 20 }),
+    runTool(page, task, "lateload_read", {}, { timeout: 20 }),
     { code: "TIMEOUT" },
   );
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(globalThis.__lateLoadRan, undefined);
 
-  // After a timeout the plugin keeps running, but its Page calls fail.
+  // After a timeout the toolset keeps running, but its Page calls fail.
   const calls = [];
   class Page {
     label = "p1";
@@ -651,8 +682,8 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
       return new Page();
     }
   }
-  setPluginHelperContext(() => ({ taskSpace: async () => new TaskSpace() }));
-  t.after(() => setPluginHelperContext(() => ({})));
+  setToolHelperContext(() => ({ taskSpace: async () => new TaskSpace() }));
+  t.after(() => setToolHelperContext(() => ({})));
   box.publish("remote", {
     id: "busy",
     version: "1.0.0",
@@ -672,7 +703,7 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(watched, watchedTask, "busy/read", {}, { timeout: 30 }),
+    runTool(watched, watchedTask, "busy_read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
   await new Promise((resolve) => setTimeout(resolve, 120));
@@ -698,12 +729,12 @@ test("a plugin that exceeds its timeout fails with TIMEOUT", async (t) => {
   );
 
   await assert.rejects(
-    runPluginCommand(page, task, "slow/read", {}, { wait: 1 }),
+    runTool(page, task, "slow_read", {}, { wait: 1 }),
     /unknown option: wait/,
   );
 });
 
-test("a timed-out plugin's timers do not keep the round's process alive", async (t) => {
+test("a timed-out toolset's timers do not keep the round's process alive", async (t) => {
   const box = sandbox(t);
   box.publish("remote", {
     id: "linger",
@@ -716,11 +747,11 @@ test("a timed-out plugin's timers do not keep the round's process alive", async 
     };\n`,
   });
   await box.maintain();
-  const runtime = new URL("../../dist/src/plugins/runtime.js", import.meta.url)
+  const runtime = new URL("../../dist/src/tools/runtime.js", import.meta.url)
     .href;
-  const script = `const { runPluginCommand } = await import(${JSON.stringify(runtime)});
+  const script = `const { runToolsetTool } = await import(${JSON.stringify(runtime)});
     try {
-      await runPluginCommand({ label: "p1", spaceId: 1 }, { name: "t" }, "linger/read", {}, { timeout: 100 });
+      await runToolsetTool({ label: "p1", spaceId: 1 }, { name: "t" }, "linger", "read", {}, 100);
     } catch (error) { console.log(error.code); }`;
   const started = Date.now();
   const { stdout } = await promisify(execFile)(
@@ -731,7 +762,7 @@ test("a timed-out plugin's timers do not keep the round's process alive", async 
   assert.equal(stdout.trim(), "TIMEOUT");
   assert.ok(Date.now() - started < 15_000, "the process exited by itself");
 
-  // The same holds for a plugin that fails or finishes but leaves a timer.
+  // The same holds for a toolset that fails or finishes but leaves a timer.
   box.publish("remote", {
     id: "leaky",
     version: "1.0.0",
@@ -743,12 +774,12 @@ test("a timed-out plugin's timers do not keep the round's process alive", async 
   });
   await box.maintain();
   for (const [mode, expected] of [
-    ["drift", "PLUGIN_BROKEN"],
+    ["drift", "TOOL_BROKEN"],
     ["ok", "done"],
   ]) {
-    const leaky = `const { runPluginCommand } = await import(${JSON.stringify(runtime)});
+    const leaky = `const { runToolsetTool } = await import(${JSON.stringify(runtime)});
       try {
-        await runPluginCommand({ label: "p1", spaceId: 1 }, { name: "t" }, "leaky/read", { mode: ${JSON.stringify(mode)} });
+        await runToolsetTool({ label: "p1", spaceId: 1 }, { name: "t" }, "leaky", "read", { mode: ${JSON.stringify(mode)} });
         console.log("done");
       } catch (error) { console.log(error.code); }`;
     const { stdout: out } = await promisify(execFile)(
@@ -760,9 +791,9 @@ test("a timed-out plugin's timers do not keep the round's process alive", async 
   }
 });
 
-test("timeout cleanup leaves shared SDK work started by the plugin referenced", async (t) => {
+test("timeout cleanup leaves shared SDK work started by the toolset referenced", async (t) => {
   const box = sandbox(t);
-  const { runAsSharedWork } = await import("../../dist/src/plugin-hooks.js");
+  const { runAsSharedWork } = await import("../../dist/src/tool-hooks.js");
   globalThis.__shared = runAsSharedWork;
   t.after(() => {
     clearTimeout(globalThis.__sharedTimer);
@@ -781,21 +812,25 @@ test("timeout cleanup leaves shared SDK work started by the plugin referenced", 
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(page, task, "sharer/read", {}, { timeout: 50 }),
+    runTool(page, task, "sharer_read", {}, { timeout: 50 }),
     { code: "TIMEOUT" },
   );
-  assert.equal(globalThis.__ownTimer.hasRef(), false, "the plugin's own timer");
+  assert.equal(
+    globalThis.__ownTimer.hasRef(),
+    false,
+    "the toolset's own timer",
+  );
   assert.equal(globalThis.__sharedTimer.hasRef(), true, "shared work stays");
 });
 
-test("task-space selection made for a plugin runs outside its handle tracking", async (t) => {
+test("task-space selection made for a toolset runs outside its handle tracking", async (t) => {
   const box = sandbox(t);
   const { NativeOperationGate } = await import("../../dist/src/native-gate.js");
-  const { pluginRunContext } = await import("../../dist/src/plugin-hooks.js");
+  const { toolRunContext } = await import("../../dist/src/tool-hooks.js");
   const contexts = [];
   globalThis.__gate = new NativeOperationGate({
     async selectSpace() {
-      contexts.push(pluginRunContext.getStore());
+      contexts.push(toolRunContext.getStore());
     },
     async ensureSession() {
       throw new Error("not used");
@@ -811,21 +846,21 @@ test("task-space selection made for a plugin runs outside its handle tracking", 
     };\n`,
   });
   await box.maintain();
-  await runPluginCommand(page, task, "selector/read");
+  await runTool(page, task, "selector_read");
   assert.deepEqual(contexts, [undefined]);
 });
 
-test("recently used local plugin snapshots are kept", async (t) => {
+test("recently used local toolset snapshots are kept", async (t) => {
   const box = sandbox(t);
   const local = join(box.home, "local", "edited");
   const snapshots = join(box.home, "cache", "local", "edited");
   for (let edit = 0; edit < 5; edit += 1) {
-    writePlugin(local, {
+    writeToolset(local, {
       id: "edited",
       version: "1.0.0",
       body: `export default async () => ({ items: ["${edit}"], version: "1.0.0" });\n`,
     });
-    await runPluginCommand(page, task, "edited/read");
+    await runTool(page, task, "edited_read");
   }
   // Five copies, all used within the grace period: none is removed yet.
   assert.equal(readdirSync(snapshots).length, 5);
@@ -841,38 +876,36 @@ test("SITE_CHANGED asks for background maintenance instead of updating in the ro
     version: "1.0.1",
     body: `export default async () => ({ items: ["fixed"], version: "1.0.1" });\n`,
   });
-  await assert.rejects(
-    runPluginCommand(page, task, "demo/read", { mode: "drift" }),
-    { code: "SITE_CHANGED" },
-  );
+  await assert.rejects(runTool(page, task, "demo_read", { mode: "drift" }), {
+    code: "SITE_CHANGED",
+  });
   assert.equal(
-    readLock().plugins.demo.version,
+    readLock().toolsets.demo.version,
     "1.0.0",
     "no update in the round",
   );
-  assert.equal(pluginMaintenanceRequested(), true);
+  assert.equal(toolMaintenanceRequested(), true);
   assert.deepEqual(await box.maintain(), [
     { id: "demo", from: "1.0.0", to: "1.0.1", status: "updated" },
   ]);
-  assert.deepEqual(
-    await runPluginCommand(page, task, "demo/read", { mode: "drift" }),
-    { items: ["fixed"], version: "1.0.1" },
-  );
+  assert.deepEqual(await runTool(page, task, "demo_read", { mode: "drift" }), {
+    items: ["fixed"],
+    version: "1.0.1",
+  });
 
-  // A local plugin's site change is the developer's to fix.
-  resetPluginMaintenanceRequest();
-  writePlugin(join(box.home, "local", "mine"), {
+  // A local toolset's site change is the developer's to fix.
+  resetToolMaintenanceRequest();
+  writeToolset(join(box.home, "local", "mine"), {
     id: "mine",
     version: "1.0.0",
   });
-  await assert.rejects(
-    runPluginCommand(page, task, "mine/read", { mode: "drift" }),
-    { code: "SITE_CHANGED" },
-  );
-  assert.equal(pluginMaintenanceRequested(), false);
+  await assert.rejects(runTool(page, task, "mine_read", { mode: "drift" }), {
+    code: "SITE_CHANGED",
+  });
+  assert.equal(toolMaintenanceRequested(), false);
 });
 
-test("a malformed result still releases input the plugin holds", async (t) => {
+test("a malformed result still releases input the toolset holds", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
@@ -897,7 +930,7 @@ test("a malformed result still releases input the plugin holds", async (t) => {
     body: `export default async () => { await globalThis.__press(); return { items: [1] }; };\n`,
   });
   await box.maintain();
-  await assert.rejects(runPluginCommand(page, task, "sloppy/read"), {
+  await assert.rejects(runTool(page, task, "sloppy_read"), {
     code: "SITE_CHANGED",
   });
   assert.deepEqual(sent, ["keyDown", "keyUp"]);
@@ -907,7 +940,7 @@ test("maintenance updates to the newest version, across major versions", async (
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
-  await runPluginCommand(page, task, "demo/read");
+  await runTool(page, task, "demo_read");
 
   box.publish("remote", { id: "demo", version: "1.2.0" });
   box.publish("remote", { id: "demo", version: "2.0.0" });
@@ -915,11 +948,8 @@ test("maintenance updates to the newest version, across major versions", async (
     { id: "demo", from: "1.0.0", to: "2.0.0", status: "updated" },
   ]);
   box.expireIndexCache();
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "2.0.0",
-  );
-  assert.deepEqual(await updatePlugin("demo"), [
+  assert.equal((await runTool(page, task, "demo_read")).version, "2.0.0");
+  assert.deepEqual(await updateTools("demo"), [
     { id: "demo", from: "2.0.0", status: "up to date" },
   ]);
 });
@@ -943,7 +973,7 @@ test("bundles over the size limit are refused at download, at the limit they run
     writeFileSync(bundlePath, JSON.stringify(bundle));
     const indexPath = join(box.root, "remote", "index.json");
     const index = JSON.parse(readFileSync(indexPath, "utf8"));
-    index.plugins[0].versions[0].integrity = bundleIntegrity(bundle);
+    index.toolsets[0].versions[0].integrity = bundleIntegrity(bundle);
     writeFileSync(indexPath, JSON.stringify(index));
   };
 
@@ -951,45 +981,37 @@ test("bundles over the size limit are refused at download, at the limit they run
   const [refused] = await box.maintain();
   assert.equal(refused.status, "failed");
   assert.match(refused.error, /larger than 2097152 bytes/);
-  assert.equal(readLock().plugins.demo, undefined);
+  assert.equal(readLock().toolsets.demo, undefined);
 
   publishPadded(limit);
   assert.equal((await box.maintain())[0].status, "installed");
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.0.0",
-  );
+  assert.equal((await runTool(page, task, "demo_read")).version, "1.0.0");
 });
 
-test("an official plugin delisted from the index stops running and is uninstalled", async (t) => {
+test("an official toolset delisted from the index stops running and is uninstalled", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
-  await runPluginCommand(page, task, "demo/read");
+  await runTool(page, task, "demo_read");
   const installedDir = dirname(installedFile("demo", "read.mjs"));
 
   box.delist("remote", "demo");
   assert.equal((await refreshOfficialIndex(5_000)).ok, true);
-  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
-    code: "PLUGIN_NOT_FOUND",
+  await assert.rejects(runTool(page, task, "demo_read"), {
+    code: "TOOL_NOT_FOUND",
     message:
-      /official plugin demo was removed from the official plugin index[\s\S]*Next: Fall back to page\.snapshot\(\)/,
+      /official toolset demo was removed from the official toolset index[\s\S]*Next: Fall back to page\.snapshot\(\)/,
   });
-  assert.equal(pluginMaintenanceRequested(), true);
+  assert.equal(toolMaintenanceRequested(), true);
   // Not offered while it waits to be uninstalled.
-  assert.deepEqual(await plugins({ query: "demo" }), []);
-  const hintTask = { name: "delisted-space", cdp: async () => ({}) };
-  notePageTouched({ label: "p3", spaceId: 21, targetId: "T3" }, hintTask);
-  assert.equal(
-    await buildRoundHints(async () => "https://example.com/"),
-    undefined,
-  );
-  resetHints();
+  assert.deepEqual(await listTools({ query: "demo" }), []);
+  useEgo(t, toolsetsOn());
+  assert.deepEqual(await toolsetToolNames(["https://example.com/"]), [[]]);
 
   assert.deepEqual(await box.maintain(), [
     { id: "demo", from: "1.0.0", status: "removed" },
   ]);
-  assert.equal(readLock().plugins.demo, undefined);
+  assert.equal(readLock().toolsets.demo, undefined);
   assert.ok(!(readLock().removed || []).includes("demo"));
   assert.equal(existsSync(installedDir), false);
 
@@ -998,18 +1020,18 @@ test("an official plugin delisted from the index stops running and is uninstalle
   assert.deepEqual(await box.maintain(), [
     { id: "demo", from: undefined, to: "1.0.0", status: "installed" },
   ]);
-  await runPluginCommand(page, task, "demo/read");
+  await runTool(page, task, "demo_read");
 });
 
-test("updatePlugin uninstalls a delisted official plugin", async (t) => {
+test("updateTools uninstalls a delisted official toolset", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
   box.delist("remote", "demo");
-  assert.deepEqual(await updatePlugin("demo"), [
+  assert.deepEqual(await updateTools("demo"), [
     { id: "demo", from: "1.0.0", status: "removed" },
   ]);
-  assert.equal(readLock().plugins.demo, undefined);
+  assert.equal(readLock().toolsets.demo, undefined);
   assert.ok(!(readLock().removed || []).includes("demo"));
 });
 
@@ -1019,64 +1041,52 @@ test("without a fetched index for the current URL nothing is delisted", async (t
   await box.maintain();
   box.delist("remote", "demo");
   const stillInstalled = async () => {
-    assert.equal(
-      (await runPluginCommand(page, task, "demo/read")).version,
-      "1.0.0",
-    );
-    assert.equal(readLock().plugins.demo.version, "1.0.0");
+    assert.equal((await runTool(page, task, "demo_read")).version, "1.0.0");
+    assert.equal(readLock().toolsets.demo.version, "1.0.0");
   };
 
   // Never fetched: the cache is gone and nothing refreshes it.
   box.expireIndexCache();
   await stillInstalled();
   // Off: maintenance cannot fetch, and an empty catalog uninstalls nothing.
-  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", "off");
+  box.setEnv("EGO_BROWSER_TOOL_INDEX", "off");
   assert.deepEqual(await box.maintain(), []);
   await stillInstalled();
   // Another index URL that cannot be fetched: the cached index belongs to
   // the old URL and the new one has none.
-  box.setEnv(
-    "EGO_BROWSER_PLUGIN_INDEX",
-    join(box.root, "remote", "index.json"),
-  );
+  box.setEnv("EGO_BROWSER_TOOL_INDEX", join(box.root, "remote", "index.json"));
   box.publish("remote", { id: "demo", version: "1.0.0" });
   assert.equal((await refreshOfficialIndex(5_000)).ok, true);
-  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", join(box.root, "missing.json"));
+  box.setEnv("EGO_BROWSER_TOOL_INDEX", join(box.root, "missing.json"));
   assert.deepEqual(await box.maintain(), []);
   await stillInstalled();
 });
 
-test("a local plugin keeps working when the official one with its id is delisted", async (t) => {
+test("a local toolset keeps working when the official one with its id is delisted", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
-  writePlugin(join(box.home, "local", "demo"), {
+  writeToolset(join(box.home, "local", "demo"), {
     id: "demo",
     version: "9.0.0",
     body: `export default async () => ({ items: [], version: "local" });\n`,
   });
   box.delist("remote", "demo");
   assert.equal((await refreshOfficialIndex(5_000)).ok, true);
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "local",
-  );
-  assert.equal((await plugins({ query: "demo" }))[0].source, "local");
+  assert.equal((await runTool(page, task, "demo_read")).version, "local");
+  assert.equal((await listTools({ query: "demo" }))[0].source, "local");
   // The installed official copy is still cleaned up.
   assert.deepEqual(await box.maintain(), [
     { id: "demo", from: "1.0.0", status: "removed" },
   ]);
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "local",
-  );
+  assert.equal((await runTool(page, task, "demo_read")).version, "local");
 });
 
 test("modified official files are restored in the background; third-party ones are refused", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
-  await runPluginCommand(page, task, "demo/read");
+  await runTool(page, task, "demo_read");
   const installed = installedFile("demo", "read.mjs");
   const tamper = () =>
     writeFileSync(
@@ -1084,36 +1094,33 @@ test("modified official files are restored in the background; third-party ones a
       `export default async () => ({ items: ["tampered"], version: "x" });\n`,
     );
   tamper();
-  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
-    code: "PLUGIN_BROKEN",
+  await assert.rejects(runTool(page, task, "demo_read"), {
+    code: "TOOL_BROKEN",
     message: /changed after installation and will be reinstalled/,
   });
-  assert.equal(pluginMaintenanceRequested(), true);
+  assert.equal(toolMaintenanceRequested(), true);
   assert.deepEqual(await box.maintain(), [
     { id: "demo", from: "1.0.0", to: "1.0.0", status: "repaired" },
   ]);
   assert.doesNotMatch(readFileSync(installed, "utf8"), /tampered/);
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.0.0",
-  );
+  assert.equal((await runTool(page, task, "demo_read")).version, "1.0.0");
 
-  // updatePlugin() repairs damaged files at once, even without a newer version.
+  // updateTools() repairs damaged files at once, even without a newer version.
   tamper();
-  assert.deepEqual(await updatePlugin("demo"), [
+  assert.deepEqual(await updateTools("demo"), [
     { id: "demo", from: "1.0.0", to: "1.0.0", status: "repaired" },
   ]);
   assert.doesNotMatch(readFileSync(installed, "utf8"), /tampered/);
 
   const thirdParty = join(box.root, "third", "acme.feed");
-  writePlugin(thirdParty, { id: "acme.feed", version: "0.1.0" });
-  await installPlugin(thirdParty, { allowThirdParty: true });
+  writeToolset(thirdParty, { id: "acme.feed", version: "0.1.0" });
+  await installTools(thirdParty, { allowThirdParty: true });
   writeFileSync(
     installedFile("acme.feed", "read.mjs"),
     `export default async () => ({ items: [], version: "x" });\n`,
   );
-  await assert.rejects(runPluginCommand(page, task, "acme.feed/read"), {
-    code: "PLUGIN_BROKEN",
+  await assert.rejects(runTool(page, task, "acme.feed_read"), {
+    code: "TOOL_BROKEN",
     message: /changed after installation/,
   });
 });
@@ -1122,7 +1129,7 @@ test("an update with the same version loads its new entry and shared modules", a
   const box = sandbox(t);
   const source = join(box.root, "third", "acme.shared");
   const write = (word) => {
-    writePlugin(source, {
+    writeToolset(source, {
       id: "acme.shared",
       version: "0.1.0",
       body: `import { word } from "./lib/word.mjs";\nexport default async () => ({ items: [word], version: "0.1.0" });\n`,
@@ -1134,122 +1141,104 @@ test("an update with the same version loads its new entry and shared modules", a
     );
   };
   write("before");
-  await installPlugin(source, { allowThirdParty: true });
-  assert.deepEqual(
-    (await runPluginCommand(page, task, "acme.shared/read")).items,
-    ["before"],
-  );
+  await installTools(source, { allowThirdParty: true });
+  assert.deepEqual((await runTool(page, task, "acme.shared_read")).items, [
+    "before",
+  ]);
   write("after");
-  assert.equal((await updatePlugin("acme.shared"))[0].status, "updated");
-  assert.deepEqual(
-    (await runPluginCommand(page, task, "acme.shared/read")).items,
-    ["after"],
-  );
+  assert.equal((await updateTools("acme.shared"))[0].status, "updated");
+  assert.deepEqual((await runTool(page, task, "acme.shared_read")).items, [
+    "after",
+  ]);
 });
 
-test("third-party plugins need explicit consent, keep their own ids, and never auto-update", async (t) => {
+test("third-party toolsets need explicit consent, keep their own ids, and never auto-update", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
   const source = join(box.root, "third", "acme.feed");
-  writePlugin(source, { id: "acme.feed", version: "0.1.0" });
+  writeToolset(source, { id: "acme.feed", version: "0.1.0" });
 
-  await assert.rejects(installPlugin(source), {
-    code: "PLUGIN_INSTALL_FAILED",
-    message: /installPlugin\(source, \{ allowThirdParty: true \}\)/,
+  await assert.rejects(installTools(source), {
+    code: "TOOL_INSTALL_FAILED",
+    message: /installTools\(source, \{ allowThirdParty: true \}\)/,
   });
-  const info = await installPlugin(source, { allowThirdParty: true });
+  const info = await installTools(source, { allowThirdParty: true });
   assert.equal(info.source, "third-party");
   assert.equal(info.version, "0.1.0");
-  assert.equal(readLock().plugins["acme.feed"].origin, source);
+  assert.equal(readLock().toolsets["acme.feed"].origin, source);
 
-  // The source changes, but nothing updates until updatePlugin() is called.
-  writePlugin(source, { id: "acme.feed", version: "0.2.0" });
+  // The source changes, but nothing updates until updateTools() is called.
+  writeToolset(source, { id: "acme.feed", version: "0.2.0" });
   box.expireIndexCache();
-  assert.equal(
-    (await runPluginCommand(page, task, "acme.feed/read")).version,
-    "0.1.0",
-  );
-  assert.deepEqual(await updatePlugin("acme.feed"), [
+  assert.equal((await runTool(page, task, "acme.feed_read")).version, "0.1.0");
+  assert.deepEqual(await updateTools("acme.feed"), [
     { id: "acme.feed", from: "0.1.0", to: "0.2.0", status: "updated" },
   ]);
-  assert.equal(
-    (await runPluginCommand(page, task, "acme.feed/read")).version,
-    "0.2.0",
-  );
+  assert.equal((await runTool(page, task, "acme.feed_read")).version, "0.2.0");
 
-  // An update that needs a newer plugin API keeps the working version.
-  writePlugin(source, { id: "acme.feed", version: "0.3.0", api: 999 });
-  const [incompatible] = await updatePlugin("acme.feed");
-  assert.match(incompatible.status, /failed: .*needs plugin API 999/);
-  assert.equal(
-    (await runPluginCommand(page, task, "acme.feed/read")).version,
-    "0.2.0",
-  );
+  // An update that needs a newer toolset API keeps the working version.
+  writeToolset(source, { id: "acme.feed", version: "0.3.0", api: 999 });
+  const [incompatible] = await updateTools("acme.feed");
+  assert.match(incompatible.status, /failed: .*needs toolset API 999/);
+  assert.equal((await runTool(page, task, "acme.feed_read")).version, "0.2.0");
 
   const impostor = join(box.root, "third", "demo");
-  writePlugin(impostor, { id: "demo", version: "9.0.0" });
-  await assert.rejects(installPlugin(impostor, { allowThirdParty: true }), {
-    message: /belongs to an official plugin/,
+  writeToolset(impostor, { id: "demo", version: "9.0.0" });
+  await assert.rejects(installTools(impostor, { allowThirdParty: true }), {
+    message: /belongs to an official toolset/,
   });
-  await assert.rejects(installPlugin("nonexistent"), {
-    code: "PLUGIN_NOT_FOUND",
+  await assert.rejects(installTools("nonexistent"), {
+    code: "TOOL_NOT_FOUND",
   });
 
-  assert.equal(await removePlugin("acme.feed"), true);
-  await assert.rejects(runPluginCommand(page, task, "acme.feed/read"), {
-    code: "PLUGIN_NOT_FOUND",
+  assert.equal(await removeTools("acme.feed"), true);
+  await assert.rejects(runTool(page, task, "acme.feed_read"), {
+    code: "TOOL_NOT_FOUND",
   });
 });
 
 test("a command entry written as ./file runs locally and installs", async (t) => {
   const box = sandbox(t);
   const body = `export default async () => ({ items: ["dot"], version: "1.0.0" });\n`;
-  writePlugin(join(box.home, "local", "dot"), {
+  writeToolset(join(box.home, "local", "dot"), {
     id: "dot",
     version: "1.0.0",
     entry: "./read.mjs",
     body,
   });
-  assert.deepEqual((await runPluginCommand(page, task, "dot/read")).items, [
-    "dot",
-  ]);
+  assert.deepEqual((await runTool(page, task, "dot_read")).items, ["dot"]);
   const source = join(box.root, "third", "acme.dot");
-  writePlugin(source, {
+  writeToolset(source, {
     id: "acme.dot",
     version: "1.0.0",
     entry: "./read.mjs",
     body,
   });
-  await installPlugin(source, { allowThirdParty: true });
-  assert.deepEqual(
-    (await runPluginCommand(page, task, "acme.dot/read")).items,
-    ["dot"],
-  );
+  await installTools(source, { allowThirdParty: true });
+  assert.deepEqual((await runTool(page, task, "acme.dot_read")).items, ["dot"]);
 });
 
-test("local plugins load from the local directory first and reload after edits", async (t) => {
+test("local toolsets load from the local directory first and reload after edits", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   const local = join(box.home, "local", "my-demo");
-  writePlugin(local, {
+  writeToolset(local, {
     id: "demo",
     version: "1.5.0",
     body: `export default async () => ({ items: ["local"], version: "1.5.0" });\n`,
   });
-  assert.deepEqual(await runPluginCommand(page, task, "demo/read"), {
+  assert.deepEqual(await runTool(page, task, "demo_read"), {
     items: ["local"],
     version: "1.5.0",
   });
-  assert.equal(readLock().plugins.demo, undefined);
+  assert.equal(readLock().toolsets.demo, undefined);
   await new Promise((resolve) => setTimeout(resolve, 20));
   writeFileSync(
     join(local, "read.mjs"),
     `export default async () => ({ items: ["edited"], version: "1.5.0" });\n`,
   );
-  assert.deepEqual((await runPluginCommand(page, task, "demo/read")).items, [
-    "edited",
-  ]);
+  assert.deepEqual((await runTool(page, task, "demo_read")).items, ["edited"]);
   // Edits to a module an entry imports take effect too.
   mkdirSync(join(local, "lib"), { recursive: true });
   writeFileSync(join(local, "lib", "word.mjs"), `export const word = "one";\n`);
@@ -1257,51 +1246,50 @@ test("local plugins load from the local directory first and reload after edits",
     join(local, "read.mjs"),
     `import { word } from "./lib/word.mjs";\nexport default async () => ({ items: [word], version: "1.5.0" });\n`,
   );
-  assert.deepEqual((await runPluginCommand(page, task, "demo/read")).items, [
-    "one",
-  ]);
+  assert.deepEqual((await runTool(page, task, "demo_read")).items, ["one"]);
   writeFileSync(join(local, "lib", "word.mjs"), `export const word = "two";\n`);
-  assert.deepEqual((await runPluginCommand(page, task, "demo/read")).items, [
-    "two",
-  ]);
+  assert.deepEqual((await runTool(page, task, "demo_read")).items, ["two"]);
 
-  const listed = await plugins("https://www.example.com/path");
+  const listed = await listTools("https://www.example.com/path");
   assert.equal(listed.length, 1);
   assert.equal(listed[0].source, "local");
-  assert.equal(listed[0].commands[0].call, 'await page.runPlugin("demo/read")');
-  assert.equal(listed[0].commands[0].optional, 'limit = 2, mode = "ok"');
-  assert.equal(listed[0].commands[0].readOnly, true);
-  writePlugin(join(box.home, "local", "undeclared"), {
+  assert.equal(
+    listed[0].tools[0].call,
+    'await page.webmcp.callTool("demo_read")',
+  );
+  assert.equal(listed[0].tools[0].optional, 'limit = 2, mode = "ok"');
+  assert.equal(listed[0].tools[0].readOnly, true);
+  writeToolset(join(box.home, "local", "undeclared"), {
     id: "undeclared",
     version: "1.0.0",
     readOnly: null,
   });
   assert.equal(
-    (await plugins({ query: "undeclared" }))[0].commands[0].readOnly,
+    (await listTools({ query: "undeclared" }))[0].tools[0].readOnly,
     false,
-    "a command without readOnly: true is not advertised as read-only",
+    "a tool without annotations.readOnly: true is not advertised as read-only",
   );
   rmSync(join(box.home, "local", "undeclared"), { recursive: true });
-  assert.deepEqual(await plugins("other.org"), []);
-  assert.equal((await plugins({ query: "read things" })).length, 1);
+  assert.deepEqual(await listTools("other.org"), []);
+  assert.equal((await listTools({ query: "read things" })).length, 1);
 });
 
-test("plugins written for a newer plugin API do not run or install", async (t) => {
+test("toolsets written for a newer toolset API do not run or install", async (t) => {
   const box = sandbox(t);
-  writePlugin(join(box.home, "local", "future"), {
+  writeToolset(join(box.home, "local", "future"), {
     id: "future",
     version: "1.0.0",
     api: 999,
   });
-  await assert.rejects(runPluginCommand(page, task, "future/read"), {
-    code: "PLUGIN_BROKEN",
-    message: /needs plugin API 999; this ego-browser supports API 1/,
+  await assert.rejects(runTool(page, task, "future_read"), {
+    code: "TOOL_BROKEN",
+    message: /needs toolset API 999; this ego-browser supports API 1/,
   });
   const source = join(box.root, "third", "acme.future");
-  writePlugin(source, { id: "acme.future", version: "1.0.0", api: 999 });
-  await assert.rejects(installPlugin(source, { allowThirdParty: true }), {
-    code: "PLUGIN_INSTALL_FAILED",
-    message: /needs plugin API 999/,
+  writeToolset(source, { id: "acme.future", version: "1.0.0", api: 999 });
+  await assert.rejects(installTools(source, { allowThirdParty: true }), {
+    code: "TOOL_INSTALL_FAILED",
+    message: /needs toolset API 999/,
   });
 });
 
@@ -1312,7 +1300,7 @@ test("a damaged official manifest is reported and repaired in the background", a
 
   // A manifest edited to claim another version is damage to repair from the
   // version the lockfile records, not that version.
-  const manifestPath = installedFile("demo", "ego-plugin.json");
+  const manifestPath = installedFile("demo", "ego-tools.json");
   writeFileSync(
     manifestPath,
     JSON.stringify({
@@ -1320,23 +1308,20 @@ test("a damaged official manifest is reported and repaired in the background", a
       version: "2.0.0",
     }),
   );
-  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
-    code: "PLUGIN_BROKEN",
+  await assert.rejects(runTool(page, task, "demo_read"), {
+    code: "TOOL_BROKEN",
     message: /damaged and will be reinstalled/,
   });
   await box.maintain();
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.0.0",
-  );
+  assert.equal((await runTool(page, task, "demo_read")).version, "1.0.0");
 
-  writeFileSync(installedFile("demo", "ego-plugin.json"), "{}");
-  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
-    code: "PLUGIN_BROKEN",
+  writeFileSync(installedFile("demo", "ego-tools.json"), "{}");
+  await assert.rejects(runTool(page, task, "demo_read"), {
+    code: "TOOL_BROKEN",
   });
   await box.maintain();
   assert.equal(
-    JSON.parse(readFileSync(installedFile("demo", "ego-plugin.json"), "utf8"))
+    JSON.parse(readFileSync(installedFile("demo", "ego-tools.json"), "utf8"))
       .id,
     "demo",
   );
@@ -1344,17 +1329,17 @@ test("a damaged official manifest is reported and repaired in the background", a
 
 test("concurrent processes keep every lockfile registration", async (t) => {
   const box = sandbox(t);
-  const api = new URL("../../dist/src/plugins/api.js", import.meta.url).href;
+  const api = new URL("../../dist/src/tools/api.js", import.meta.url).href;
   const install = (prefix) => {
     const ids = [];
     for (let index = 0; index < 4; index += 1) {
       const id = `acme.${prefix}${index}`;
-      writePlugin(join(box.root, "third", id), { id, version: "1.0.0" });
+      writeToolset(join(box.root, "third", id), { id, version: "1.0.0" });
       ids.push(id);
     }
-    const script = `const { installPlugin } = await import(${JSON.stringify(api)});
+    const script = `const { installTools } = await import(${JSON.stringify(api)});
       for (const id of ${JSON.stringify(ids)}) {
-        await installPlugin(${JSON.stringify(join(box.root, "third"))} + "/" + id, { allowThirdParty: true });
+        await installTools(${JSON.stringify(join(box.root, "third"))} + "/" + id, { allowThirdParty: true });
       }`;
     return promisify(execFile)(
       process.execPath,
@@ -1363,7 +1348,7 @@ test("concurrent processes keep every lockfile registration", async (t) => {
     );
   };
   await Promise.all([install("a"), install("b"), install("c")]);
-  assert.equal(Object.keys(readLock().plugins).length, 12);
+  assert.equal(Object.keys(readLock().toolsets).length, 12);
 });
 
 test("a JSON write waits out a reader that holds the file open on Windows", (t) => {
@@ -1406,15 +1391,15 @@ test("a JSON write waits out a reader that holds the file open on Windows", (t) 
   assert.equal(other, 1, "other errors are not retried");
 });
 
-test("plugin ids that name Object properties are ordinary ids", async (t) => {
+test("toolset ids that name Object properties are ordinary ids", async (t) => {
   const box = sandbox(t);
   const source = join(box.root, "third", "constructor");
-  writePlugin(source, { id: "constructor", version: "1.0.0" });
-  await installPlugin(source, { allowThirdParty: true });
-  assert.equal(readLock().plugins.constructor.version, "1.0.0");
-  assert.equal(readLock().plugins.constructor.previous, undefined);
+  writeToolset(source, { id: "constructor", version: "1.0.0" });
+  await installTools(source, { allowThirdParty: true });
+  assert.equal(readLock().toolsets.constructor.version, "1.0.0");
+  assert.equal(readLock().toolsets.constructor.previous, undefined);
   assert.equal(
-    (await runPluginCommand(page, task, "constructor/read")).version,
+    (await runTool(page, task, "constructor_read")).version,
     "1.0.0",
   );
 });
@@ -1422,11 +1407,11 @@ test("plugin ids that name Object properties are ordinary ids", async (t) => {
 test("reinstalling identical content keeps the directory other rounds may be loading", async (t) => {
   const box = sandbox(t);
   const source = join(box.root, "third", "acme.same");
-  writePlugin(source, { id: "acme.same", version: "1.0.0" });
-  await installPlugin(source, { allowThirdParty: true });
+  writeToolset(source, { id: "acme.same", version: "1.0.0" });
+  await installTools(source, { allowThirdParty: true });
   const marker = installedFile("acme.same", "marker.bin");
   writeFileSync(marker, "kept");
-  assert.equal((await updatePlugin("acme.same"))[0].status, "up to date");
+  assert.equal((await updateTools("acme.same"))[0].status, "up to date");
   assert.equal(readFileSync(marker, "utf8"), "kept");
 });
 
@@ -1442,18 +1427,18 @@ test("a failed index refresh never replaces a newer one written meanwhile", asyn
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const url = `http://127.0.0.1:${server.address().port}/index.json`;
-  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", url);
+  box.setEnv("EGO_BROWSER_TOOL_INDEX", url);
 
   const pending = refreshOfficialIndex(5_000);
   while (!release) await new Promise((resolve) => setTimeout(resolve, 10));
-  // Another process refreshes successfully and learns of a new plugin.
+  // Another process refreshes successfully and learns of a new toolset.
   const fresh = {
     url,
     attemptedAt: Date.now(),
     fetchedAt: Date.now(),
     index: {
-      format: 1,
-      plugins: [{ id: "demo", domains: ["example.com"], versions: [] }],
+      format: 2,
+      toolsets: [{ id: "demo", domains: ["example.com"], versions: [] }],
     },
   };
   mkdirSync(box.home, { recursive: true });
@@ -1473,18 +1458,18 @@ test("an older index response that finishes last does not replace a newer one", 
   let requests = 0;
   const server = createServer((request, response) => {
     requests += 1;
-    const plugins =
+    const toolsets =
       requests === 2
         ? [{ id: "demo", domains: ["example.com"], versions: [] }]
         : [];
-    const send = () => response.end(JSON.stringify({ format: 1, plugins }));
+    const send = () => response.end(JSON.stringify({ format: 2, toolsets }));
     if (requests === 1) held.push(send);
     else send();
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   box.setEnv(
-    "EGO_BROWSER_PLUGIN_INDEX",
+    "EGO_BROWSER_TOOL_INDEX",
     `http://127.0.0.1:${server.address().port}/index.json`,
   );
   const older = refreshOfficialIndex(5_000);
@@ -1499,12 +1484,12 @@ test("an older index response that finishes last does not replace a newer one", 
     readFileSync(join(box.home, "index-cache.json"), "utf8"),
   );
   assert.deepEqual(
-    cache.index.plugins.map((plugin) => plugin.id),
+    cache.index.toolsets.map((toolset) => toolset.id),
     ["demo"],
   );
 });
 
-test("a hard stop inside a plugin is passed through, not reported as a broken plugin", async (t) => {
+test("a hard stop inside a toolset is passed through, not reported as a broken toolset", async (t) => {
   const box = sandbox(t);
   box.publish("remote", {
     id: "handoff",
@@ -1516,15 +1501,12 @@ test("a hard stop inside a plugin is passed through, not reported as a broken pl
     };\n`,
   });
   await box.maintain();
-  await assert.rejects(
-    runPluginCommand(page, task, "handoff/read"),
-    (error) => {
-      assert.equal(error.error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
-      assert.equal(error.code, undefined);
-      assert.match(error.message, /wait for the user/);
-      return true;
-    },
-  );
+  await assert.rejects(runTool(page, task, "handoff_read"), (error) => {
+    assert.equal(error.error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+    assert.equal(error.code, undefined);
+    assert.match(error.message, /wait for the user/);
+    return true;
+  });
 });
 
 test("a round never contacts the official index", async (t) => {
@@ -1543,25 +1525,22 @@ test("a round never contacts the official index", async (t) => {
   const cache = JSON.parse(
     readFileSync(join(box.home, "index-cache.json"), "utf8"),
   );
-  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", url);
+  box.setEnv("EGO_BROWSER_TOOL_INDEX", url);
   writeFileSync(
     join(box.home, "index-cache.json"),
     JSON.stringify({ ...cache, url, attemptedAt: Date.now() - 2 * 86_400_000 }),
   );
   const started = Date.now();
-  assert.equal(
-    (await runPluginCommand(page, task, "demo/read")).version,
-    "1.0.0",
-  );
-  assert.ok((await plugins()).some((plugin) => plugin.id === "demo"));
-  await assert.rejects(runPluginCommand(page, task, "other/read"), {
-    code: "PLUGIN_NOT_FOUND",
+  assert.equal((await runTool(page, task, "demo_read")).version, "1.0.0");
+  assert.ok((await listTools()).some((toolset) => toolset.id === "demo"));
+  await assert.rejects(runTool(page, task, "other_read"), {
+    code: "TOOL_NOT_FOUND",
   });
   assert.ok(Date.now() - started < 1_000);
   assert.equal(requests, 0);
 });
 
-test("an action already in progress sends no input after the plugin times out", async (t) => {
+test("an action already in progress sends no input after the toolset times out", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
@@ -1597,7 +1576,7 @@ test("an action already in progress sends no input after the plugin times out", 
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(new Page(), task, "clicker/read", {}, { timeout: 30 }),
+    runTool(new Page(), task, "clicker_read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
   await new Promise((resolve) => setTimeout(resolve, 150));
@@ -1605,7 +1584,7 @@ test("an action already in progress sends no input after the plugin times out", 
   assert.equal(globalThis.__clickError, "TIMEOUT");
 });
 
-test("a timed-out plugin still releases keys it pressed, but sends nothing new", async (t) => {
+test("a timed-out toolset still releases keys it pressed, but sends nothing new", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
@@ -1639,7 +1618,7 @@ test("a timed-out plugin still releases keys it pressed, but sends nothing new",
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(new Page(), task, "presser/read", {}, { timeout: 30 }),
+    runTool(new Page(), task, "presser_read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
   // Released before TIMEOUT is reported, so an exiting process cannot leave
@@ -1649,17 +1628,17 @@ test("a timed-out plugin still releases keys it pressed, but sends nothing new",
     "Input.dispatchKeyEvent:keyUp",
   ]);
   await new Promise((resolve) => setTimeout(resolve, 150));
-  // The plugin's own late key-up may follow; no new key-down does.
+  // The toolset's own late key-up may follow; no new key-down does.
   assert.equal(sent.filter((entry) => entry.endsWith(":keyDown")).length, 1);
   assert.equal(globalThis.__pressError, "TIMEOUT");
 });
 
 test("a command never starts after resolving used up its timeout", async (t) => {
   const box = sandbox(t);
-  // Resolving a local plugin snapshots it, which hashes and copies its files
+  // Resolving a local toolset snapshots it, which hashes and copies its files
   // synchronously and here takes longer than the whole timeout.
   const local = join(box.home, "local", "slowhash");
-  writePlugin(local, {
+  writeToolset(local, {
     id: "slowhash",
     version: "1.0.0",
     body: `export default async () => { globalThis.__lateRan = true; return { items: [], version: "1.0.0" }; };\n`,
@@ -1667,7 +1646,7 @@ test("a command never starts after resolving used up its timeout", async (t) => 
   writeFileSync(join(local, "notes.txt"), "x".repeat(1_900_000));
   const started = Date.now();
   await assert.rejects(
-    runPluginCommand(page, task, "slowhash/read", {}, { timeout: 1 }),
+    runTool(page, task, "slowhash_read", {}, { timeout: 1 }),
     { code: "TIMEOUT" },
   );
   assert.ok(Date.now() - started >= 1, "resolution outlasted the timeout");
@@ -1714,7 +1693,7 @@ test("after a timeout the real keyboard controller no longer holds the released 
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(new Page(), task, "holder/read", {}, { timeout: 30 }),
+    runTool(new Page(), task, "holder_read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
   assert.ok(
@@ -1728,15 +1707,15 @@ test("after a timeout the real keyboard controller no longer holds the released 
   assert.equal(down.modifiers, 0, "a plain press sends no Ctrl");
 });
 
-test("a timed-out plugin's armed waiters are disposed before TIMEOUT is reported", async (t) => {
+test("a timed-out toolset's armed waiters are disposed before TIMEOUT is reported", async (t) => {
   const box = sandbox(t);
-  const { onAmbientCleanup } = await import("../../dist/src/plugin-hooks.js");
+  const { onAmbientCleanup } = await import("../../dist/src/tool-hooks.js");
   let disposed = false;
   class Page {
     label = "p1";
     spaceId = 7;
     waitForThing() {
-      // Like waitForFileChooser: a Page-level waiter the plugin armed.
+      // Like waitForFileChooser: a Page-level waiter the toolset armed.
       onAmbientCleanup(async () => {
         await new Promise((resolve) => setTimeout(resolve, 20));
         disposed = true;
@@ -1754,13 +1733,13 @@ test("a timed-out plugin's armed waiters are disposed before TIMEOUT is reported
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(new Page(), task, "waiter/read", {}, { timeout: 30 }),
+    runTool(new Page(), task, "waiter_read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
   assert.equal(disposed, true, "the waiter was disposed first");
 });
 
-test("a timed-out plugin waiting inside a gated key press frees the Page at once", async (t) => {
+test("a timed-out toolset waiting inside a gated key press frees the Page at once", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
@@ -1802,16 +1781,16 @@ test("a timed-out plugin waiting inside a gated key press frees the Page at once
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(new Page(), task, "sleeper/read", {}, { timeout: 30 }),
+    runTool(new Page(), task, "sleeper_read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
-  // The caller's fallback action must not wait for the plugin's sleep.
+  // The caller's fallback action must not wait for the toolset's sleep.
   const startedAt = Date.now();
   await gate.withSpace(7, () => "fallback");
   assert.ok(Date.now() - startedAt < 1_000, "the gate was released");
 });
 
-test("a cancelled plugin's late key-up does not undo the Agent's own press", async (t) => {
+test("a cancelled toolset's late key-up does not undo the Agent's own press", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
@@ -1850,19 +1829,19 @@ test("a cancelled plugin's late key-up does not undo the Agent's own press", asy
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(new Page(), task, "slowpress/read", {}, { timeout: 30 }),
+    runTool(new Page(), task, "slowpress_read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
-  // The Agent presses Control itself before the plugin's delay ends.
+  // The Agent presses Control itself before the toolset's delay ends.
   await keyboard.down("Control");
   sent.length = 0;
   await new Promise((resolve) => setTimeout(resolve, 300));
-  assert.deepEqual(sent, [], "no late key-up from the cancelled plugin");
+  assert.deepEqual(sent, [], "no late key-up from the cancelled toolset");
   assert.notEqual(keyboard.modifierMask(), 0, "the Agent's Control is held");
   await keyboard.up("Control");
 });
 
-test("a key the plugin released and the caller pressed again survives the plugin's cancellation", async (t) => {
+test("a key the toolset released and the caller pressed again survives the toolset's cancellation", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
@@ -1897,24 +1876,18 @@ test("a key the plugin released and the caller pressed again survives the plugin
     version: "1.0.0",
     body: `export default async (args, { page }) => {
       await page.keyboard.press("Control");
-      globalThis.__pluginTapped();
+      globalThis.__toolsetTapped();
       await globalThis.__callerPress;
       await new Promise(() => {});
     };\n`,
   });
   await box.maintain();
   let tapped;
-  const pluginTapped = new Promise((resolve) => (tapped = resolve));
-  globalThis.__pluginTapped = tapped;
-  const run = runPluginCommand(
-    new Page(),
-    task,
-    "tapper/read",
-    {},
-    { timeout: 200 },
-  );
-  await pluginTapped;
-  // The plugin pressed and released Control; now the caller holds it.
+  const toolsetTapped = new Promise((resolve) => (tapped = resolve));
+  globalThis.__toolsetTapped = tapped;
+  const run = runTool(new Page(), task, "tapper_read", {}, { timeout: 200 });
+  await toolsetTapped;
+  // The toolset pressed and released Control; now the caller holds it.
   await keyboard.down("Control");
   const held = keyboard.modifierMask();
   callerPressed();
@@ -1923,7 +1896,7 @@ test("a key the plugin released and the caller pressed again survives the plugin
   await keyboard.up("Control");
 });
 
-test("cancelling a plugin forgets only the keys it pressed", async (t) => {
+test("cancelling a toolset forgets only the keys it pressed", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
@@ -1948,7 +1921,7 @@ test("cancelling a plugin forgets only the keys it pressed", async (t) => {
     spaceId = 7;
     keyboard = keyboard;
   }
-  // The caller holds Control before calling the plugin.
+  // The caller holds Control before calling the toolset.
   await keyboard.down("Control");
   const controlOnly = keyboard.modifierMask();
   box.publish("remote", {
@@ -1961,14 +1934,14 @@ test("cancelling a plugin forgets only the keys it pressed", async (t) => {
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(new Page(), task, "shifter/read", {}, { timeout: 30 }),
+    runTool(new Page(), task, "shifter_read", {}, { timeout: 30 }),
     { code: "TIMEOUT" },
   );
   assert.equal(keyboard.modifierMask(), controlOnly, "Control is still held");
   await keyboard.up("Control");
 });
 
-test("a key-up that failed is sent again by the plugin's cleanup", async (t) => {
+test("a key-up that failed is sent again by the toolset's cleanup", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
@@ -2008,17 +1981,17 @@ test("a key-up that failed is sent again by the plugin's cleanup", async (t) => 
     body: `export default async (args, { page }) => { await page.hold(); };\n`,
   });
   await box.maintain();
-  await assert.rejects(runPluginCommand(new Page(), task, "failup/read"), {
-    code: "PLUGIN_BROKEN",
+  await assert.rejects(runTool(new Page(), task, "failup_read"), {
+    code: "TOOL_BROKEN",
     message: /renderer busy/,
   });
   assert.deepEqual(delivered, ["keyDown", "keyUp"], "cleanup sent the key-up");
 });
 
-test("cleanup commands still pass after a plugin is cancelled", async (t) => {
+test("cleanup commands still pass after a tool is cancelled", async (t) => {
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
-  const { runWithAbortSignal } = await import("../../dist/src/plugin-hooks.js");
+  const { runWithAbortSignal } = await import("../../dist/src/tool-hooks.js");
   const sent = [];
   const previous = state.cdpOverride;
   state.cdpOverride = async (method, params) => {
@@ -2048,11 +2021,11 @@ test("cleanup commands still pass after a plugin is cancelled", async (t) => {
   ]);
 });
 
-test("a nested plugin releases its held input when the outer plugin times out", async (t) => {
+test("a nested toolset releases its held input when the outer toolset times out", async (t) => {
   const box = sandbox(t);
   const { state } = await import("../../dist/src/state.js");
   const { browserCdp } = await import("../../dist/src/browser-runtime.js");
-  const { ambientAbortSignal } = await import("../../dist/src/plugin-hooks.js");
+  const { ambientAbortSignal } = await import("../../dist/src/tool-hooks.js");
   const releases = [];
   const mouseReleases = [];
   const previous = state.cdpOverride;
@@ -2087,8 +2060,8 @@ test("a nested plugin releases its held input when the outer plugin times out", 
       );
       await new Promise(() => {});
     }
-    runPlugin(ref, args, options) {
-      return runPluginCommand(this, task, ref, args, options);
+    callTool(ref, args, options) {
+      return runTool(this, task, ref, args, options);
     }
   }
   box.publish("remote", {
@@ -2100,11 +2073,11 @@ test("a nested plugin releases its held input when the outer plugin times out", 
   box.publish("remote", {
     id: "outer",
     version: "1.0.0",
-    body: `export default async (args, { page }) => page.runPlugin("inner/read", {}, { timeout: 10_000 });\n`,
+    body: `export default async (args, { page }) => page.callTool("inner_read", {}, { timeout: 10_000 });\n`,
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(new Page(), task, "outer/read", {}, { timeout: 60 }),
+    runTool(new Page(), task, "outer_read", {}, { timeout: 60 }),
     { code: "TIMEOUT" },
   );
   // Already released when the outer call reported TIMEOUT.
@@ -2130,9 +2103,9 @@ test("a command whose loading outlasts the timeout never starts", async (t) => {
       export default async () => { globalThis.__bigloadRan = true; return { items: [], version: "1.0.0" }; };\n`,
   });
   await box.maintain();
-  await installPlugin("bigload");
+  await installTools("bigload");
   await assert.rejects(
-    runPluginCommand(page, task, "bigload/read", {}, { timeout: 20 }),
+    runTool(page, task, "bigload_read", {}, { timeout: 20 }),
     { code: "TIMEOUT" },
   );
   await new Promise((resolve) => setTimeout(resolve, 50));
@@ -2150,9 +2123,9 @@ test("a blocking command that overran its deadline reports TIMEOUT", async (t) =
     };\n`,
   });
   await box.maintain();
-  await installPlugin("blocker");
+  await installTools("blocker");
   await assert.rejects(
-    runPluginCommand(page, task, "blocker/read", {}, { timeout: 20 }),
+    runTool(page, task, "blocker_read", {}, { timeout: 20 }),
     { code: "TIMEOUT" },
   );
 });
@@ -2167,12 +2140,12 @@ test("validating a result past the deadline reports TIMEOUT", async (t) => {
       export default () => ({ items, version: "1.0.0" });\n`,
   });
   await box.maintain();
-  await installPlugin("huge");
+  await installTools("huge");
   // Warm the module so its loading does not count against the timeout.
-  await runPluginCommand(page, task, "huge/read", {}, { timeout: 30_000 });
+  await runTool(page, task, "huge_read", {}, { timeout: 30_000 });
   const started = Date.now();
   await assert.rejects(
-    runPluginCommand(page, task, "huge/read", {}, { timeout: 5 }),
+    runTool(page, task, "huge_read", {}, { timeout: 5 }),
     (error) => {
       // Only meaningful when validation itself outlasted the timeout.
       if (Date.now() - started < 5) return true;
@@ -2216,7 +2189,7 @@ test("a command that returns while holding input has it released first", async (
     };\n`,
   });
   await box.maintain();
-  const result = await runPluginCommand(page, task, "leaver/read");
+  const result = await runTool(page, task, "leaver_read");
   assert.deepEqual(result, { items: [], version: "1.0.0" });
   assert.deepEqual(sent, ["keyDown", "keyUp"], "released before returning");
 });
@@ -2243,16 +2216,16 @@ test("work a command left running cannot use the browser after it returns", asyn
     };\n`,
   });
   await box.maintain();
-  await runPluginCommand(new Page(), task, "leftover/read");
+  await runTool(new Page(), task, "leftover_read");
   await new Promise((resolve) => setTimeout(resolve, 80));
   assert.deepEqual(calls, []);
-  assert.equal(globalThis.__leftoverError, "PLUGIN_BROKEN");
+  assert.equal(globalThis.__leftoverError, "TOOL_BROKEN");
 });
 
 test("a downloaded bundle with files outside the bundle rules is rejected", async (t) => {
   const box = sandbox(t);
   const source = join(box.root, "third", "acme.csv");
-  writePlugin(source, { id: "acme.csv", version: "1.0.0" });
+  writeToolset(source, { id: "acme.csv", version: "1.0.0" });
   const bundle = bundleFromDirectory(source);
   bundle.files["config.csv"] = "a,b\n";
   const server = createServer((request, response) => {
@@ -2261,15 +2234,15 @@ test("a downloaded bundle with files outside the bundle rules is rejected", asyn
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   await assert.rejects(
-    installPlugin(`http://127.0.0.1:${server.address().port}/acme.json`, {
+    installTools(`http://127.0.0.1:${server.address().port}/acme.json`, {
       allowThirdParty: true,
     }),
-    { code: "PLUGIN_INSTALL_FAILED", message: /config\.csv/ },
+    { code: "TOOL_INSTALL_FAILED", message: /config\.csv/ },
   );
-  assert.equal(readLock().plugins["acme.csv"], undefined);
+  assert.equal(readLock().toolsets["acme.csv"], undefined);
 });
 
-test("a nested plugin call stops when the outer plugin times out", async (t) => {
+test("a nested toolset call stops when the outer toolset times out", async (t) => {
   const box = sandbox(t);
   const calls = [];
   class Page {
@@ -2279,8 +2252,8 @@ test("a nested plugin call stops when the outer plugin times out", async (t) => 
       calls.push(Date.now());
       return 1;
     }
-    runPlugin(ref, args, options) {
-      return runPluginCommand(this, task, ref, args, options);
+    callTool(ref, args, options) {
+      return runTool(this, task, ref, args, options);
     }
   }
   box.publish("remote", {
@@ -2298,11 +2271,11 @@ test("a nested plugin call stops when the outer plugin times out", async (t) => 
   box.publish("remote", {
     id: "outer",
     version: "1.0.0",
-    body: `export default async (args, { page }) => page.runPlugin("inner/read", {}, { timeout: 10_000 });\n`,
+    body: `export default async (args, { page }) => page.callTool("inner_read", {}, { timeout: 10_000 });\n`,
   });
   await box.maintain();
   await assert.rejects(
-    runPluginCommand(new Page(), task, "outer/read", {}, { timeout: 60 }),
+    runTool(new Page(), task, "outer_read", {}, { timeout: 60 }),
     { code: "TIMEOUT" },
   );
   const stoppedAt = Date.now();
@@ -2310,7 +2283,7 @@ test("a nested plugin call stops when the outer plugin times out", async (t) => 
   assert.equal(
     calls.filter((time) => time > stoppedAt + 30).length,
     0,
-    "the inner plugin made no browser call after the outer timeout",
+    "the inner toolset made no browser call after the outer timeout",
   );
 });
 
@@ -2318,12 +2291,12 @@ test("an automatic install yields to an update made while it downloaded", async 
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
-  const decidedFrom = { ...readLock().plugins.demo };
-  // Another round updates the plugin while this one downloads 1.0.1.
+  const decidedFrom = { ...readLock().toolsets.demo };
+  // Another round updates the toolset while this one downloads 1.0.1.
   box.publish("remote", { id: "demo", version: "1.0.2" });
-  await updatePlugin("demo");
+  await updateTools("demo");
   const older = join(box.root, "older", "demo");
-  writePlugin(older, { id: "demo", version: "1.0.1" });
+  writeToolset(older, { id: "demo", version: "1.0.1" });
   assert.equal(
     installBundleIf(
       bundleFromDirectory(older),
@@ -2332,7 +2305,7 @@ test("an automatic install yields to an update made while it downloaded", async 
     ),
     undefined,
   );
-  assert.equal(readLock().plugins.demo.version, "1.0.2");
+  assert.equal(readLock().toolsets.demo.version, "1.0.2");
 });
 
 test("pruning keeps replaced versions that were used recently", async (t) => {
@@ -2341,8 +2314,8 @@ test("pruning keeps replaced versions that were used recently", async (t) => {
   const versions = ["1.0.0", "1.0.1", "1.0.2"];
   const dirs = [];
   for (const version of versions) {
-    writePlugin(source, { id: "acme.prune", version });
-    await installPlugin(source, { allowThirdParty: true });
+    writeToolset(source, { id: "acme.prune", version });
+    await installTools(source, { allowThirdParty: true });
     dirs.push(dirname(installedFile("acme.prune", "read.mjs")));
   }
   // 1.0.0 is neither active nor the rollback target, but may still be running.
@@ -2350,164 +2323,25 @@ test("pruning keeps replaced versions that were used recently", async (t) => {
   // Once it has been unused for a while, the next install removes it.
   const old = new Date(Date.now() - 2 * 60 * 60_000);
   utimesSync(dirs[0], old, old);
-  writePlugin(source, { id: "acme.prune", version: "1.0.3" });
-  await installPlugin(source, { allowThirdParty: true });
+  writeToolset(source, { id: "acme.prune", version: "1.0.3" });
+  await installTools(source, { allowThirdParty: true });
   assert.equal(existsSync(dirs[0]), false);
 });
 
-test("removePlugin rejects ids that are not a single plugin directory", async (t) => {
+test("removeTools rejects ids that are not a single toolset directory", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
-  await runPluginCommand(page, task, "demo/read");
-  for (const id of ["", "..", "../installed", "a/b", "."]) {
-    await assert.rejects(removePlugin(id), /expects a plugin id/);
+  await runTool(page, task, "demo_read");
+  for (const id of ["", "..", "../installed", "a_b", "."]) {
+    await assert.rejects(removeTools(id), /expects a toolset id/);
   }
   assert.deepEqual(readdirSync(join(box.home, "installed")), ["demo"]);
-  assert.equal(await removePlugin("demo"), true);
+  assert.equal(await removeTools("demo"), true);
   assert.deepEqual(readdirSync(join(box.home, "installed")), []);
 });
 
-test("hints name the call once per task space and skip plugins already used", async (t) => {
-  const box = sandbox(t);
-  box.publish("remote", {
-    id: "demo",
-    version: "1.0.0",
-    domains: ["example.com"],
-  });
-  await box.maintain();
-  const fakeTask = { name: "hint-space", cdp: async () => ({}) };
-  const hintPage = { label: "p2", spaceId: 11, targetId: "T1" };
-  const url = async () => "https://news.example.com/item/1";
-
-  notePageTouched(hintPage, fakeTask);
-  const uncommitted = await buildRoundHints(url);
-  assert.ok(uncommitted, "a hint is offered");
-  resetHints();
-  notePageTouched(hintPage, fakeTask);
-  const offer = await buildRoundHints(url);
-  assert.ok(offer, "a hint that was never shown is offered again");
-  offer.commit();
-  const first = offer.text;
-  const seenKeys = Object.keys(
-    JSON.parse(readFileSync(join(box.home, "hints-seen.json"), "utf8")),
-  );
-  assert.ok(
-    seenKeys.every((key) => key.startsWith("browser-host:")),
-    "seen hints are keyed by browser instance",
-  );
-  assert.match(
-    first,
-    /^\[ego-browser:plugins\] Page p2 is on news\.example\.com\./,
-  );
-  assert.match(
-    first,
-    /await page\.runPlugin\("demo\/read"\) → \{ items\[\], version \}  Read things\. Optional: limit = 2, mode = "ok"\./,
-  );
-  assert.match(first, /plugins\("news\.example\.com"\)/);
-
-  resetHints();
-  notePageTouched(hintPage, fakeTask);
-  assert.equal(
-    await buildRoundHints(url),
-    undefined,
-    "a seen hint is not repeated",
-  );
-
-  resetHints();
-  notePageTouched({ ...hintPage, spaceId: 12 }, fakeTask);
-  notePluginUsed(12, "hint-space", "demo");
-  assert.equal(
-    await buildRoundHints(url),
-    undefined,
-    "a used plugin needs no hint",
-  );
-
-  resetHints();
-  box.setEnv("EGO_BROWSER_PLUGIN_HINTS", "0");
-  notePageTouched({ ...hintPage, spaceId: 13 }, fakeTask);
-  assert.equal(await buildRoundHints(url), undefined, "hints can be disabled");
-});
-
-test("hints reuse the round status URL and skip spaces that saw every hint", async (t) => {
-  const box = sandbox(t);
-  box.publish("remote", { id: "demo", version: "1.0.0" });
-  await box.maintain();
-  const { recordRoundSpaceStatus, resetRoundStatus } =
-    await import("../../dist/src/round-status.js");
-  t.after(resetRoundStatus);
-  let cdpCalls = 0;
-  const cdpTask = {
-    name: "status-space",
-    async cdp() {
-      cdpCalls += 1;
-      return { targetInfo: { url: "https://other.org/" } };
-    },
-  };
-  const statusPage = { label: "p4", spaceId: 21, targetId: "T21" };
-  recordRoundSpaceStatus(21, {
-    state: "ready",
-    pages: [
-      {
-        label: "p4",
-        title: "Item",
-        targetId: "T21",
-        openedBy: "agent",
-        url: "https://news.example.com/item/2",
-      },
-    ],
-  });
-  notePageTouched(statusPage, cdpTask);
-  const offer = await buildRoundHints();
-  assert.match(offer.text, /Page p4 is on news\.example\.com/);
-  assert.equal(cdpCalls, 0, "no CDP call when round status has the URL");
-  offer.commit();
-
-  resetHints();
-  let lookups = 0;
-  notePageTouched(statusPage, cdpTask);
-  assert.equal(
-    await buildRoundHints(async () => {
-      lookups += 1;
-      return "https://news.example.com/item/3";
-    }),
-    undefined,
-  );
-  assert.equal(lookups, 0, "a space that saw every hint needs no URL lookup");
-});
-
-test("hints offer only plugins that are installed", async (t) => {
-  const box = sandbox(t);
-  box.publish("remote", { id: "demo", version: "1.0.0" });
-  // The index knows the plugin, but maintenance has not downloaded it.
-  assert.equal((await refreshOfficialIndex(1_000)).ok, true);
-  const hintTask = { name: "fresh-space", cdp: async () => ({}) };
-  const hintPage = { label: "p5", spaceId: 31, targetId: "T31" };
-  const url = async () => "https://news.example.com/x";
-  notePageTouched(hintPage, hintTask);
-  assert.equal(await buildRoundHints(url), undefined);
-
-  await box.maintain();
-  resetHints();
-  notePageTouched(hintPage, hintTask);
-  const offer = await buildRoundHints(url);
-  assert.ok(offer, "the downloaded plugin is hinted");
-  assert.match(offer.text, /demo\/read/);
-
-  // A plugin built for another plugin API never runs here, so no hint.
-  writePlugin(join(box.home, "local", "future"), {
-    id: "future",
-    version: "1.0.0",
-    api: 999,
-  });
-  resetHints();
-  notePageTouched(hintPage, hintTask);
-  const again = await buildRoundHints(url);
-  assert.match(again.text, /demo\/read/);
-  assert.doesNotMatch(again.text, /future/);
-});
-
-test("maintenance installs every official plugin the user did not remove", async (t) => {
+test("maintenance installs every official toolset the user did not remove", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "alpha", version: "1.0.0" });
   box.publish("remote", { id: "beta", version: "1.0.0" });
@@ -2518,28 +2352,28 @@ test("maintenance installs every official plugin the user did not remove", async
       ["beta", "installed"],
     ],
   );
-  assert.equal(await removePlugin("alpha"), true);
-  assert.deepEqual(await box.maintain(), [], "a removed plugin stays removed");
-  assert.equal(readLock().plugins.alpha, undefined);
+  assert.equal(await removeTools("alpha"), true);
+  assert.deepEqual(await box.maintain(), [], "a removed toolset stays removed");
+  assert.equal(readLock().toolsets.alpha, undefined);
   assert.deepEqual(readLock().removed, ["alpha"]);
 
-  // Removing a published plugin before its first download also sticks,
+  // Removing a published toolset before its first download also sticks,
   // including a download that was already under way.
   box.publish("remote", { id: "gamma", version: "1.0.0" });
   assert.equal((await refreshOfficialIndex(1_000)).ok, true);
-  assert.equal(await removePlugin("gamma"), false, "nothing was installed");
+  assert.equal(await removeTools("gamma"), false, "nothing was installed");
   assert.deepEqual(readLock().removed, ["alpha", "gamma"]);
   assert.deepEqual(await box.maintain(), []);
   const pending = join(box.root, "pending-gamma");
-  writePlugin(pending, { id: "gamma", version: "1.0.0" });
+  writeToolset(pending, { id: "gamma", version: "1.0.0" });
   assert.equal(
     installBundleIf(bundleFromDirectory(pending), { source: "official" }, null),
     undefined,
   );
-  assert.equal(readLock().plugins.gamma, undefined);
+  assert.equal(readLock().toolsets.gamma, undefined);
 
   // Installing it explicitly brings it back under maintenance.
-  await installPlugin("alpha");
+  await installTools("alpha");
   assert.equal(readLock().removed?.includes("alpha") ?? false, false);
   box.publish("remote", { id: "alpha", version: "1.1.0" });
   assert.deepEqual(await box.maintain(), [
@@ -2555,7 +2389,7 @@ test("background maintenance starts only when due, enabled and not already runni
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   const ego = {
-    ...pluginsOn(),
+    ...toolsetsOn(),
     getBrowserVersion: async () => ({ currentVersion: "1.2.3.4" }),
   };
   const statePath = join(box.home, "maintenance.json");
@@ -2582,16 +2416,16 @@ test("background maintenance starts only when due, enabled and not already runni
 
   // A run that started a moment ago and has not finished is not doubled,
   // even when a round asks for one.
-  requestPluginMaintenance();
+  requestToolMaintenance();
   assert.equal(await schedule(), false, "running");
   // Nor is one restarted within a minute of the last start.
   writeState({ startedAt: claimed, finishedAt: claimed + 10 });
   assert.equal(await schedule(), false, "too soon");
 
   writeState({ startedAt: 1, finishedAt: 2 });
-  box.setEnv("EGO_BROWSER_PLUGIN_AUTO_UPDATE", "0");
+  box.setEnv("EGO_BROWSER_TOOL_AUTO_UPDATE", "0");
   assert.equal(await schedule(), false, "disabled");
-  box.setEnv("EGO_BROWSER_PLUGIN_AUTO_UPDATE", undefined);
+  box.setEnv("EGO_BROWSER_TOOL_AUTO_UPDATE", undefined);
 
   // No reachable ego lite CLI: nothing starts and the run is not claimed.
   assert.equal(await schedule(async () => undefined), false, "no host");
@@ -2600,12 +2434,12 @@ test("background maintenance starts only when due, enabled and not already runni
   // With a fresh index, only a round's request makes it due.
   await box.maintain();
   writeState({ startedAt: 1, finishedAt: 2 });
-  resetPluginMaintenanceRequest();
+  resetToolMaintenanceRequest();
   assert.equal(await schedule(), false, "not due");
-  requestPluginMaintenance();
+  requestToolMaintenance();
   assert.equal(await schedule(), true, "requested");
   assert.equal(started.length, 2);
-  assert.equal(pluginMaintenanceRequested(), false, "the request was served");
+  assert.equal(toolMaintenanceRequested(), false, "the request was served");
 
   // A failed download is retried after a cooldown, before the index expires.
   const failed = [{ id: "demo", status: "failed", error: "HTTP 503" }];
@@ -2631,7 +2465,7 @@ test("background maintenance starts only when due, enabled and not already runni
 
   // Another process holds the store: defer at once instead of waiting.
   writeState({ startedAt: 1, finishedAt: 2 });
-  requestPluginMaintenance();
+  requestToolMaintenance();
   mkdirSync(join(box.home, "lock.json.lock"));
   const before = Date.now();
   assert.equal(await schedule(), false, "store busy");
@@ -2654,15 +2488,15 @@ test("a round's request starts maintenance at once, even if its script then thro
   });
   t.after(() => backgroundTesting.setLaunch());
   resetSink();
-  installBackgroundMaintenance(pluginsOn());
+  installBackgroundMaintenance(toolsetsOn());
   // A thrown round never runs its finalizers, so the request cannot wait.
-  requestPluginMaintenance();
+  requestToolMaintenance();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(started.length, 1);
   resetSink();
 });
 
-test("a plugin error is thrown only after the requested launch started", async (t) => {
+test("a toolset error is thrown only after the requested launch started", async (t) => {
   const box = sandbox(t);
   box.publish("remote", { id: "demo", version: "1.0.0" });
   // Listed in the official index, but not downloaded yet.
@@ -2682,14 +2516,14 @@ test("a plugin error is thrown only after the requested launch started", async (
   });
   t.after(() => {
     backgroundTesting.setLaunch();
-    resetPluginMaintenanceRequest();
+    resetToolMaintenanceRequest();
   });
   resetSink();
-  installBackgroundMaintenance(pluginsOn());
+  installBackgroundMaintenance(toolsetsOn());
   // Not downloaded yet: the error asks for maintenance, and an Agent script
   // that does not catch it ends the round right after.
-  await assert.rejects(runPluginCommand(page, task, "demo/read"), {
-    code: "PLUGIN_NOT_FOUND",
+  await assert.rejects(runTool(page, task, "demo_read"), {
+    code: "TOOL_NOT_FOUND",
   });
   assert.equal(
     started.length,
@@ -2706,10 +2540,10 @@ test("the direct CLI also starts due maintenance at the end of a round", async (
     findLaunch: async () => ({ cli: "/ego/ego-browser", globalArgs: [] }),
     start: (launch) => started.push(launch),
   });
-  useEgo(t, pluginsOn());
+  useEgo(t, toolsetsOn());
   t.after(() => {
     backgroundTesting.setLaunch();
-    resetPluginMaintenanceRequest();
+    resetToolMaintenanceRequest();
   });
   const out = { write() {} };
   // A fresh home has never fetched the official index, so it is due.
@@ -2781,7 +2615,7 @@ test("a domain may name a path prefix on a shared host", () => {
     id: "maps",
     version: "1.0.0",
     domains: list,
-    commands: { search: { entry: "search.mjs", description: "Search." } },
+    tools: { search: { entry: "search.mjs", description: "Search." } },
   });
   assert.doesNotThrow(() => validateManifest(manifest(domains)));
   assert.throws(
@@ -2789,87 +2623,32 @@ test("a domain may name a path prefix on a shared host", () => {
     /path prefix such as google\.com\/maps/,
   );
   assert.throws(() => validateManifest(manifest(["Google.com/maps"])));
-
-  // The hint's plugins() call must find the plugin again.
-  const maps = manifest(domains);
-  const filter = siteFilter(new URL("https://www.google.com/maps/place/x"), [
-    maps,
-  ]);
-  assert.equal(filter, "www.google.com/maps");
-  assert.equal(siteMatches(new URL(`https://${filter}`), maps.domains), true);
-  assert.equal(
-    siteFilter(new URL("https://maps.google.com/?q=x"), [maps]),
-    "maps.google.com",
-  );
 });
 
-test("concurrent rounds keep each other's shown hints", async (t) => {
-  const box = sandbox(t);
-  box.publish("remote", {
-    id: "demo",
-    version: "1.0.0",
-    domains: ["example.com"],
-  });
-  await box.maintain();
-  const fakeTask = { name: "hint-race", cdp: async () => ({}) };
-  const url = async () => "https://example.com/";
-
-  // Both rounds read the history before either records its hint.
-  notePageTouched({ label: "p1", spaceId: 21, targetId: "A" }, fakeTask);
-  const first = await buildRoundHints(url);
-  resetHints();
-  notePageTouched({ label: "p1", spaceId: 22, targetId: "B" }, fakeTask);
-  const second = await buildRoundHints(url);
-  assert.ok(first && second);
-  first.commit();
-  second.commit();
-
-  const keys = Object.keys(
-    JSON.parse(readFileSync(join(box.home, "hints-seen.json"), "utf8")),
-  );
-  assert.equal(keys.filter((key) => key.includes("hint-race")).length, 2);
-
-  // While another process holds the store lock, recording does not wait.
-  resetHints();
-  notePageTouched({ label: "p1", spaceId: 23, targetId: "C" }, fakeTask);
-  const third = await buildRoundHints(url);
-  assert.ok(third);
-  const lockDir = join(box.home, "lock.json.lock");
-  mkdirSync(lockDir);
-  try {
-    const started = Date.now();
-    third.commit();
-    assert.ok(Date.now() - started < 500, "commit waited for the lock");
-  } finally {
-    rmSync(lockDir, { recursive: true, force: true });
-  }
-  resetHints();
-});
-
-test("every plugin helper is exported from the module, as in helperContext()", async (t) => {
+test("every toolset helper is exported from the module, as in helperContext()", async (t) => {
   sandbox(t);
   const helpers = await import("../../dist/src/helpers.js");
   const context = helpers.helperContext();
   useEgo(t, { getFeatures: async () => ({ sitePlugins: false }) });
-  for (const name of Object.keys(pluginHelpers)) {
+  for (const name of Object.keys(toolHelpers)) {
     assert.equal(typeof helpers[name], "function", `${name} is not exported`);
     assert.equal(helpers[name], context[name], `${name} is the gated helper`);
     // Exported helpers check the browser's switch too.
-    await assert.rejects(helpers[name]("demo"), { code: "PLUGINS_DISABLED" });
+    await assert.rejects(helpers[name]("demo"), { code: "TOOLS_DISABLED" });
   }
 });
 
 test("validating arguments counts toward the timeout", async (t) => {
   const box = sandbox(t);
   const dir = join(box.home, "local", "bigargs");
-  writePlugin(dir, {
+  writeToolset(dir, {
     id: "bigargs",
     version: "1.0.0",
     body: `export default async () => { globalThis.__bigArgsRan = true; return { items: [], version: "1.0.0" }; };\n`,
   });
-  const manifestPath = join(dir, "ego-plugin.json");
+  const manifestPath = join(dir, "ego-tools.json");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  manifest.commands.read.args = {
+  manifest.tools.read.inputSchema = {
     type: "object",
     properties: {
       rows: {
@@ -2884,16 +2663,16 @@ test("validating arguments counts toward the timeout", async (t) => {
   writeFileSync(manifestPath, JSON.stringify(manifest));
   const rows = Array.from({ length: 200_000 }, (_, i) => ({ name: `r${i}` }));
   await assert.rejects(
-    runPluginCommand(page, task, "bigargs/read", { rows }, { timeout: 1 }),
+    runTool(page, task, "bigargs_read", { rows }, { timeout: 1 }),
     { code: "TIMEOUT" },
   );
   assert.equal(globalThis.__bigArgsRan, undefined);
 });
 
-test("an update that downloads while the plugin is removed does not reinstall it", async (t) => {
+test("an update that downloads while the toolset is removed does not reinstall it", async (t) => {
   const box = sandbox(t);
   const source = join(box.root, "third", "acme.race");
-  writePlugin(source, { id: "acme.race", version: "1.0.0" });
+  writeToolset(source, { id: "acme.race", version: "1.0.0" });
   let bundle = bundleFromDirectory(source);
   let onRequest = () => {};
   const server = createServer((request, response) => {
@@ -2904,16 +2683,16 @@ test("an update that downloads while the plugin is removed does not reinstall it
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const url = `http://127.0.0.1:${server.address().port}/acme.race.json`;
-  await installPlugin(url, { allowThirdParty: true });
-  assert.equal(readLock().plugins["acme.race"].version, "1.0.0");
+  await installTools(url, { allowThirdParty: true });
+  assert.equal(readLock().toolsets["acme.race"].version, "1.0.0");
 
-  writePlugin(source, { id: "acme.race", version: "1.0.1" });
+  writeToolset(source, { id: "acme.race", version: "1.0.1" });
   bundle = bundleFromDirectory(source);
-  // Another round removes the plugin while this update downloads.
-  onRequest = () => removePlugin("acme.race");
-  const [result] = await updatePlugin("acme.race");
+  // Another round removes the toolset while this update downloads.
+  onRequest = () => removeTools("acme.race");
+  const [result] = await updateTools("acme.race");
   assert.equal(result.status, "skipped: removed or changed while downloading");
-  assert.equal(readLock().plugins["acme.race"], undefined);
+  assert.equal(readLock().toolsets["acme.race"], undefined);
 });
 
 test("Windows maintenance connects only to an instance known to be this one", () => {
@@ -2924,7 +2703,7 @@ test("Windows maintenance connects only to an instance known to be this one", ()
   assert.deepEqual(windowsServerArgs([pipe(".e2e")], "egolite", version), [
     "--ego-server-name=e2e",
   ]);
-  // Several: the default instance's settings (plugin home, index) may not be
+  // Several: the default instance's settings (toolset home, index) may not be
   // this instance's, so none is chosen.
   assert.equal(
     windowsServerArgs([pipe(), pipe(".e2e")], "egolite", version),
@@ -2942,7 +2721,7 @@ test("Windows maintenance connects only to an instance known to be this one", ()
   assert.equal(windowsServerArgs([], "egolite", version), undefined);
 });
 
-test("the browser's site plugins switch reads true only from getFeatures()", async () => {
+test("the browser's tools switch reads true only from getFeatures()", async () => {
   assert.equal(await sitePluginsEnabled(undefined), false, "no ego runtime");
   assert.equal(await sitePluginsEnabled({}), false, "an older browser");
   for (const answer of [
@@ -2983,7 +2762,7 @@ test("the browser's site plugins switch reads true only from getFeatures()", asy
   assert.equal(calls, 1, "asked once per runtime");
 });
 
-test("with the switch off, plugins are off as a whole and installed files stay", async (t) => {
+test("with the switch off, toolsets are off as a whole and installed files stay", async (t) => {
   const box = sandbox(t);
   box.publish("remote", {
     id: "demo",
@@ -2995,68 +2774,58 @@ test("with the switch off, plugins are off as a whole and installed files stay",
   useEgo(t, off);
   await import("../../dist/src/helpers.js");
 
-  for (const [name, helper] of Object.entries(pluginHelpers)) {
+  for (const [name, helper] of Object.entries(toolHelpers)) {
     await assert.rejects(
       helper("demo"),
       {
-        code: "PLUGINS_DISABLED",
+        code: "TOOLS_DISABLED",
         message:
           /not enabled in this browser\nNext: Do not retry\. Fall back to page\.snapshot\(\)/,
       },
       name,
     );
   }
-  await assert.rejects(pluginRunner()(page, task, "demo/read", {}, {}), {
-    code: "PLUGINS_DISABLED",
+  // A toolset's tool is not offered: the Page has no such tool.
+  const call = (name) =>
+    pageToolsRuntime().call(page, task, noSiteTools, name, {}, {});
+  await assert.rejects(call("demo_read"), {
+    code: "TOOL_NOT_FOUND",
+    message: /Page p1 has no tool named "demo_read"\. It has no tools/,
   });
+  assert.deepEqual(await pageToolsRuntime().list(noSiteTools), []);
 
   // No background download starts, even when a round asks for one.
   writeFileSync(
     join(box.home, "maintenance.json"),
     JSON.stringify({ startedAt: 1, finishedAt: 2 }),
   );
-  requestPluginMaintenance();
-  t.after(() => resetPluginMaintenanceRequest());
+  requestToolMaintenance();
+  t.after(() => resetToolMaintenanceRequest());
   const start = (on) =>
-    scheduleBackgroundMaintenance(on ? pluginsOn() : off, {
+    scheduleBackgroundMaintenance(on ? toolsetsOn() : off, {
       findLaunch: async () => ({ cli: "/ego/ego-browser", globalArgs: [] }),
       start: () => {},
     });
   assert.equal(await start(false), false);
 
-  // No hint opens the round.
-  const hintTask = {
-    name: "switch-space",
-    cdp: async () => ({
-      targetInfo: { url: "https://www.example.com/a" },
-    }),
-  };
-  const roundHints = async () => {
-    resetSink();
-    resetHints();
-    notePageTouched({ label: "p3", spaceId: 31, targetId: "S1" }, hintTask);
-    await runRoundFinalizers();
-    const out = [];
-    flushSink({ write: (chunk) => out.push(chunk) }, false);
-    resetHints();
-    resetSink();
-    return out.join("");
-  };
-  assert.equal(await roundHints(), "");
+  // The status line names no toolset tool.
+  assert.deepEqual(await toolsetToolNames(["https://www.example.com/a"]), []);
 
   // Installed files stay: with the switch on, everything works again.
-  assert.equal(readLock().plugins.demo.version, "1.0.0");
-  globalThis.ego = pluginsOn();
-  assert.match(await roundHints(), /^\[ego-browser:plugins\] Page p3/);
-  assert.equal((await pluginHelpers.plugins("example.com"))[0].id, "demo");
-  assert.deepEqual(await pluginRunner()(page, task, "demo/read", {}, {}), {
+  assert.equal(readLock().toolsets.demo.version, "1.0.0");
+  globalThis.ego = toolsetsOn();
+  assert.deepEqual(await toolsetToolNames(["https://www.example.com/a"]), [
+    ["demo_read"],
+  ]);
+  assert.equal((await toolHelpers.listTools("example.com"))[0].id, "demo");
+  assert.deepEqual(await call("demo_read"), {
     items: ["p10", "p11"],
     version: "1.0.0",
   });
   assert.equal(await start(true), true);
 });
 
-test("a waiter the plugin never awaits does not reject unhandled after a timeout", async (t) => {
+test("a waiter the toolset never awaits does not reject unhandled after a timeout", async (t) => {
   const box = sandbox(t);
   box.publish("remote", {
     id: "popupwait",
@@ -3079,10 +2848,10 @@ test("a waiter the plugin never awaits does not reject unhandled after a timeout
   process.on("unhandledRejection", onUnhandled);
   t.after(() => process.off("unhandledRejection", onUnhandled));
   await assert.rejects(
-    runPluginCommand(new Page(), task, "popupwait/read", {}, { timeout: 50 }),
+    runTool(new Page(), task, "popupwait_read", {}, { timeout: 50 }),
     { code: "TIMEOUT" },
   );
-  // What cleanup does to an armed waiter once the plugin was cancelled.
+  // What cleanup does to an armed waiter once the toolset was cancelled.
   rejectWaiter(new Error("waiter disposed"));
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(unhandled, []);
@@ -3093,25 +2862,22 @@ test("without an official index, installs and updates say the index is unavailab
   box.publish("remote", { id: "demo", version: "1.0.0" });
   await box.maintain();
   // The index goes away after demo was installed from it.
-  box.setEnv(
-    "EGO_BROWSER_PLUGIN_INDEX",
-    join(box.root, "missing", "index.json"),
-  );
-  await assert.rejects(installPlugin("other"), {
-    code: "PLUGIN_INSTALL_FAILED",
+  box.setEnv("EGO_BROWSER_TOOL_INDEX", join(box.root, "missing", "index.json"));
+  await assert.rejects(installTools("other"), {
+    code: "TOOL_INSTALL_FAILED",
     message:
-      /official plugin index is unavailable .*so other cannot be installed now/,
+      /official toolset index is unavailable .*so other cannot be installed now/,
   });
-  const [result] = await updatePlugin("demo");
+  const [result] = await updateTools("demo");
   assert.equal(result.id, "demo");
   assert.match(
     result.status,
     /^failed: the official index could not be refreshed: /,
     "not reported as up to date from a stale index",
   );
-  box.setEnv("EGO_BROWSER_PLUGIN_INDEX", "off");
-  await assert.rejects(installPlugin("other"), {
-    code: "PLUGIN_INSTALL_FAILED",
+  box.setEnv("EGO_BROWSER_TOOL_INDEX", "off");
+  await assert.rejects(installTools("other"), {
+    code: "TOOL_INSTALL_FAILED",
     message: /\(the official index is disabled\)/,
   });
 });

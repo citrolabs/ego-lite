@@ -32,14 +32,23 @@ export function runtimeStateDir() {
 }
 
 /**
- * Root of installed and locally developed site plugins. Plugins are user
+ * Root of installed and locally developed tools. Toolsets are user
  * data, so they live next to the runtime state rather than inside it.
  */
-export function pluginHomeDir() {
+export function toolHomeDir() {
   return resolvePath(
-    process.env.EGO_BROWSER_PLUGIN_HOME ||
-      join(homedir(), ".ego-browser", "plugins"),
+    process.env.EGO_BROWSER_TOOL_HOME ||
+      join(homedir(), ".ego-browser", "tools"),
   );
+}
+
+/**
+ * Where toolsets lived while they were called site plugins, or undefined
+ * when the tool home is overridden (tests, a custom location).
+ */
+export function legacyPluginHomeDir() {
+  if (process.env.EGO_BROWSER_TOOL_HOME) return undefined;
+  return join(homedir(), ".ego-browser", "plugins");
 }
 
 function resolvePath(path) {

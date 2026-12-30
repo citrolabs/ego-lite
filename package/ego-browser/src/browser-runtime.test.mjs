@@ -17,7 +17,7 @@ import {
   subscribePageEvents,
   responseTimeoutMs,
 } from "../dist/src/browser-runtime.js";
-import { runWithAbortSignal } from "../dist/src/plugin-hooks.js";
+import { runWithAbortSignal } from "../dist/src/tool-hooks.js";
 
 test("browserCdp exposes a typed transport timeout", async () => {
   const previous = globalThis.ego;
@@ -335,8 +335,8 @@ test("frame session discovery fails fast when the page session is lost", async (
   }
 });
 
-test("input a plugin presses again after session loss is tracked on the fresh session", async () => {
-  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+test("input a toolset presses again after session loss is tracked on the fresh session", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/tool-hooks.js");
   const { heldInputEntries } = await import("../dist/src/browser-runtime.js");
   const previous = globalThis.ego;
   let attachments = 0;
@@ -391,8 +391,8 @@ test("input a plugin presses again after session loss is tracked on the fresh se
   }
 });
 
-test("a press by another caller takes the input over from a plugin's cleanup", async () => {
-  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+test("a press by another caller takes the input over from a toolset's cleanup", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/tool-hooks.js");
   const { heldInputEntries } = await import("../dist/src/browser-runtime.js");
   const previous = globalThis.ego;
   let failKeyUp = false;
@@ -426,27 +426,27 @@ test("a press by another caller takes the input over from a plugin's cleanup", a
   try {
     invalidateSession();
     const shift = { type: "keyDown", key: "Shift", code: "ShiftLeft" };
-    const plugin = new AbortController();
-    await runWithAbortSignal(plugin.signal, () =>
+    const toolset = new AbortController();
+    await runWithAbortSignal(toolset.signal, () =>
       browserCdp("Input.dispatchKeyEvent", shift),
     );
-    assert.equal(heldInputEntries(plugin.signal).length, 1);
-    // The Agent presses Shift itself: the plugin's cleanup must not lift it.
+    assert.equal(heldInputEntries(toolset.signal).length, 1);
+    // The Agent presses Shift itself: the toolset's cleanup must not lift it.
     await browserCdp("Input.dispatchKeyEvent", shift);
-    assert.deepEqual(heldInputEntries(plugin.signal), []);
+    assert.deepEqual(heldInputEntries(toolset.signal), []);
 
-    // Same for another plugin's press.
-    await runWithAbortSignal(plugin.signal, () =>
+    // Same for another toolset's press.
+    await runWithAbortSignal(toolset.signal, () =>
       browserCdp("Input.dispatchKeyEvent", shift),
     );
     const other = new AbortController();
     await runWithAbortSignal(other.signal, () =>
       browserCdp("Input.dispatchKeyEvent", shift),
     );
-    assert.deepEqual(heldInputEntries(plugin.signal), []);
+    assert.deepEqual(heldInputEntries(toolset.signal), []);
     assert.equal(heldInputEntries(other.signal).length, 1);
 
-    // The Agent releases a plugin's press and presses again: the plugin's
+    // The Agent releases a toolset's press and presses again: the toolset's
     // cleanup must not lift the new press either.
     const third = new AbortController();
     await runWithAbortSignal(third.signal, () =>
@@ -457,7 +457,7 @@ test("a press by another caller takes the input over from a plugin's cleanup", a
     await browserCdp("Input.dispatchKeyEvent", shift);
     assert.deepEqual(heldInputEntries(third.signal), []);
 
-    // A release that fails leaves the press for the plugin's cleanup.
+    // A release that fails leaves the press for the toolset's cleanup.
     const fourth = new AbortController();
     await runWithAbortSignal(fourth.signal, () =>
       browserCdp("Input.dispatchKeyEvent", shift),
@@ -891,13 +891,13 @@ test("Page network session discovery honors its transport timeout", async () => 
   }
 });
 
-test("cleanup sent after a plugin was cancelled waits briefly, not the full timeout", async () => {
+test("cleanup sent after a toolset was cancelled waits briefly, not the full timeout", async () => {
   const previous = globalThis.ego;
   // The renderer never answers.
   globalThis.ego = { sendCDPMessage() {} };
   try {
     const controller = new AbortController();
-    controller.abort(new Error("plugin cancelled"));
+    controller.abort(new Error("toolset cancelled"));
     const startedAt = performance.now();
     await assert.rejects(
       runWithAbortSignal(controller.signal, () =>
@@ -1247,7 +1247,7 @@ test("an OOPIF document request can finish in its child session", async () => {
   }
 });
 
-test("a cancelled plugin stops waiting for shared network tracking", async () => {
+test("a cancelled toolset stops waiting for shared network tracking", async () => {
   const previous = globalThis.ego;
   let releaseNetworkEnable;
   const methods = [];
@@ -1297,9 +1297,9 @@ test("a cancelled plugin stops waiting for shared network tracking", async () =>
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(typeof releaseNetworkEnable, "function");
 
-    // A plugin waits with a long budget, then times out and is cancelled.
+    // A toolset waits with a long budget, then times out and is cancelled.
     const controller = new AbortController();
-    const reason = new Error("plugin cancelled");
+    const reason = new Error("toolset cancelled");
     const waiting = runWithAbortSignal(controller.signal, () =>
       ensureNetworkTracking(["session:frame-child"], 5_000),
     );
@@ -2675,7 +2675,7 @@ test("a second file chooser dispose waits for the disposal in progress, and a st
     const first = interception.dispose();
     let secondDone = false;
     const second = interception
-      .dispose(new Error("the site plugin was cancelled"))
+      .dispose(new Error("the tool was cancelled"))
       .then(() => {
         secondDone = true;
       });
@@ -2696,9 +2696,9 @@ test("a second file chooser dispose waits for the disposal in progress, and a st
   }
 });
 
-test("a cancelled site plugin's file chooser waiter is disposed by its cleanup", async () => {
+test("a cancelled tool's file chooser waiter is disposed by its cleanup", async () => {
   const { runAmbientCleanups, runWithAbortSignal } =
-    await import("../dist/src/plugin-hooks.js");
+    await import("../dist/src/tool-hooks.js");
   const previous = globalThis.ego;
   const calls = [];
   const runtime = {
@@ -2707,7 +2707,7 @@ test("a cancelled site plugin's file chooser waiter is disposed by its cleanup",
       calls.push(request);
       const result =
         request.method === "Target.attachToTarget"
-          ? { sessionId: "session-plugin-upload" }
+          ? { sessionId: "session-toolset-upload" }
           : {};
       queueMicrotask(() => {
         runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
@@ -2717,7 +2717,7 @@ test("a cancelled site plugin's file chooser waiter is disposed by its cleanup",
   globalThis.ego = runtime;
   try {
     const attached = await browserCdp("Target.attachToTarget", {
-      targetId: "target-plugin-upload",
+      targetId: "target-toolset-upload",
       flatten: true,
     });
     const sessionId = attached.result.sessionId;
@@ -2726,10 +2726,10 @@ test("a cancelled site plugin's file chooser waiter is disposed by its cleanup",
       prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
     );
     await interception.ready;
-    controller.abort(new Error("plugin timed out"));
+    controller.abort(new Error("toolset timed out"));
     await runAmbientCleanups(controller.signal);
 
-    await assert.rejects(interception.event, /site plugin was cancelled/);
+    await assert.rejects(interception.event, /tool was cancelled/);
     assert(
       calls.some(
         (call) =>
@@ -2761,7 +2761,7 @@ test("a cancelled site plugin's file chooser waiter is disposed by its cleanup",
       }),
     );
     assert.equal((await received.event).backendNodeId, 7);
-    opened.abort(new Error("plugin timed out"));
+    opened.abort(new Error("toolset timed out"));
     await runAmbientCleanups(opened.signal);
     assert(
       calls.some(
@@ -2783,9 +2783,9 @@ test("a cancelled site plugin's file chooser waiter is disposed by its cleanup",
   }
 });
 
-test("a site plugin cancelled before the chooser interception is enabled turns it off", async () => {
+test("a tool cancelled before the chooser interception is enabled turns it off", async () => {
   const { runAmbientCleanups, runWithAbortSignal } =
-    await import("../dist/src/plugin-hooks.js");
+    await import("../dist/src/tool-hooks.js");
   const previous = globalThis.ego;
   const calls = [];
   const runtime = {
@@ -2821,7 +2821,7 @@ test("a site plugin cancelled before the chooser interception is enabled turns i
     );
     void interception.ready.catch(() => {});
     await new Promise((resolve) => setImmediate(resolve));
-    controller.abort(new Error("plugin timed out"));
+    controller.abort(new Error("toolset timed out"));
     await interception.ready.catch(() => {});
     await runAmbientCleanups(controller.signal);
     assert(
@@ -2838,9 +2838,9 @@ test("a site plugin cancelled before the chooser interception is enabled turns i
   }
 });
 
-test("a plugin's chooser cleanup leaves no response timer behind when the browser does not answer", async () => {
+test("a toolset's chooser cleanup leaves no response timer behind when the browser does not answer", async () => {
   const { runAmbientCleanups, runWithAbortSignal } =
-    await import("../dist/src/plugin-hooks.js");
+    await import("../dist/src/tool-hooks.js");
   const previous = globalThis.ego;
   const runtime = {
     sendCDPMessage(payload) {
@@ -2876,7 +2876,7 @@ test("a plugin's chooser cleanup leaves no response timer behind when the browse
       prepareFileChooser(sessionId, { timeoutMs: 60_000, cancel: false }),
     );
     await interception.ready;
-    controller.abort(new Error("plugin timed out"));
+    controller.abort(new Error("toolset timed out"));
     const before = timers();
     await runAmbientCleanups(controller.signal);
     // The waiter's own timer was cleared; no 15 s response timer remains.
@@ -3052,8 +3052,8 @@ test("the runtime response timeout defaults to 15 s and honors a test override",
   }
 });
 
-test("a cancelled plugin stops waiting for a stalled session attachment others still share", async () => {
-  const { runWithAbortSignal } = await import("../dist/src/plugin-hooks.js");
+test("a cancelled toolset stops waiting for a stalled session attachment others still share", async () => {
+  const { runWithAbortSignal } = await import("../dist/src/tool-hooks.js");
   const previous = globalThis.ego;
   let releaseAttach;
   const runtime = {
@@ -3076,14 +3076,14 @@ test("a cancelled plugin stops waiting for a stalled session attachment others s
   try {
     invalidateSession();
     const controller = new AbortController();
-    const pluginWait = runWithAbortSignal(controller.signal, () =>
+    const toolsetWait = runWithAbortSignal(controller.signal, () =>
       ensureSession("page-held", 10_000),
     );
     while (!releaseAttach) await new Promise((r) => setTimeout(r, 5));
-    const reason = new Error("plugin timed out");
+    const reason = new Error("toolset timed out");
     const started = Date.now();
     controller.abort(reason);
-    await assert.rejects(pluginWait, (error) => error === reason);
+    await assert.rejects(toolsetWait, (error) => error === reason);
     assert.ok(
       Date.now() - started < 1_000,
       "the cancelled caller stops at once",

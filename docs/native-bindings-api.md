@@ -273,6 +273,18 @@ Typical result:
 }
 ```
 
+A tab whose page registered WebMCP tools
+(`document.modelContext.registerTool()`) also carries their names, so the SDK
+can list them in the round status line without a CDP round trip per tab:
+
+```js
+webMcp: { count: 12, names: ['ask_business', 'browse_store' /* up to 20 */] }
+```
+
+The field is absent for a page without tools, and on a browser that does not
+report it yet; see
+[native-webmcp-tools-requirement.md](native-webmcp-tools-requirement.md).
+
 If the current task has been handed off to the user, the promise resolves to an
 error object:
 

@@ -7,7 +7,6 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { createRoundConsole } from "../output-sink.js";
-import { validatePublicApiOptions } from "../public-api-schema.js";
 import {
   browserCdp,
   heldInputEntries,
@@ -16,13 +15,13 @@ import {
 } from "../browser-runtime.js";
 import { withPage } from "../native-gate.js";
 import {
-  pluginRunContext,
+  toolRunContext,
   resetAmbientInput,
   runAmbientCleanups,
   runWithAbortSignal,
   runWithoutAbortSignal,
-} from "../plugin-hooks.js";
-import { PluginError, attributePluginError } from "./errors.js";
+} from "../tool-hooks.js";
+import { ToolError, attributeToolError } from "./errors.js";
 import {
   formatSchemaIssues,
   schemaCallExample,
@@ -33,10 +32,9 @@ import {
 import {
   apiIncompatibility,
   entryFile,
-  parseCommandRef,
-  type PluginManifest,
+  toolName,
+  type ToolsetManifest,
 } from "./manifest.js";
-import { notePluginUsed } from "./hints.js";
 import {
   installedBundleIntact,
   isDelisted,
@@ -45,13 +43,13 @@ import {
   readLock,
   resolveInstalled,
   markInstalledDirUsed,
-  snapshotLocalPlugin,
-  scanLocalPlugins,
-  type ResolvedPlugin,
+  snapshotLocalToolset,
+  scanLocalToolsets,
+  type ResolvedToolset,
 } from "./store.js";
-import { maintenanceLaunched, requestPluginMaintenance } from "./background.js";
+import { maintenanceLaunched, requestToolMaintenance } from "./background.js";
 
-export const DEFAULT_PLUGIN_TIMEOUT_MS = 120_000;
+export const DEFAULT_TOOL_TIMEOUT_MS = 120_000;
 
 type PageLike = { label: string; spaceId: number };
 type TaskLike = { name?: string };
@@ -59,37 +57,34 @@ type HelperContextFactory = () => Record<string, unknown>;
 
 let helperContextFactory: HelperContextFactory = () => ({});
 
-/** helpers.ts provides the helper set plugins receive, avoiding an import cycle. */
-export function setPluginHelperContext(factory: HelperContextFactory): void {
+/** helpers.ts provides the helper set toolsets receive, avoiding an import cycle. */
+export function setToolHelperContext(factory: HelperContextFactory): void {
   helperContextFactory = factory;
 }
 
-export type RunPluginOptions = { timeout?: number };
-
 /**
- * `page.runPlugin(ref, args, options)`. Runs an installed or local plugin
- * with the same helpers an Agent script has, validating its args and result.
- * Nothing is downloaded here: missing, outdated or damaged official plugins
- * are handled by background maintenance, which this call asks for.
+ * Run a tool of an installed or local toolset with the same helpers an Agent
+ * script has, validating its input and result. `deadline` is absolute and set
+ * by the caller, so everything done before the tool starts counts toward the
+ * timeout. Nothing is downloaded here: missing, outdated or damaged official
+ * toolsets are handled by background maintenance, which this call asks for.
  */
-export async function runPluginCommand(
+export async function runToolsetTool(
   page: PageLike,
   task: TaskLike,
-  ref: unknown,
-  args: unknown = {},
-  options: unknown = {},
+  id: string,
+  tool: string,
+  input: unknown,
+  timeoutMs: number = DEFAULT_TOOL_TIMEOUT_MS,
+  deadline: number = Date.now() + timeoutMs,
 ): Promise<unknown> {
-  const { id, command } = parseCommandRef(ref);
-  const timeoutMs = readTimeout(options);
-  const deadline = Date.now() + timeoutMs;
   try {
-    const plugin = resolveForRun(id);
-    notePluginUsed(page.spaceId, task.name, id);
+    const toolset = resolveForRun(id);
     try {
-      return await executeCommand(
-        plugin,
-        command,
-        args,
+      return await executeTool(
+        toolset,
+        tool,
+        input,
         page,
         task,
         timeoutMs,
@@ -97,13 +92,13 @@ export async function runPluginCommand(
       );
     } catch (error) {
       if (
-        error instanceof PluginError &&
+        error instanceof ToolError &&
         error.code === "SITE_CHANGED" &&
-        plugin.source === "official"
+        toolset.source === "official"
       ) {
         // A fixed version may be published already; fetch it in the
         // background for a later round.
-        requestPluginMaintenance();
+        requestToolMaintenance();
       }
       throw error;
     }
@@ -115,85 +110,79 @@ export async function runPluginCommand(
   }
 }
 
-function readTimeout(options: unknown): number {
-  if (options === undefined) return DEFAULT_PLUGIN_TIMEOUT_MS;
-  validatePublicApiOptions("Page.runPlugin", options);
-  return (options as RunPluginOptions).timeout ?? DEFAULT_PLUGIN_TIMEOUT_MS;
-}
-
 // ---------------------------------------------------------------------------
 // Resolution
 
-export function resolveForRun(id: string): ResolvedPlugin {
-  const plugin = resolveSource(id);
+export function resolveForRun(id: string): ResolvedToolset {
+  const toolset = resolveSource(id);
   // Official versions are filtered by API when installed; local and
-  // third-party plugins are only checked here.
-  const incompatible = apiIncompatibility(plugin.manifest);
+  // third-party toolsets are only checked here.
+  const incompatible = apiIncompatibility(toolset.manifest);
   if (incompatible) {
-    throw new PluginError("PLUGIN_BROKEN", incompatible, {
-      plugin: id,
+    throw new ToolError("TOOL_BROKEN", incompatible, {
+      tool: id,
       nextStep:
-        "Update Ego Lite, or use a version of the plugin written for this API.",
+        "Update Ego Lite, or use a version of the toolset written for this API.",
     });
   }
-  return plugin;
+  return toolset;
 }
 
 const DELISTED_NEXT_STEP =
   "Fall back to page.snapshot() and hand-written page code for this task.";
 
-function delistedError(id: string): PluginError {
+function delistedError(id: string): ToolError {
   // Maintenance uninstalls it; the round's end may not run if this throws.
-  requestPluginMaintenance();
-  return new PluginError(
-    "PLUGIN_NOT_FOUND",
-    `official plugin ${id} was removed from the official plugin index`,
-    { plugin: id, nextStep: DELISTED_NEXT_STEP },
+  requestToolMaintenance();
+  return new ToolError(
+    "TOOL_NOT_FOUND",
+    `official toolset ${id} was removed from the official toolset index`,
+    { tool: id, nextStep: DELISTED_NEXT_STEP },
   );
 }
 
 const BACKGROUND_NEXT_STEP =
-  "Ego downloads official plugins in the background; fall back to page.snapshot() and hand-written page code for this task, and use the plugin in a later round.";
+  "Ego downloads official toolsets in the background; fall back to page.snapshot() and hand-written page code for this task, and use the toolset in a later round.";
 
-function resolveSource(id: string): ResolvedPlugin {
-  const local = scanLocalPlugins().plugins.find(
-    (plugin) => plugin.manifest.id === id,
+function resolveSource(id: string): ResolvedToolset {
+  const local = scanLocalToolsets().toolsets.find(
+    (toolset) => toolset.manifest.id === id,
   );
   const catalog = loadOfficialCatalog();
   if (local) return local;
 
-  if (isDelisted(catalog, id, readLock().plugins[id])) {
+  if (isDelisted(catalog, id, readLock().toolsets[id])) {
     throw delistedError(id);
   }
-  let installed: ResolvedPlugin | undefined;
+  let installed: ResolvedToolset | undefined;
   try {
     installed = resolveInstalled(id);
   } catch (error) {
     const detail = (error as Error)?.message || String(error);
-    if (readLock().plugins[id]?.source === "official") {
-      requestPluginMaintenance();
-      throw new PluginError(
-        "PLUGIN_BROKEN",
+    if (readLock().toolsets[id]?.source === "official") {
+      requestToolMaintenance();
+      throw new ToolError(
+        "TOOL_BROKEN",
         `the installed files of ${id} are damaged and will be reinstalled: ${detail}`,
-        { plugin: id, nextStep: BACKGROUND_NEXT_STEP, cause: error },
+        { tool: id, nextStep: BACKGROUND_NEXT_STEP, cause: error },
       );
     }
-    throw new PluginError(
-      "PLUGIN_BROKEN",
+    throw new ToolError(
+      "TOOL_BROKEN",
       `the installed files of ${id} are damaged: ${detail}`,
       {
-        plugin: id,
-        nextStep: `Reinstall it: removePlugin(${JSON.stringify(id)}), then installPlugin(source, { allowThirdParty: true }) if the user still wants it.`,
+        tool: id,
+        nextStep: `Reinstall it: removeTools(${JSON.stringify(id)}), then installTools(source, { allowThirdParty: true }) if the user still wants it.`,
         cause: error,
       },
     );
   }
   if (installed?.source === "third-party") {
-    if (catalog.plugins.has(id)) {
-      throw new PluginError(
-        "PLUGIN_BROKEN",
-        `third-party plugin ${id} uses the id of an official plugin; remove it with removePlugin(${JSON.stringify(id)}) and use the official one`,
-        { plugin: id },
+    if (catalog.toolsets.has(id)) {
+      throw new ToolError(
+        "TOOL_BROKEN",
+        `third-party toolset ${id} uses the id of an official toolset; remove it with removeTools(${JSON.stringify(id)}) and use the official one`,
+        { tool: id },
       );
     }
     assertIntact(installed);
@@ -201,59 +190,59 @@ function resolveSource(id: string): ResolvedPlugin {
   }
   if (installed) return checkOfficial(installed);
 
-  const known = catalog.plugins.has(id);
+  const known = catalog.toolsets.has(id);
   const unavailable = officialIndexUnavailable();
   if (known || unavailable) {
-    requestPluginMaintenance();
-    throw new PluginError(
-      "PLUGIN_NOT_FOUND",
+    requestToolMaintenance();
+    throw new ToolError(
+      "TOOL_NOT_FOUND",
       known
-        ? `official plugin ${id} is not downloaded yet`
-        : `no plugin ${JSON.stringify(id)} is installed, and ${unavailable}`,
-      { plugin: id, nextStep: BACKGROUND_NEXT_STEP },
+        ? `official toolset ${id} is not downloaded yet`
+        : `no toolset ${JSON.stringify(id)} is installed, and ${unavailable}`,
+      { tool: id, nextStep: BACKGROUND_NEXT_STEP },
     );
   }
-  throw new PluginError(
-    "PLUGIN_NOT_FOUND",
-    `no plugin with id ${JSON.stringify(id)} is installed or published`,
-    { plugin: id },
+  throw new ToolError(
+    "TOOL_NOT_FOUND",
+    `no toolset with id ${JSON.stringify(id)} is installed or published`,
+    { tool: id },
   );
 }
 
 /**
- * An installed official plugin runs as long as it is intact; updates and
+ * An installed official toolset runs as long as it is intact; updates and
  * repairs happen in the background.
  */
-function checkOfficial(installed: ResolvedPlugin): ResolvedPlugin {
+function checkOfficial(installed: ResolvedToolset): ResolvedToolset {
   const id = installed.manifest.id;
   const version = installed.manifest.version;
   if (!isIntact(installed)) {
-    requestPluginMaintenance();
-    throw new PluginError(
-      "PLUGIN_BROKEN",
-      `installed files of ${id}@${version} changed after installation and will be reinstalled (${installed.dir}). To edit a plugin, copy it into the local plugins directory instead`,
-      { plugin: id, nextStep: BACKGROUND_NEXT_STEP },
+    requestToolMaintenance();
+    throw new ToolError(
+      "TOOL_BROKEN",
+      `installed files of ${id}@${version} changed after installation and will be reinstalled (${installed.dir}). To edit a toolset, copy it into the local toolsets directory instead`,
+      { tool: id, nextStep: BACKGROUND_NEXT_STEP },
     );
   }
   return installed;
 }
 
-function isIntact(plugin: ResolvedPlugin): boolean {
-  if (!plugin.integrity) return true;
-  return installedBundleIntact(plugin.manifest.id, {
-    version: plugin.manifest.version,
-    integrity: plugin.integrity,
+function isIntact(toolset: ResolvedToolset): boolean {
+  if (!toolset.integrity) return true;
+  return installedBundleIntact(toolset.manifest.id, {
+    version: toolset.manifest.version,
+    integrity: toolset.integrity,
   });
 }
 
-function assertIntact(plugin: ResolvedPlugin): void {
-  if (isIntact(plugin)) return;
-  throw new PluginError(
-    "PLUGIN_BROKEN",
-    `installed files of ${plugin.manifest.id}@${plugin.manifest.version} changed after installation (${plugin.dir}). To edit a plugin, copy it into the local plugins directory instead`,
+function assertIntact(toolset: ResolvedToolset): void {
+  if (isIntact(toolset)) return;
+  throw new ToolError(
+    "TOOL_BROKEN",
+    `installed files of ${toolset.manifest.id}@${toolset.manifest.version} changed after installation (${toolset.dir}). To edit a toolset, copy it into the local toolsets directory instead`,
     {
-      plugin: plugin.manifest.id,
-      nextStep: `Reinstall it with installPlugin(...) or ${plugin.source === "official" ? `updatePlugin(${JSON.stringify(plugin.manifest.id)})` : "removePlugin()"}; meanwhile fall back to page.snapshot() and hand-written page code.`,
+      tool: toolset.manifest.id,
+      nextStep: `Reinstall it with installTools(...) or ${toolset.source === "official" ? `updateTools(${JSON.stringify(toolset.manifest.id)})` : "removeTools()"}; meanwhile fall back to page.snapshot() and hand-written page code.`,
     },
   );
 }
@@ -261,98 +250,99 @@ function assertIntact(plugin: ResolvedPlugin): void {
 // ---------------------------------------------------------------------------
 // Execution
 
-async function executeCommand(
-  plugin: ResolvedPlugin,
-  commandName: string,
-  rawArgs: unknown,
+async function executeTool(
+  toolset: ResolvedToolset,
+  tool: string,
+  rawInput: unknown,
   page: PageLike,
   task: TaskLike,
   timeoutMs: number,
-  /** Absolute; set before resolving, so all work before the command counts. */
+  /** Absolute; set before resolving, so all work before the tool counts. */
   deadline: number,
 ): Promise<unknown> {
-  const { manifest } = plugin;
-  const ref = `${manifest.id}/${commandName}`;
-  // Own properties only: "constructor" is not a command.
-  const command = Object.hasOwn(manifest.commands, commandName)
-    ? manifest.commands[commandName]
+  const { manifest } = toolset;
+  const ref = toolName(manifest.id, tool);
+  // Own properties only: "constructor" is not a tool.
+  const declared = Object.hasOwn(manifest.tools, tool)
+    ? manifest.tools[tool]
     : undefined;
-  if (!command) {
-    throw new PluginError(
-      "PLUGIN_NOT_FOUND",
-      `${manifest.id} has no command ${JSON.stringify(commandName)}. Commands: ${commandList(manifest)}`,
-      { plugin: ref, nextStep: "Call one of the listed commands." },
+  if (!declared) {
+    throw new ToolError(
+      "TOOL_NOT_FOUND",
+      `toolset ${manifest.id} has no tool ${JSON.stringify(tool)}. Its tools: ${toolList(manifest)}`,
+      { tool: ref, nextStep: "Call one of the listed tools." },
     );
   }
-  const argsInput = rawArgs === undefined ? {} : rawArgs;
-  const { value: args, issues } = validateJsonSchema(
-    command.args || { type: "object" },
-    argsInput,
+  const given = rawInput === undefined ? {} : rawInput;
+  const { value: input, issues } = validateJsonSchema(
+    declared.inputSchema || { type: "object" },
+    given,
     { applyDefaults: true },
   );
   if (issues.length > 0) {
-    throw new PluginError(
+    throw new ToolError(
       "INVALID_ARGS",
-      `${formatSchemaIssues(issues)}. Expected: ${schemaCallExample(ref, command.args)}; arguments: ${describeArgs(command.args)}`,
-      { plugin: ref },
+      `${formatSchemaIssues(issues)}. Expected: ${schemaCallExample(ref, declared.inputSchema)}; input: ${describeArgs(declared.inputSchema)}`,
+      { tool: ref },
     );
   }
 
   // Synchronous work (scanning, hashing, waiting for the store lock,
   // validating large arguments) can use up the deadline; never start a
-  // command late.
+  // tool late.
   if (Date.now() >= deadline) {
-    throw new PluginError("TIMEOUT", `did not finish within ${timeoutMs} ms`, {
-      plugin: ref,
+    throw new ToolError("TIMEOUT", `did not finish within ${timeoutMs} ms`, {
+      tool: ref,
     });
   }
-  if (plugin.source !== "local") markInstalledDirUsed(plugin.dir);
+  if (toolset.source !== "local") markInstalledDirUsed(toolset.dir);
   const roundConsole = createRoundConsole();
   const controller = new AbortController();
   const finished = () =>
-    new PluginError(
-      "PLUGIN_BROKEN",
-      "the command already returned; work it left running may not use the browser",
-      { plugin: ref },
+    new ToolError(
+      "TOOL_BROKEN",
+      "the tool already returned; work it left running may not use the browser",
+      { tool: ref },
     );
   const cancelled = () =>
-    new PluginError(
+    new ToolError(
       "TIMEOUT",
-      `stopped after ${timeoutMs} ms; the plugin may not use the Page any more`,
-      { plugin: ref },
+      `stopped after ${timeoutMs} ms; the tool may not use the Page any more`,
+      { tool: ref },
     );
   const guard = abortGuard(controller.signal, cancelled);
   const context = {
     ...guard.guardHelpers(helperContextFactory()),
     page: guard.guardObject(page),
     task: guard.guardObject(task),
-    /** Aborted when the command times out; long loops can stop early. */
+    /** Aborted when the tool times out; long loops can stop early. */
     signal: controller.signal,
     console: roundConsole,
-    plugin: {
+    toolset: {
       id: manifest.id,
       version: manifest.version,
-      command: commandName,
-      source: plugin.source,
-      dir: plugin.dir,
+      tool,
+      name: ref,
+      source: toolset.source,
+      dir: toolset.dir,
     },
-    PluginError,
+    ToolError,
     fail(code: string, message: string, details?: unknown): never {
-      throw new PluginError(code as never, message, { plugin: ref, details });
+      throw new ToolError(code as never, message, { tool: ref, details });
     },
   };
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let result: unknown;
-  const liveness: PluginRun = {
+  const liveness: ToolRun = {
     signal: controller.signal,
     cancelled: false,
     handles: new Map(),
     childCleanups: new Set(),
   };
-  // A plugin may call another through page.runPlugin(); when the outer one
+  // A tool may call another through page.webmcp.callTool(); when the outer one
   // is cancelled, the inner one must stop too.
-  const parent = pluginRuns.getStore();
+  const parent = toolRuns.getStore();
   if (parent?.signal.aborted) throw cancelled();
   let rejectOnParentAbort: (error: Error) => void = () => {};
   const parentAborted = new Promise<never>((_, reject) => {
@@ -377,19 +367,19 @@ async function executeCommand(
       parentAborted,
       // Loading counts toward the timeout: a stalled top-level await in the
       // entry or its imports must not hang the round.
-      // Track the timers and handles the plugin creates, so a timed-out
-      // plugin cannot keep the round's process alive.
-      // Native operations the plugin queues are cancelled with it.
-      trackPluginRun(liveness, () =>
+      // Track the timers and handles the tool creates, so a timed-out
+      // tool cannot keep the round's process alive.
+      // Native operations the tool queues are cancelled with it.
+      trackToolRun(liveness, () =>
         runWithAbortSignal(controller.signal, () =>
-          loadEntry(plugin, commandName).then((run) => {
+          loadEntry(toolset, tool).then((run) => {
             // Loading may finish after the timeout was reported; never start then.
-            // Synchronous loading (copying, hashing a local plugin) runs
-            // before the timer can fire; never start the command late.
+            // Synchronous loading (copying, hashing a local toolset) runs
+            // before the timer can fire; never start the tool late.
             if (controller.signal.aborted || Date.now() >= deadline) {
               throw cancelled();
             }
-            return run(args, context);
+            return run(input, context);
           }),
         ),
       ),
@@ -397,10 +387,10 @@ async function executeCommand(
         timer = setTimeout(
           () =>
             reject(
-              new PluginError(
+              new ToolError(
                 "TIMEOUT",
                 `did not finish within ${timeoutMs} ms; the page may still be changing`,
-                { plugin: ref },
+                { tool: ref },
               ),
             ),
           Math.max(0, deadline - Date.now()),
@@ -409,27 +399,27 @@ async function executeCommand(
     ]);
     // Validated inside the protected block: a malformed result gets the same
     // cancellation and held-input cleanup as a thrown error.
-    const checked = command.returns
-      ? validateJsonSchema(command.returns, result)
+    const checked = declared.outputSchema
+      ? validateJsonSchema(declared.outputSchema, result)
       : undefined;
-    // A command that blocked the event loop past its deadline (synchronous
+    // A tool that blocked the event loop past its deadline (synchronous
     // work, or validating a huge result) settles before the timer could
     // fire: still report TIMEOUT.
     if (Date.now() >= deadline) {
-      throw new PluginError(
+      throw new ToolError(
         "TIMEOUT",
         `did not finish within ${timeoutMs} ms; the page may still be changing`,
-        { plugin: ref },
+        { tool: ref },
       );
     }
-    if (command.returns && checked && checked.issues.length > 0) {
-      throw new PluginError(
+    if (declared.outputSchema && checked && checked.issues.length > 0) {
+      throw new ToolError(
         "SITE_CHANGED",
-        `the result no longer matches the declared ${schemaResultShape(command.returns)} shape (${formatSchemaIssues(checked.issues)})`,
-        { plugin: ref, details: { issues: checked.issues } },
+        `the result no longer matches the declared ${schemaResultShape(declared.outputSchema)} shape (${formatSchemaIssues(checked.issues)})`,
+        { tool: ref, details: { issues: checked.issues } },
       );
     }
-    // A command that returned is over: work it left behind (timers, nested
+    // A tool that returned is over: work it left behind (timers, nested
     // runs) must not act on the browser while the caller continues. Its
     // input is released now, before its timers are unref'd below and the
     // process may exit.
@@ -438,10 +428,10 @@ async function executeCommand(
     await runAmbientCleanups(controller.signal);
     await Promise.allSettled([...liveness.childCleanups]);
   } catch (error) {
-    // After a timeout the plugin's code may still be running; every further
+    // After a timeout the tool's code may still be running; every further
     // Page or TaskSpace call it makes now fails instead of acting.
     controller.abort(cancelled());
-    // Release keys and buttons the plugin still holds before its timers stop
+    // Release keys and buttons the tool still holds before its timers stop
     // holding the process open; otherwise the process may exit mid-press.
     await releaseHeldInput(controller.signal);
     // Waiters it armed (file chooser, download) are disposed before the
@@ -450,26 +440,26 @@ async function executeCommand(
     // Nested runs cancelled with this one release their input too; settle
     // only once they have (each cleanup is bounded).
     await Promise.allSettled([...liveness.childCleanups]);
-    throw attributePluginError(error, ref);
+    throw attributeToolError(error, ref);
   } finally {
     finishChildCleanup();
     clearTimeout(timer);
     parent?.signal.removeEventListener("abort", onParentAbort);
-    // Whatever the outcome, timers the plugin left behind must not hold the
+    // Whatever the outcome, timers the tool left behind must not hold the
     // round's process open.
-    releasePluginRun(liveness);
-    endPluginRun(liveness);
+    releaseToolRun(liveness);
+    endToolRun(liveness);
   }
 
   return result;
 }
 
-type EntryFunction = (args: unknown, context: unknown) => unknown;
+type EntryFunction = (input: unknown, context: unknown) => unknown;
 
 const INPUT_RELEASE_TIMEOUT_MS = 3_000;
 
 /**
- * Release every key, button and touch still held by a cancelled plugin.
+ * Release every key, button and touch still held by a cancelled tool.
  * Each release goes through the native gate for the task space and tab it
  * was pressed in, so it reaches the right session even if another space is
  * selected now. An entry is forgotten only once its release was sent. The
@@ -477,7 +467,7 @@ const INPUT_RELEASE_TIMEOUT_MS = 3_000;
  * the next action carries no released modifier. Never rejects.
  */
 function releaseHeldInput(signal: AbortSignal): Promise<void> {
-  // A nested plugin's cleanup runs while its caller may be cancelled too.
+  // A nested tool's cleanup runs while its caller may be cancelled too.
   return runWithoutAbortSignal(() => releaseHeldInputNow(signal));
 }
 
@@ -491,7 +481,7 @@ async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
   const deadline = new AbortController();
   const release = async ([key, entry]: (typeof entries)[number]) => {
     const { method, params, sessionId, spaceId, targetId } = entry;
-    // Directly on the recorded session first: the plugin's own operation may
+    // Directly on the recorded session first: the tool's own operation may
     // still hold that Page's gate lease (e.g. a stuck evaluate), and a
     // release queued behind it would wait past the round's end.
     try {
@@ -522,18 +512,18 @@ async function releaseHeldInputNow(signal: AbortSignal): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Process liveness of timed-out plugins
+// Process liveness of timed-out tools
 //
-// Plugins run in the caller's process because they need its Page objects, so
-// a timed-out plugin cannot be terminated. Its timers, intervals and handles
+// Tools run in the caller's process because they need its Page objects, so
+// a timed-out tool cannot be terminated. Its timers, intervals and handles
 // could still keep the short-lived round process alive forever (the SDK path
-// flushes output when the event loop drains). Every handle a plugin creates
+// flushes output when the event loop drains). Every handle a tool creates
 // is tracked through its async context; on timeout those, and any it creates
 // later, are unref'd. They keep working (an SDK timer may be shared with the
 // Agent's own calls) but no longer hold the process open.
 
-type PluginRun = {
-  /** Aborted when the command times out; nested runPlugin calls follow it. */
+type ToolRun = {
+  /** Aborted when the tool times out; nested callTool calls follow it. */
   signal: AbortSignal;
   cancelled: boolean;
   handles: Map<number, { unref?: () => unknown }>;
@@ -541,19 +531,19 @@ type PluginRun = {
   childCleanups: Set<Promise<void>>;
 };
 
-const pluginRuns = pluginRunContext as AsyncLocalStorage<PluginRun>;
-const handleOwners = new Map<number, PluginRun>();
+const toolRuns = toolRunContext as AsyncLocalStorage<ToolRun>;
+const handleOwners = new Map<number, ToolRun>();
 let livenessHook: AsyncHook | undefined;
 let activeRuns = 0;
 let releasedRuns = 0;
 
-function trackPluginRun<T>(run: PluginRun, fn: () => Promise<T>): Promise<T> {
+function trackToolRun<T>(run: ToolRun, fn: () => Promise<T>): Promise<T> {
   activeRuns += 1;
   if (!livenessHook) {
     livenessHook = createHook({
       init(asyncId, type, _trigger, resource) {
         if (type === "PROMISE") return;
-        const current = pluginRuns.getStore();
+        const current = toolRuns.getStore();
         if (!current) return;
         const handle = resource as { unref?: () => unknown };
         if (current.cancelled) {
@@ -570,10 +560,10 @@ function trackPluginRun<T>(run: PluginRun, fn: () => Promise<T>): Promise<T> {
     });
   }
   livenessHook.enable();
-  return pluginRuns.run(run, fn);
+  return toolRuns.run(run, fn);
 }
 
-function releasePluginRun(run: PluginRun): void {
+function releaseToolRun(run: ToolRun): void {
   if (run.cancelled) return;
   run.cancelled = true;
   releasedRuns += 1;
@@ -584,7 +574,7 @@ function releasePluginRun(run: PluginRun): void {
   run.handles.clear();
 }
 
-function endPluginRun(run: PluginRun): void {
+function endToolRun(run: ToolRun): void {
   activeRuns -= 1;
   if (!run.cancelled) {
     for (const asyncId of run.handles.keys()) handleOwners.delete(asyncId);
@@ -605,6 +595,7 @@ function unrefHandle(handle: { unref?: () => unknown }): void {
 /** SDK objects whose methods act on the browser; their results are guarded too. */
 const GUARDED_CLASSES = new Set([
   "Page",
+  "PageWebMcp",
   "TaskSpace",
   "UnmanagedPage",
   "PageMouse",
@@ -615,7 +606,7 @@ const GUARDED_CLASSES = new Set([
 
 /**
  * The few methods of guarded classes that return a value rather than a
- * promise. Every other method rejects once a plugin is cancelled, so a
+ * promise. Every other method rejects once a tool is cancelled, so a
  * `.catch()` on the call still sees the error; that includes methods that
  * return a promise without being declared async, such as
  * Page.waitForEvent().
@@ -631,7 +622,7 @@ const SYNC_METHODS = new Set([
 ]);
 
 /**
- * Guards for a timed-out plugin. Once `signal` aborts, calling a guarded
+ * Guards for a timed-out tool. Once `signal` aborts, calling a guarded
  * function, or a method of a guarded Page/TaskSpace or of SDK objects they
  * return (task.page(), task.pages(), page.mouse, another taskSpace()),
  * throws instead of reaching the browser. Methods run on the real object, so
@@ -673,7 +664,7 @@ function abortGuard(signal: AbortSignal, error: () => Error) {
       const result = fn.apply(self ?? this, args);
       if (!(result instanceof Promise)) return wrap(result);
       const guarded = result.then(wrap);
-      // A plugin may never await a waiter that its cleanup rejects, such as
+      // A tool may never await a waiter that its cleanup rejects, such as
       // a popup waiter armed before a click that timed out. Mark the new
       // promise handled so that rejection cannot end the round; whoever
       // awaits it still receives the error.
@@ -716,24 +707,24 @@ function abortGuard(signal: AbortSignal, error: () => Error) {
 }
 
 async function loadEntry(
-  plugin: ResolvedPlugin,
-  commandName: string,
+  toolset: ResolvedToolset,
+  tool: string,
 ): Promise<EntryFunction> {
-  const { manifest } = plugin;
-  const ref = `${manifest.id}/${commandName}`;
-  const entry = entryFile(manifest.commands[commandName].entry);
-  const path = join(plugin.dir, entry);
+  const { manifest } = toolset;
+  const ref = toolName(manifest.id, tool);
+  const entry = entryFile(manifest.tools[tool].entry);
+  const path = join(toolset.dir, entry);
   let href = pathToFileURL(path).href;
-  if (plugin.source === "local") {
-    // Local plugins are edited in place; load a copy keyed by content so an
+  if (toolset.source === "local") {
+    // Local toolsets are edited in place; load a copy keyed by content so an
     // edit to any of their files takes effect.
     try {
-      href = pathToFileURL(join(snapshotLocalPlugin(plugin.dir), entry)).href;
+      href = pathToFileURL(join(snapshotLocalToolset(toolset.dir), entry)).href;
     } catch (error) {
-      throw new PluginError(
-        "PLUGIN_BROKEN",
-        `could not read ${plugin.dir}: ${(error as Error)?.message || String(error)}`,
-        { plugin: ref, cause: error },
+      throw new ToolError(
+        "TOOL_BROKEN",
+        `could not read ${toolset.dir}: ${(error as Error)?.message || String(error)}`,
+        { tool: ref, cause: error },
       );
     }
   }
@@ -741,31 +732,34 @@ async function loadEntry(
   try {
     module = await import(href);
   } catch (error) {
-    throw new PluginError(
-      "PLUGIN_BROKEN",
+    throw new ToolError(
+      "TOOL_BROKEN",
       `could not load ${path}: ${(error as Error)?.message || String(error)}`,
-      { plugin: ref, cause: error },
+      { tool: ref, cause: error },
     );
   }
   const run = module.default ?? module.run;
   if (typeof run !== "function") {
-    throw new PluginError(
-      "PLUGIN_BROKEN",
-      `${path} must export a default async function (args, context)`,
-      { plugin: ref },
+    throw new ToolError(
+      "TOOL_BROKEN",
+      `${path} must export a default async function (input, context)`,
+      { tool: ref },
     );
   }
   return run as EntryFunction;
 }
 
-function commandList(manifest: PluginManifest): string {
-  return Object.entries(manifest.commands)
-    .map(([name, command]) => `${name} ${schemaCallShape(command.args)}`)
+function toolList(manifest: ToolsetManifest): string {
+  return Object.entries(manifest.tools)
+    .map(
+      ([name, tool]) =>
+        `${toolName(manifest.id, name)} ${schemaCallShape(tool.inputSchema)}`,
+    )
     .join(", ");
 }
 
 function describeArgs(
-  schema: PluginManifest["commands"][string]["args"],
+  schema: ToolsetManifest["tools"][string]["inputSchema"],
 ): string {
   const properties = schema?.properties || {};
   const required = new Set(schema?.required || []);

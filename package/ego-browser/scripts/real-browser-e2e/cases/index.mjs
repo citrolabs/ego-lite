@@ -113,22 +113,22 @@ import {
   visualWorkflowCase,
 } from "./workflow-chains.mjs";
 import {
-  sitePluginBackgroundFinishCase,
-  sitePluginBackgroundStartCase,
-  sitePluginHintCase,
-  sitePluginHintOnceCase,
-  sitePluginRunCase,
-  sitePluginTimeoutCase,
-} from "./site-plugins.mjs";
+  siteToolCase,
+  toolBackgroundFinishCase,
+  toolBackgroundStartCase,
+  toolRunCase,
+  toolStatusCase,
+  toolTimeoutCase,
+} from "./tools.mjs";
 
 /**
- * Site plugins are off unless the browser's kEgoSitePlugins feature is on;
+ * Toolsets are off unless the browser's kEgoSitePlugins feature is on;
  * their cases skip, with this reason, on a browser where it is off.
  */
 const sitePluginsFeature = {
   name: "sitePlugins",
   skipReason:
-    'site plugins are off in this browser; turn on chrome://flags "ego site plugins" (or start it with --enable-features=EgoSitePlugins) and restart it',
+    'toolsets are off in this browser; turn on chrome://flags "ego site plugins" (or start it with --enable-features=EgoSitePlugins) and restart it',
 };
 
 export const e2eCases = [
@@ -346,43 +346,34 @@ export const e2eCases = [
   { name: "pure CDP workflow", body: pureCdpWorkflowCase },
   { name: "snapshot workflow", body: snapshotWorkflowCase },
   { name: "visual workflow", body: visualWorkflowCase },
-  // Last: they leave the plugin settings in the shared SDK process until the
+  { name: "tools: a website's WebMCP tools", body: siteToolCase },
+  // Last: they leave the toolset settings in the shared SDK process until the
   // runner's final reset, and run in this order across rounds.
   {
     requiresFeature: sitePluginsFeature,
-    name: "site plugins: hint on a plugin site",
-    body: sitePluginHintCase,
-    expectedOutput: [
-      "[ego-browser:plugins] Page ",
-      " is on 127.0.0.1. Site plugin ",
-      "e2e-local",
-    ],
-    forbiddenOutput: "e2e-official",
+    name: "tools: status line on a toolset site",
+    body: toolStatusCase,
+    expectedOutput: ["(WebMCP: ", "e2e-local_heading"],
+    forbiddenOutput: "e2e-official_",
   },
   {
     requiresFeature: sitePluginsFeature,
-    name: "site plugins: hint once per space",
-    body: sitePluginHintOnceCase,
-    forbiddenOutput: "[ego-browser:plugins]",
+    name: "tools: background download starts",
+    body: toolBackgroundStartCase,
   },
   {
     requiresFeature: sitePluginsFeature,
-    name: "site plugins: background download starts",
-    body: sitePluginBackgroundStartCase,
+    name: "tools: background download finishes",
+    body: toolBackgroundFinishCase,
   },
   {
     requiresFeature: sitePluginsFeature,
-    name: "site plugins: background download finishes",
-    body: sitePluginBackgroundFinishCase,
+    name: "tools: run and errors",
+    body: toolRunCase,
   },
   {
     requiresFeature: sitePluginsFeature,
-    name: "site plugins: run and errors",
-    body: sitePluginRunCase,
-  },
-  {
-    requiresFeature: sitePluginsFeature,
-    name: "site plugins: timeout cancels the plugin",
-    body: sitePluginTimeoutCase,
+    name: "tools: timeout cancels the tool",
+    body: toolTimeoutCase,
   },
 ];

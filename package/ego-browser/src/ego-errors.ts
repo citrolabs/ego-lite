@@ -16,7 +16,7 @@
  */
 
 import { markHardStop } from "./output-sink.js";
-import { throwIfAmbientAborted } from "./plugin-hooks.js";
+import { throwIfAmbientAborted } from "./tool-hooks.js";
 
 /** Stable error codes emitted by the native ego bindings. */
 export const EGO_ERROR_CODES = [

@@ -1,0 +1,69 @@
+{
+  "id": "e2e-local",
+  "version": "0.0.1",
+  "description": "Real-browser E2E fixture toolset.",
+  "engines": {
+    "egoToolApi": 1
+  },
+  "domains": [
+    "127.0.0.1"
+  ],
+  "tools": {
+    "heading": {
+      "entry": "heading.mjs",
+      "description": "The caller Page's title and first heading.",
+      "annotations": {
+        "readOnly": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "title",
+          "heading",
+          "url"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "heading": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "bad-result": {
+      "entry": "bad-result.mjs",
+      "description": "Returns a result that fails its declared shape.",
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "title"
+        ]
+      }
+    },
+    "needs-login": {
+      "entry": "needs-login.mjs",
+      "description": "Reports that the site needs a sign-in.",
+      "annotations": {
+        "readOnly": true
+      }
+    },
+    "poll-forever": {
+      "entry": "poll-forever.mjs",
+      "description": "Keeps evaluating in the Page until cancelled."
+    },
+    "hold-shift": {
+      "entry": "hold-shift.mjs",
+      "description": "Holds Shift down and never returns."
+    }
+  }
+}

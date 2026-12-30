@@ -17,19 +17,19 @@ import {
   INDEX_RETRY_MS,
   officialIndexIsStale,
   officialIndexUrl,
-  pluginPaths,
+  toolPaths,
   withStoreLock,
 } from "./store.js";
 
 /**
- * Starts plugin maintenance (maintenance.ts) in the background, so no Agent
+ * Starts toolset maintenance (maintenance.ts) in the background, so no Agent
  * round waits for a download.
  *
  * ego lite runs every `ego-browser nodejs` script in one long-lived Node
  * process, but discards a script's context, timers included, when the script
  * ends, and its Node helper cannot be started on its own. So at the end of a
  * round that finds maintenance due, the SDK starts the ego lite CLI detached
- * with a script that calls the runPluginMaintenance() helper; ego lite runs
+ * with a script that calls the runToolMaintenance() helper; ego lite runs
  * that script as a round of its own, with its bundled SDK, next to the
  * Agent's rounds and without delaying them.
  */
@@ -58,7 +58,7 @@ export const __testing = {
 
 /**
  * Check for due maintenance at the end of every round, and let
- * requestPluginMaintenance() start it at once. Call after the round's output
+ * requestToolMaintenance() start it at once. Call after the round's output
  * sink was reset, from both startup paths.
  */
 export function installBackgroundMaintenance(
@@ -74,12 +74,12 @@ export function installBackgroundMaintenance(
 
 /**
  * Start maintenance now even if the index is fresh, for example after a
- * plugin reported SITE_CHANGED or a missing plugin. It starts at once rather
+ * toolset reported SITE_CHANGED or a missing toolset. It starts at once rather
  * than at the round's end: a round whose script throws skips its finalizers.
  * Await maintenanceLaunched() before throwing, so the round does not end
  * while the launch is still being prepared.
  */
-export function requestPluginMaintenance(): void {
+export function requestToolMaintenance(): void {
   requested = true;
   if (runtime) launching = scheduleBackgroundMaintenance(runtime);
 }
@@ -92,19 +92,19 @@ export function maintenanceLaunched(): Promise<unknown> {
   return launching;
 }
 
-export function pluginMaintenanceRequested(): boolean {
+export function toolMaintenanceRequested(): boolean {
   return requested;
 }
 
 /** Forget this round's request. Real rounds get a fresh module; tests reuse one. */
-export function resetPluginMaintenanceRequest(): void {
+export function resetToolMaintenanceRequest(): void {
   requested = false;
   runtime = undefined;
   launching = Promise.resolve();
 }
 
 export function backgroundMaintenanceEnabled(): boolean {
-  const value = process.env.EGO_BROWSER_PLUGIN_AUTO_UPDATE;
+  const value = process.env.EGO_BROWSER_TOOL_AUTO_UPDATE;
   if (value && ["0", "off", "false"].includes(value.toLowerCase())) {
     return false;
   }
@@ -118,7 +118,7 @@ type BrowserVersionRuntime = {
 
 /**
  * Start background maintenance when it is due and none ran in the last
- * minute, and only while the browser's site plugins switch is on
+ * minute, and only while the browser's tools switch is on
  * (feature.ts). Returns whether it started one. Never throws.
  */
 export async function scheduleBackgroundMaintenance(
@@ -248,7 +248,7 @@ function windowsServer(version: string, exe: string): string[] | undefined {
  * Windows: the CLI services are named pipes mojo.<company>.<product>.<version>
  * with a ".<name>" suffix for a named instance. The maintenance script runs
  * in the Node runtime of the instance it connects to, with that instance's
- * plugin settings (EGO_BROWSER_PLUGIN_HOME, EGO_BROWSER_PLUGIN_INDEX), so it
+ * toolset settings (EGO_BROWSER_TOOL_HOME, EGO_BROWSER_TOOL_INDEX), so it
  * must be this instance. Unlike macOS, Windows does not tell this runtime
  * its instance name, so connect only when one instance is running: with
  * several, maintenance waits for a call that can run it in this process.
@@ -286,10 +286,10 @@ async function browserVersion(
 }
 
 function startDetached({ cli, globalArgs }: Launch): void {
-  const paths = pluginPaths();
+  const paths = toolPaths();
   mkdirSync(paths.home, { recursive: true });
   const job = join(paths.home, "maintenance-job.js");
-  writeFileSync(job, "await runPluginMaintenance();\n");
+  writeFileSync(job, "await runToolMaintenance();\n");
   const input = openSync(job, "r");
   const output = openSync(join(paths.home, "maintenance.log"), "w");
   try {

@@ -9,7 +9,7 @@ import {
 import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { runtimeStateDir } from "../env.js";
-import { onAmbientCleanup, runWithoutAbortSignal } from "../plugin-hooks.js";
+import { onAmbientCleanup, runWithoutAbortSignal } from "../tool-hooks.js";
 
 type DownloadServices = {
   cdp(
@@ -112,7 +112,7 @@ export function preparePageDownload(
   // Decide synchronously whether this waiter was the last one, and send the
   // reset in the same tick, so a `ready()` that follows in this process always
   // sends its setting after the reset.
-  // Runs outside a cancelled site plugin's context: the restore is
+  // Runs outside a cancelled tool's context: the restore is
   // housekeeping for every task space, and its bookkeeping is cleared here,
   // so a rejected reset could not be retried later.
   const restoreBehavior = () => runWithoutAbortSignal(restoreBehaviorNow);
@@ -249,10 +249,10 @@ export function preparePageDownload(
     resolveCompletion({ failure: "download waiter was disposed" });
   };
   activeInterceptions.add(disposeSynchronously);
-  // A cancelled site plugin must not leave the Page waiting for a download or
+  // A cancelled tool must not leave the Page waiting for a download or
   // the shared download behavior changed.
   const unregister = onAmbientCleanup(() =>
-    interception.dispose(new Error("the site plugin was cancelled")),
+    interception.dispose(new Error("the tool was cancelled")),
   );
   void completion.then(unregister);
   const timer = setTimeout(() => {

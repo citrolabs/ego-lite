@@ -2,7 +2,7 @@ import {
   ambientAbortSignal,
   onAmbientInputPressed,
   throwIfAmbientAborted,
-} from "../plugin-hooks.js";
+} from "../tool-hooks.js";
 
 export type PageKeyboardServices = {
   cdp(
@@ -197,7 +197,7 @@ export class PageKeyboardController {
     if (isModifier(definition.key)) {
       this.#pressedModifiers.add(definition.key);
     }
-    // Forget only this key if its (plugin) owner is cancelled; keys the
+    // Forget only this key if its (toolset) owner is cancelled; keys the
     // caller holds stay recorded.
     this.#pendingResets.get(definition.code)?.();
     this.#pendingResets.set(
@@ -233,7 +233,7 @@ export class PageKeyboardController {
   }
 
   async #up(sessionId: string, input: string): Promise<void> {
-    // A cancelled plugin's key was already released by its cleanup; its own
+    // A cancelled toolset's key was already released by its cleanup; its own
     // late key-up must not touch state (or input) the Agent may own by now.
     if (ambientAbortSignal()?.aborted) return;
     const keyName = resolveSmartModifier(input, this.#services.platform);

@@ -1,12 +1,14 @@
-import { PluginError } from "./errors.js";
+import { ToolError } from "./errors.js";
 
 /**
- * The browser's switch for site plugins. ego lite reports it through
+ * The browser's switch for toolsets. ego lite reports it through
  * ego.getFeatures() ({ sitePlugins }), backed by the kEgoSitePlugins feature
- * (chrome://flags "ego site plugins", off by default). While it is off, or on
- * a browser without getFeatures(), plugins are off as a whole: no hints, no
- * background downloads, and every plugin helper and page.runPlugin() throws.
- * Installed files stay, so plugins work again once the switch is on.
+ * (chrome://flags "ego site plugins", off by default); the browser keeps the
+ * name the feature had before toolsets were called tools. While it is off, or
+ * on a browser without getFeatures(), toolsets are off as a whole: their tools
+ * are not listed or run, nothing is downloaded in the background, and every
+ * toolset helper throws. Installed files stay, so toolsets work again once
+ * the switch is on. Tools a website registers itself do not depend on it.
  */
 
 type FeaturesRuntime = {
@@ -51,11 +53,11 @@ async function readSwitch(ego: FeaturesRuntime): Promise<boolean> {
   }
 }
 
-/** Throw the error the Agent sees when it calls a plugin helper while off. */
+/** Throw the error the Agent sees when it calls a toolset helper while off. */
 export async function requireSitePlugins(): Promise<void> {
   if (await sitePluginsEnabled()) return;
-  throw new PluginError(
-    "PLUGINS_DISABLED",
-    "site plugins are not enabled in this browser",
+  throw new ToolError(
+    "TOOLS_DISABLED",
+    "tools are not enabled in this browser",
   );
 }

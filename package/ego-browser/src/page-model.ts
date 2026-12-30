@@ -2,11 +2,11 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 
 import {
-  notifyPageTouched,
   onAmbientCleanup,
   onAmbientInputPressed,
-  pluginRunner,
-} from "./plugin-hooks.js";
+  pageToolsRuntime,
+  toolsetToolNamesFor,
+} from "./tool-hooks.js";
 import {
   browserCdp,
   browserEgo,
@@ -137,6 +137,7 @@ import {
   forgetRoundSpaceStatus,
   recordRoundSpaceStatus,
   removeRoundStatusPage,
+  type RoundStatusPageTools,
   sortPages,
   touchRoundSpace,
   type RoundSpaceStatus,
@@ -521,6 +522,8 @@ type RuntimeTab = {
   title?: string;
   url?: string;
   openerId?: string;
+  /** Tools the page registered through WebMCP, when the browser reports them. */
+  webMcp?: { count?: number; names?: string[] };
 };
 
 type PageModelServices = {
@@ -741,6 +744,61 @@ type ObservedActionRunner = (
   operation: (services: PageModelServices, sessionId: string) => Promise<void>,
 ) => Promise<PageActionReceipt>;
 
+/** The session of one Page, lent for one WebMCP tool operation. */
+type SiteToolSessionLike = {
+  cdp(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<any>;
+  subscribe(listener: (event: any) => void): () => void;
+};
+
+type SiteToolAccessRunner = <T>(
+  operation: (session: SiteToolSessionLike) => Promise<T>,
+) => Promise<T>;
+
+/**
+ * `page.webmcp`: the tools this Page has, with the method names of
+ * Playwright's WebMCP API. A tool comes from the website itself (WebMCP) or
+ * from an installed toolset; tools/page-tools.ts decides which one runs.
+ */
+class PageWebMcp {
+  readonly #page: Page;
+  readonly #task: TaskSpace;
+  readonly #site: SiteToolAccessRunner;
+
+  constructor(page: Page, task: TaskSpace, site: SiteToolAccessRunner) {
+    this.#page = page;
+    this.#task = task;
+    this.#site = site;
+  }
+
+  /**
+   * List this Page's tools: name, description, inputSchema, annotations and
+   * source ("site", "ego" or "user").
+   */
+  async tools(): Promise<any[]> {
+    return pageToolsRuntime().list(this.#site);
+  }
+
+  /** Call one of this Page's tools by name and return its result. */
+  async callTool(
+    name: string,
+    input?: Record<string, unknown>,
+    options?: { timeout?: number },
+  ): Promise<any> {
+    return pageToolsRuntime().call(
+      this.#page,
+      this.#task,
+      this.#site,
+      name,
+      input,
+      options,
+    );
+  }
+}
+
 /** Page-scoped mouse state and CDP Input primitives. */
 class PageMouse {
   readonly #run: RawActionRunner;
@@ -822,7 +880,7 @@ class PageMouse {
     );
     this.#buttons = nextButtons;
     this.#lastButton = button;
-    // Forget only this button if its (plugin) owner is cancelled.
+    // Forget only this button if its (toolset) owner is cancelled.
     this.#pendingResets.get(button)?.();
     this.#pendingResets.set(
       button,
@@ -1236,7 +1294,7 @@ class TaskSpace {
     }
     if (ownership === "user") return { state: "finished", pages: null };
     signal.throwIfAborted();
-    return this.#services.gate.withSpace(
+    const status = await this.#services.gate.withSpace(
       this.id,
       async () => {
         signal.throwIfAborted();
@@ -1261,6 +1319,8 @@ class TaskSpace {
       // navigation registered its popup would delete that popup's label.
       { signal },
     );
+    signal.throwIfAborted();
+    return withToolsetTools(status);
   }
 
   async initializeCreatedSpace(token: symbol): Promise<void> {
@@ -2002,6 +2062,7 @@ function readyRoundStatus(
 ): RoundSpaceStatus {
   const titles = new Map(tabs.map((tab) => [tab.targetId, tab.title || ""]));
   const urls = new Map(tabs.map((tab) => [tab.targetId, tab.url]));
+  const tools = new Map(tabs.map((tab) => [tab.targetId, siteToolsOfTab(tab)]));
   return {
     state: "ready",
     pages: sortPages(
@@ -2012,11 +2073,56 @@ function readyRoundStatus(
           title: titles.get(page.targetId)!,
           targetId: page.targetId,
           url: urls.get(page.targetId) || undefined,
+          tools: tools.get(page.targetId),
           openedBy: page.openedBy,
           createdInTask: page.createdInTask,
         })),
     ),
   };
+}
+
+/**
+ * The website's own tools of one tab, as the browser's tab list reports them.
+ * Names are page-authored and end up in the status line, so only names with
+ * the shape of an identifier are kept; the rest still count.
+ */
+function siteToolsOfTab(tab: RuntimeTab): RoundStatusPageTools | undefined {
+  const reported = tab.webMcp;
+  if (!reported || typeof reported !== "object") return undefined;
+  const names = (Array.isArray(reported.names) ? reported.names : []).filter(
+    (name): name is string =>
+      typeof name === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(name),
+  );
+  const count =
+    typeof reported.count === "number" && reported.count > names.length
+      ? Math.floor(reported.count)
+      : names.length;
+  return count > 0 ? { names, count } : undefined;
+}
+
+/**
+ * Add the tools of installed toolsets that fit each Page's URL. A website's
+ * tool of the same name is the one that runs, so it is listed once.
+ */
+async function withToolsetTools(
+  status: RoundSpaceStatus,
+): Promise<RoundSpaceStatus> {
+  if (!status.pages || status.pages.length === 0) return status;
+  const fitting = await toolsetToolNamesFor(
+    status.pages.map((page) => page.url),
+  );
+  for (const [index, page] of status.pages.entries()) {
+    const site = page.tools;
+    const added = (fitting[index] || []).filter(
+      (name) => !site?.names.includes(name),
+    );
+    if (added.length === 0) continue;
+    page.tools = {
+      names: [...(site?.names || []), ...added],
+      count: (site?.count || 0) + added.length,
+    };
+  }
+  return status;
 }
 
 function labelForTarget(
@@ -2193,6 +2299,7 @@ class Page {
   readonly spaceId: number;
   readonly mouse: PageMouse;
   readonly keyboard: PageKeyboard;
+  readonly webmcp: PageWebMcp;
   readonly #task: TaskSpace;
   readonly #services: PageModelServices;
   #targetId?: string;
@@ -2227,6 +2334,9 @@ class Page {
           operation(this.#services, sessionId),
         ),
       () => this.keyboard.modifierMask(),
+    );
+    this.webmcp = new PageWebMcp(this, task, (operation) =>
+      this.#withSiteTools(operation),
     );
   }
 
@@ -2631,10 +2741,10 @@ class Page {
         });
       };
       const unsubscribe = subscribeUnhandledPageNotices(onNotice);
-      // A cancelled site plugin's waiter must not take (and mark observed) a
+      // A cancelled tool's waiter must not take (and mark observed) a
       // popup the caller opens later.
       const unregister = onAmbientCleanup(() =>
-        finish(() => reject(new Error("the site plugin was cancelled"))),
+        finish(() => reject(new Error("the tool was cancelled"))),
       );
       timer = setTimeout(() => {
         finish(() =>
@@ -3285,15 +3395,26 @@ class Page {
   }
 
   /**
-   * Run a site plugin command with this Page as its default Page. The plugin
-   * gets the same helpers as an Agent script; see plugins().
+   * Lend this Page's session to a WebMCP tool operation. A website's tool can
+   * change the document, so existing refs are dropped afterwards.
    */
-  async runPlugin(
-    ref: string,
-    args?: Record<string, unknown>,
-    options?: { timeout?: number },
-  ): Promise<any> {
-    return pluginRunner()(this, this.#task, ref, args, options);
+  async #withSiteTools<T>(
+    operation: (session: SiteToolSessionLike) => Promise<T>,
+  ): Promise<T> {
+    const page = await this.#resolve();
+    return this.#sharedPage(page, async ({ sessionId }) => {
+      await this.#activate(page.targetId);
+      try {
+        return await operation({
+          cdp: (method, params = {}, timeoutMs) =>
+            this.#services.cdp(method, params, sessionId, timeoutMs),
+          subscribe: (listener) =>
+            this.#services.subscribePageEvents(page.targetId, listener),
+        });
+      } finally {
+        await this.#invalidateRefs(page);
+      }
+    });
   }
 
   async close(): Promise<void> {
@@ -3367,7 +3488,6 @@ class Page {
     this.#targetId = entry.targetId;
     this.#openedBy = entry.openedBy;
     markPageObserved(this.spaceId, entry.targetId);
-    notifyPageTouched(this, this.#task);
     return { spaceId: this.spaceId, targetId: entry.targetId };
   }
 

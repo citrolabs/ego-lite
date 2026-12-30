@@ -5,6 +5,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   utimesSync,
@@ -16,27 +17,27 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { pluginHomeDir } from "../env.js";
-import { PluginError } from "./errors.js";
+import { legacyPluginHomeDir, toolHomeDir } from "../env.js";
+import { ToolError } from "./errors.js";
 import {
-  assertPluginId,
+  assertToolsetId,
   MANIFEST_FILE,
   bundleIntegrity,
   compareVersions,
   entryFile,
   isApiCompatible,
   validateManifest,
-  type PluginBundle,
-  type PluginManifest,
+  type ToolsetBundle,
+  type ToolsetManifest,
 } from "./manifest.js";
 
 /**
- * On-disk plugin state:
+ * On-disk toolset state:
  *
- *   ~/.ego-browser/plugins/
+ *   ~/.ego-browser/tools/
  *     package.json                 {"type":"module"} so .js entries load as ESM
  *     installed/<id>/<version>/    one directory per installed version
- *     local/<any>/ego-plugin.json  plugins under development or cloned by hand
+ *     local/<any>/ego-tools.json  toolsets under development or cloned by hand
  *     lock.json                    active version, source, integrity, pin
  *     index-cache.json             last official index fetched from the network
  *
@@ -44,27 +45,27 @@ import {
  * the short-lived round process alive after it returns.
  */
 
-// Published from citrolabs/ego-plugins by its Pages workflow; bundle paths in
+// Published from citrolabs/ego-tools by its Pages workflow; bundle paths in
 // the index resolve against this URL.
-export const DEFAULT_OFFICIAL_INDEX_URL = "https://plugins.ego.app/index.json";
+export const DEFAULT_OFFICIAL_INDEX_URL = "https://tools.ego.app/index.json";
 export const INDEX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /**
- * The SDK ships no copy of the official plugins, so a failed fetch is retried
+ * The SDK ships no copy of the official toolsets, so a failed fetch is retried
  * sooner than a successful one is refreshed: the index may be all there is.
  */
 export const INDEX_RETRY_MS = 10 * 60 * 1000;
 const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
 
-export type PluginSource = "official" | "third-party" | "local";
+export type ToolsetSource = "official" | "third-party" | "local";
 
 export type IndexVersion = {
   version: string;
   integrity: string;
   bundle: string;
-  manifest: PluginManifest;
+  manifest: ToolsetManifest;
 };
 
-export type IndexPlugin = {
+export type IndexToolset = {
   id: string;
   name?: string;
   description?: string;
@@ -72,21 +73,21 @@ export type IndexPlugin = {
   versions: IndexVersion[];
 };
 
-export type PluginIndex = {
-  format: 1;
-  plugins: IndexPlugin[];
+export type ToolsetIndex = {
+  format: 2;
+  toolsets: IndexToolset[];
 };
 
 /** The cached official index with every bundle URL resolved. */
-export type CatalogPlugin = Omit<IndexPlugin, "versions"> & {
+export type CatalogToolset = Omit<IndexToolset, "versions"> & {
   versions: ResolvedIndexVersion[];
 };
 
 export type OfficialCatalog = {
-  plugins: Map<string, CatalogPlugin>;
+  toolsets: Map<string, CatalogToolset>;
   /**
-   * Whether `plugins` is a fetched index for the current index URL. Only
-   * then does a missing id mean the plugin was delisted: an index that is
+   * Whether `toolsets` is a fetched index for the current index URL. Only
+   * then does a missing id mean the toolset was delisted: an index that is
    * off, never fetched, or cached for another URL lists nothing.
    */
   indexed: boolean;
@@ -96,7 +97,7 @@ type ResolvedIndexVersion = IndexVersion & { bundleUrl: string };
 
 export type LockEntry = {
   version: string;
-  source: Exclude<PluginSource, "local">;
+  source: Exclude<ToolsetSource, "local">;
   integrity: string;
   origin?: string;
   /** Kept on disk while a round may still be running it. */
@@ -106,8 +107,8 @@ export type LockEntry = {
 
 export type Lockfile = {
   format: 1;
-  plugins: Record<string, LockEntry>;
-  /** Official plugins the user removed; background maintenance skips them. */
+  toolsets: Record<string, LockEntry>;
+  /** Official toolsets the user removed; background maintenance skips them. */
   removed?: string[];
 };
 
@@ -117,25 +118,59 @@ type IndexCache = {
   /** When the request that produced `index` started. */
   requestedAt?: number;
   fetchedAt?: number;
-  index?: PluginIndex;
+  index?: ToolsetIndex;
   error?: string;
 };
 
-export function pluginPaths(home = pluginHomeDir()) {
+export function toolPaths(home = toolHomeDir()) {
   return {
     home,
     installed: join(home, "installed"),
     local: join(home, "local"),
     lock: join(home, "lock.json"),
     indexCache: join(home, "index-cache.json"),
-    hints: join(home, "hints-seen.json"),
     maintenance: join(home, "maintenance.json"),
     localSnapshots: join(home, "cache", "local"),
   };
 }
 
-function ensureHome(): ReturnType<typeof pluginPaths> {
-  const paths = pluginPaths();
+/**
+ * Delete what the SDK kept under ~/.ego-browser/plugins while toolsets were
+ * called site plugins: downloads and caches in a format this SDK no longer
+ * reads. Local plugins the user wrote stay where they are. Never throws.
+ */
+export function removeLegacyPluginHome(home = legacyPluginHomeDir()): void {
+  if (!home || !existsSync(home)) return;
+  try {
+    for (const name of [
+      "installed",
+      "cache",
+      "lock.json",
+      "index-cache.json",
+      "hints-seen.json",
+      "maintenance.json",
+      "maintenance.log",
+      "maintenance-job.js",
+      "package.json",
+      ".store.lock",
+    ]) {
+      rmSync(join(home, name), { recursive: true, force: true });
+    }
+    // Only if empty: rmdir refuses a directory that still has the user's files.
+    for (const dir of [join(home, "local"), home]) {
+      try {
+        rmdirSync(dir);
+      } catch {
+        break;
+      }
+    }
+  } catch {
+    // Leftover files cost disk space only.
+  }
+}
+
+function ensureHome(): ReturnType<typeof toolPaths> {
+  const paths = toolPaths();
   mkdirSync(paths.installed, { recursive: true });
   mkdirSync(paths.local, { recursive: true });
   const packageJson = join(paths.home, "package.json");
@@ -191,19 +226,19 @@ export function writeJsonFile(
 }
 
 export function readLock(): Lockfile {
-  const lock = readJsonFile<Lockfile>(pluginPaths().lock);
-  // Records without a prototype: a plugin id such as "constructor" must
+  const lock = readJsonFile<Lockfile>(toolPaths().lock);
+  // Records without a prototype: a toolset id such as "constructor" must
   // never resolve to an inherited property.
-  const plugins: Record<string, LockEntry> = Object.create(null);
-  if (!lock || lock.format !== 1 || typeof lock.plugins !== "object") {
-    return { format: 1, plugins };
+  const toolsets: Record<string, LockEntry> = Object.create(null);
+  if (!lock || lock.format !== 1 || typeof lock.toolsets !== "object") {
+    return { format: 1, toolsets };
   }
-  return { ...lock, plugins: Object.assign(plugins, lock.plugins) };
+  return { ...lock, toolsets: Object.assign(toolsets, lock.toolsets) };
 }
 
 export function writeLock(lock: Lockfile): void {
   ensureHome();
-  writeJsonFile(pluginPaths().lock, lock);
+  writeJsonFile(toolPaths().lock, lock);
 }
 
 const STORE_LOCK_WAIT_MS = 15_000;
@@ -211,9 +246,9 @@ const STORE_LOCK_STALE_MS = 60_000;
 let storeLockDepth = 0;
 
 /**
- * Run `fn` while holding the plugin store lock, so concurrent ego-browser
+ * Run `fn` while holding the toolset store lock, so concurrent ego-browser
  * processes cannot interleave lockfile read-modify-writes or install and
- * prune the same plugin directory at once. `fn` must be synchronous: the
+ * prune the same toolset directory at once. `fn` must be synchronous: the
  * lock is a directory and a crashed holder is only cleared after it is
  * STORE_LOCK_STALE_MS old. Reentrant within one process. Waiting blocks
  * the event loop; `waitMs: 0` fails at once when another process holds it.
@@ -231,7 +266,7 @@ export function withStoreLock<T>(
     }
   }
   ensureHome();
-  const path = `${pluginPaths().lock}.lock`;
+  const path = `${toolPaths().lock}.lock`;
   const deadline = Date.now() + waitMs;
   for (;;) {
     try {
@@ -249,7 +284,7 @@ export function withStoreLock<T>(
       }
       if (Date.now() >= deadline) {
         throw new Error(
-          `the plugin store is locked by another ego-browser process (${path})`,
+          `the toolset store is locked by another ego-browser process (${path})`,
         );
       }
       sleepSync(25);
@@ -268,7 +303,7 @@ export function withStoreLock<T>(
 // Official index
 
 export function officialIndexUrl(): string | undefined {
-  const configured = process.env.EGO_BROWSER_PLUGIN_INDEX;
+  const configured = process.env.EGO_BROWSER_TOOL_INDEX;
   if (configured === undefined || configured === "") {
     return DEFAULT_OFFICIAL_INDEX_URL;
   }
@@ -279,7 +314,7 @@ export function officialIndexUrl(): string | undefined {
 }
 
 function readIndexCache(): IndexCache {
-  return readJsonFile<IndexCache>(pluginPaths().indexCache) || {};
+  return readJsonFile<IndexCache>(toolPaths().indexCache) || {};
 }
 
 /**
@@ -300,12 +335,12 @@ export function officialIndexIsStale(now = Date.now()): boolean {
  */
 export function officialIndexUnavailable(): string | undefined {
   const url = officialIndexUrl();
-  if (!url) return "the official plugin index is disabled";
+  if (!url) return "the official toolset index is disabled";
   const cache = readIndexCache();
   if (cache.url === url && cache.index) return undefined;
   return cache.url === url && cache.error
-    ? `the official plugin index could not be fetched (${cache.error})`
-    : "the official plugin index has not been fetched yet";
+    ? `the official toolset index could not be fetched (${cache.error})`
+    : "the official toolset index has not been fetched yet";
 }
 
 /**
@@ -321,13 +356,13 @@ export async function refreshOfficialIndex(
   const attemptedAt = Date.now();
   // Another process may refresh while this one waits on the network: every
   // write re-reads the cache under the store lock and never replaces a newer
-  // successful index (it may list newer versions or fewer plugins).
+  // successful index (it may list newer versions or fewer toolsets).
   const update = (change: (cache: IndexCache) => IndexCache) => {
     try {
       withStoreLock(() => {
         const current = readIndexCache();
         writeJsonFile(
-          pluginPaths().indexCache,
+          toolPaths().indexCache,
           change(current.url === url ? current : {}),
         );
       });
@@ -361,17 +396,17 @@ export async function refreshOfficialIndex(
 
 /** The official index from the last successful fetch. */
 export function loadOfficialCatalog(): OfficialCatalog {
-  const catalog: OfficialCatalog = { plugins: new Map(), indexed: false };
+  const catalog: OfficialCatalog = { toolsets: new Map(), indexed: false };
   const cache = readIndexCache();
   if (!cache.index || !cache.url || cache.url !== officialIndexUrl()) {
     return catalog;
   }
   catalog.indexed = true;
   const base = toUrl(cache.url);
-  for (const plugin of cache.index.plugins) {
-    catalog.plugins.set(plugin.id, {
-      ...plugin,
-      versions: plugin.versions.map((version) => ({
+  for (const toolset of cache.index.toolsets) {
+    catalog.toolsets.set(toolset.id, {
+      ...toolset,
+      versions: toolset.versions.map((version) => ({
         ...version,
         bundleUrl: new URL(version.bundle, base).href,
       })),
@@ -380,22 +415,22 @@ export function loadOfficialCatalog(): OfficialCatalog {
   return catalog;
 }
 
-function parseIndex(value: unknown, source: string): PluginIndex {
-  const index = value as PluginIndex;
-  if (!index || index.format !== 1 || !Array.isArray(index.plugins)) {
-    throw new Error(`${source} is not a plugin index (format 1)`);
+function parseIndex(value: unknown, source: string): ToolsetIndex {
+  const index = value as ToolsetIndex;
+  if (!index || index.format !== 2 || !Array.isArray(index.toolsets)) {
+    throw new Error(`${source} is not a toolset index (format 2)`);
   }
-  for (const plugin of index.plugins) {
-    if (typeof plugin?.id !== "string" || !Array.isArray(plugin.versions)) {
-      throw new Error(`${source} has an invalid plugin entry`);
+  for (const toolset of index.toolsets) {
+    if (typeof toolset?.id !== "string" || !Array.isArray(toolset.versions)) {
+      throw new Error(`${source} has an invalid toolset entry`);
     }
-    for (const version of plugin.versions) {
+    for (const version of toolset.versions) {
       validateManifest(
         version.manifest,
-        `${source} ${plugin.id}@${version.version}`,
+        `${source} ${toolset.id}@${version.version}`,
       );
     }
-    plugin.versions.sort((a, b) => compareVersions(b.version, a.version));
+    toolset.versions.sort((a, b) => compareVersions(b.version, a.version));
   }
   return index;
 }
@@ -406,9 +441,9 @@ export function pickOfficialVersion(
   id: string,
   { exact }: { exact?: string } = {},
 ): ResolvedIndexVersion | undefined {
-  const plugin = catalog.plugins.get(id);
-  if (!plugin) return undefined;
-  return plugin.versions.find(
+  const toolset = catalog.toolsets.get(id);
+  if (!toolset) return undefined;
+  return toolset.versions.find(
     (version) =>
       isApiCompatible(version.manifest) &&
       (exact === undefined || version.version === exact),
@@ -418,7 +453,7 @@ export function pickOfficialVersion(
 export async function downloadOfficialBundle(
   version: ResolvedIndexVersion,
   timeoutMs: number,
-): Promise<PluginBundle> {
+): Promise<ToolsetBundle> {
   const url = version.bundleUrl;
   const bundle = parseBundle(await readUrlText(url, timeoutMs), url);
   if (bundleIntegrity(bundle) !== version.integrity) {
@@ -430,12 +465,12 @@ export async function downloadOfficialBundle(
 }
 
 // ---------------------------------------------------------------------------
-// Installed and local plugins
+// Installed and local toolsets
 
-export type ResolvedPlugin = {
-  manifest: PluginManifest;
+export type ResolvedToolset = {
+  manifest: ToolsetManifest;
   dir: string;
-  source: PluginSource;
+  source: ToolsetSource;
   integrity?: string;
   lock?: LockEntry;
 };
@@ -451,20 +486,16 @@ export function installedVersionDir(
   version: string,
   integrity: string,
 ): string {
-  return join(
-    pluginPaths().installed,
-    id,
-    installedDirName(version, integrity),
-  );
+  return join(toolPaths().installed, id, installedDirName(version, integrity));
 }
 
 function installedDirName(version: string, integrity: string): string {
   return `${version}+${integrity.replace(/^sha256-/, "").slice(0, 16)}`;
 }
 
-/** Install a bundle as the active version of its plugin. */
+/** Install a bundle as the active version of its toolset. */
 export function installBundle(
-  bundle: PluginBundle,
+  bundle: ToolsetBundle,
   options: { source: LockEntry["source"]; origin?: string },
 ): LockEntry {
   return installBundleIf(bundle, options, undefined)!;
@@ -474,12 +505,12 @@ export function installBundle(
 export type ExpectedEntry = Pick<LockEntry, "version" | "integrity">;
 
 /**
- * Install unless the plugin's lockfile entry changed since the caller decided
+ * Install unless the toolset's lockfile entry changed since the caller decided
  * to install (`expect`), for example an update or removal by another round while
  * the bundle downloaded. Returns undefined and changes nothing in that case.
  */
 export function installBundleIf(
-  bundle: PluginBundle,
+  bundle: ToolsetBundle,
   { source, origin }: { source: LockEntry["source"]; origin?: string },
   expect: ExpectedEntry | null | undefined,
 ): LockEntry | undefined {
@@ -492,7 +523,7 @@ export function installBundleIf(
   // directory itself is never removed, so concurrent installs cannot race on
   // creating and removing it.
   const staging = join(
-    pluginPaths().home,
+    toolPaths().home,
     ".staging",
     `${id}-${process.pid}-${Date.now()}`,
   );
@@ -506,7 +537,7 @@ export function installBundleIf(
   return withStoreLock(() => {
     if (expect !== undefined) {
       const lock = readLock();
-      const current = lock.plugins[id];
+      const current = lock.toolsets[id];
       // An automatic first install also yields to a removal made meanwhile.
       const unchanged =
         expect === null
@@ -534,7 +565,7 @@ export function installBundleIf(
     }
 
     const lock = readLock();
-    const current = lock.plugins[id];
+    const current = lock.toolsets[id];
     const entry: LockEntry = {
       version,
       source,
@@ -551,7 +582,7 @@ export function installBundleIf(
     };
     if (!entry.origin) delete entry.origin;
     if (!entry.previous) delete entry.previous;
-    lock.plugins[id] = entry;
+    lock.toolsets[id] = entry;
     if (lock.removed) lock.removed = lock.removed.filter((name) => name !== id);
     writeLock(lock);
     pruneVersions(id, [
@@ -571,11 +602,11 @@ function installedDirIntact(dir: string, integrity: string): boolean {
   }
 }
 
-function writeStaging(staging: string, bundle: PluginBundle): void {
+function writeStaging(staging: string, bundle: ToolsetBundle): void {
   for (const [path, content] of Object.entries(bundle.files)) {
     const destination = resolve(staging, path);
     if (!destination.startsWith(staging + sep)) {
-      throw new Error(`bundle file ${path} escapes the plugin directory`);
+      throw new Error(`bundle file ${path} escapes the toolset directory`);
     }
     mkdirSync(dirname(destination), { recursive: true });
     writeFileSync(destination, content);
@@ -590,7 +621,7 @@ const LOCAL_SNAPSHOTS_KEPT = 3;
 
 function pruneLocalSnapshots(root: string): void {
   // Keep a few recent copies, and any copy used within the grace period: a
-  // command in this or another process may still import from it.
+  // tool in this or another process may still import from it.
   const entries = readdirSync(root)
     .filter((name) => !name.includes(".staging-"))
     .map((name) => ({ name, time: statSync(join(root, name)).mtimeMs }))
@@ -602,16 +633,16 @@ function pruneLocalSnapshots(root: string): void {
 }
 
 /**
- * Copy a local plugin to a directory named by its content and return it.
+ * Copy a local toolset to a directory named by its content and return it.
  * Node caches ES modules by URL for the life of the process, so loading the
- * copy is what makes an edit to any file of the plugin, including modules its
+ * copy is what makes an edit to any file of the toolset, including modules its
  * entries import, take effect in the same process. Only the files a bundle
  * would contain are copied.
  */
-export function snapshotLocalPlugin(dir: string): string {
+export function snapshotLocalToolset(dir: string): string {
   const bundle = bundleFromDirectory(dir);
   const integrity = bundleIntegrity(bundle);
-  const root = join(pluginPaths().localSnapshots, bundle.manifest.id);
+  const root = join(toolPaths().localSnapshots, bundle.manifest.id);
   const target = join(root, integrity.replace(/^sha256-/, "").slice(0, 16));
   if (existsSync(join(target, MANIFEST_FILE))) {
     markInstalledDirUsed(target);
@@ -639,7 +670,7 @@ export function snapshotLocalPlugin(dir: string): string {
 
 /** Keep the active and the rollback version; drop older ones. */
 function pruneVersions(id: string, keep: Array<string | undefined>): void {
-  const dir = join(pluginPaths().installed, id);
+  const dir = join(toolPaths().installed, id);
   let names: string[] = [];
   try {
     names = readdirSync(dir);
@@ -674,27 +705,27 @@ export function markInstalledDirUsed(dir: string): void {
 }
 
 export function removeInstalled(id: string): boolean {
-  assertPluginId(id, "removePlugin");
-  const root = resolve(pluginPaths().installed);
+  assertToolsetId(id, "removeTools");
+  const root = resolve(toolPaths().installed);
   const dir = resolve(root, id);
   if (dirname(dir) !== root) {
-    throw new TypeError(`removePlugin refuses to delete ${dir}`);
+    throw new TypeError(`removeTools refuses to delete ${dir}`);
   }
   return withStoreLock(() => {
     const lock = readLock();
-    const existed = Boolean(lock.plugins[id]);
-    // Background maintenance installs every official plugin; remember that
+    const existed = Boolean(lock.toolsets[id]);
+    // Background maintenance installs every official toolset; remember that
     // the user did not want this one, also before its first download.
     // Without a fetched index the id cannot be checked; record the intent,
     // which only ever keeps maintenance from installing that id.
-    const official = lock.plugins[id]
-      ? lock.plugins[id].source === "official"
+    const official = lock.toolsets[id]
+      ? lock.toolsets[id].source === "official"
       : Boolean(officialIndexUnavailable()) ||
-        loadOfficialCatalog().plugins.has(id);
+        loadOfficialCatalog().toolsets.has(id);
     if (official) {
       lock.removed = [...new Set([...(lock.removed || []), id])];
     }
-    delete lock.plugins[id];
+    delete lock.toolsets[id];
     writeLock(lock);
     rmSync(dir, { recursive: true, force: true });
     return existed;
@@ -702,7 +733,7 @@ export function removeInstalled(id: string): boolean {
 }
 
 /**
- * Whether an installed official plugin was delisted: removing a plugin from
+ * Whether an installed official toolset was delisted: removing a toolset from
  * the official index removes it from every client. Decided only from a
  * fetched index, so an unreachable or disabled index never delists.
  */
@@ -712,25 +743,25 @@ export function isDelisted(
   entry: LockEntry | undefined,
 ): boolean {
   return (
-    entry?.source === "official" && catalog.indexed && !catalog.plugins.has(id)
+    entry?.source === "official" && catalog.indexed && !catalog.toolsets.has(id)
   );
 }
 
 /**
- * Uninstall a delisted official plugin if the lock still records the entry
- * that was examined. Unlike removePlugin(), it does not record the id as
- * removed by the user, so the plugin installs again if the index lists it.
+ * Uninstall a delisted official toolset if the lock still records the entry
+ * that was examined. Unlike removeTools(), it does not record the id as
+ * removed by the user, so the toolset installs again if the index lists it.
  */
 export function uninstallDelisted(id: string, examined: LockEntry): boolean {
-  assertPluginId(id, "uninstallDelisted");
-  const root = resolve(pluginPaths().installed);
+  assertToolsetId(id, "uninstallDelisted");
+  const root = resolve(toolPaths().installed);
   const dir = resolve(root, id);
   if (dirname(dir) !== root) {
     throw new TypeError(`uninstallDelisted refuses to delete ${dir}`);
   }
   return withStoreLock(() => {
     const lock = readLock();
-    const current = lock.plugins[id];
+    const current = lock.toolsets[id];
     if (
       !current ||
       current.source !== examined.source ||
@@ -739,7 +770,7 @@ export function uninstallDelisted(id: string, examined: LockEntry): boolean {
     ) {
       return false;
     }
-    delete lock.plugins[id];
+    delete lock.toolsets[id];
     writeLock(lock);
     rmSync(dir, { recursive: true, force: true });
     return true;
@@ -751,12 +782,12 @@ export function readInstalledBundle(
   id: string,
   version: string,
   integrity: string,
-): PluginBundle {
+): ToolsetBundle {
   return bundleFromDirectory(installedVersionDir(id, version, integrity));
 }
 
-export function resolveInstalled(id: string): ResolvedPlugin | undefined {
-  const entry = readLock().plugins[id];
+export function resolveInstalled(id: string): ResolvedToolset | undefined {
+  const entry = readLock().toolsets[id];
   if (!entry) return undefined;
   const dir = installedVersionDir(id, entry.version, entry.integrity);
   const manifest = readJsonFile<unknown>(join(dir, MANIFEST_FILE));
@@ -780,15 +811,15 @@ export function resolveInstalled(id: string): ResolvedPlugin | undefined {
   };
 }
 
-export type LocalPluginScan = {
-  plugins: ResolvedPlugin[];
+export type LocalToolsetScan = {
+  toolsets: ResolvedToolset[];
   errors: Array<{ dir: string; error: string }>;
 };
 
-/** Plugins under local/: one plugin per child directory, loaded as-is. */
-export function scanLocalPlugins(): LocalPluginScan {
-  const scan: LocalPluginScan = { plugins: [], errors: [] };
-  const root = pluginPaths().local;
+/** Toolsets under local/: one toolset per child directory, loaded as-is. */
+export function scanLocalToolsets(): LocalToolsetScan {
+  const scan: LocalToolsetScan = { toolsets: [], errors: [] };
+  const root = toolPaths().local;
   let names: string[] = [];
   try {
     names = readdirSync(root);
@@ -809,11 +840,11 @@ export function scanLocalPlugins(): LocalPluginScan {
       const duplicate = seen.get(manifest.id);
       if (duplicate) {
         throw new Error(
-          `plugin id ${manifest.id} is also defined in ${duplicate}; plugin ids must be unique`,
+          `toolset id ${manifest.id} is also defined in ${duplicate}; toolset ids must be unique`,
         );
       }
       seen.set(manifest.id, dir);
-      scan.plugins.push({ manifest, dir, source: "local" });
+      scan.toolsets.push({ manifest, dir, source: "local" });
     } catch (error) {
       scan.errors.push({ dir, error: (error as Error).message });
     }
@@ -828,7 +859,7 @@ const SKIPPED_NAMES = new Set(["node_modules", ".git", "test", "tests"]);
 const BUNDLE_FILE = /\.(m?js|json|txt)$/;
 
 /**
- * Whether a bundle path is one a plugin bundle contains. The same rule
+ * Whether a bundle path is one a toolset bundle contains. The same rule
  * selects files from a directory and checks downloaded bundles, so an
  * installed bundle always re-hashes to its recorded integrity.
  */
@@ -847,7 +878,7 @@ function isBundlePath(name: string): boolean {
   );
 }
 
-export function bundleFromDirectory(dir: string): PluginBundle {
+export function bundleFromDirectory(dir: string): ToolsetBundle {
   const manifestPath = join(dir, MANIFEST_FILE);
   if (!existsSync(manifestPath)) {
     throw new Error(`${dir} has no ${MANIFEST_FILE}`);
@@ -877,29 +908,29 @@ export function bundleFromDirectory(dir: string): PluginBundle {
     }
   };
   walk(dir);
-  for (const [name, command] of Object.entries(manifest.commands)) {
-    if (files[entryFile(command.entry)] === undefined) {
+  for (const [name, tool] of Object.entries(manifest.tools)) {
+    if (files[entryFile(tool.entry)] === undefined) {
       throw new Error(
-        `${manifestPath}: command ${name} entry ${command.entry} does not exist`,
+        `${manifestPath}: tool ${name} entry ${tool.entry} does not exist`,
       );
     }
   }
-  return { format: 1, manifest, files };
+  return { format: 2, manifest, files };
 }
 
-function parseBundle(text: string, source: string): PluginBundle {
+function parseBundle(text: string, source: string): ToolsetBundle {
   if (text.length > MAX_BUNDLE_BYTES * 2) {
-    throw new Error(`${source} is too large for a plugin bundle`);
+    throw new Error(`${source} is too large for a toolset bundle`);
   }
-  const bundle = JSON.parse(text) as PluginBundle;
-  if (!bundle || bundle.format !== 1 || typeof bundle.files !== "object") {
-    throw new Error(`${source} is not a plugin bundle (format 1)`);
+  const bundle = JSON.parse(text) as ToolsetBundle;
+  if (!bundle || bundle.format !== 2 || typeof bundle.files !== "object") {
+    throw new Error(`${source} is not a toolset bundle (format 2)`);
   }
   validateManifest(bundle.manifest, source);
   for (const [name, content] of Object.entries(bundle.files)) {
     if (!isBundlePath(name) || typeof content !== "string") {
       throw new Error(
-        `${source}: ${JSON.stringify(name)} is not a file a plugin bundle may contain (.js, .mjs, .json, .md, .txt outside hidden and test directories)`,
+        `${source}: ${JSON.stringify(name)} is not a file a toolset bundle may contain (.js, .mjs, .json, .md, .txt outside hidden and test directories)`,
       );
     }
   }
@@ -912,11 +943,9 @@ function parseBundle(text: string, source: string): PluginBundle {
   if (total > MAX_BUNDLE_BYTES) {
     throw new Error(`${source} is larger than ${MAX_BUNDLE_BYTES} bytes`);
   }
-  for (const [name, command] of Object.entries(bundle.manifest.commands)) {
-    if (typeof bundle.files[entryFile(command.entry)] !== "string") {
-      throw new Error(
-        `${source}: command ${name} entry ${command.entry} is missing`,
-      );
+  for (const [name, tool] of Object.entries(bundle.manifest.tools)) {
+    if (typeof bundle.files[entryFile(tool.entry)] !== "string") {
+      throw new Error(`${source}: tool ${name} entry ${tool.entry} is missing`);
     }
   }
   return bundle;
@@ -964,19 +993,19 @@ export function parseThirdPartyOrigin(source: string): ThirdPartyOrigin {
     : source;
   if (isAbsolute(expanded)) return { kind: "directory", path: expanded };
   throw new Error(
-    `cannot install ${JSON.stringify(source)}: use an official plugin id, an absolute directory path, a bundle URL, a .git URL, or github:owner/repo[/path][#ref]`,
+    `cannot install ${JSON.stringify(source)}: use an official toolset id, an absolute directory path, a bundle URL, a .git URL, or github:owner/repo[/path][#ref]`,
   );
 }
 
 export async function bundleFromOrigin(
   origin: ThirdPartyOrigin,
   timeoutMs: number,
-): Promise<PluginBundle> {
+): Promise<ToolsetBundle> {
   if (origin.kind === "directory") return bundleFromDirectory(origin.path);
   if (origin.kind === "bundle") {
     return parseBundle(await readUrlText(origin.url, timeoutMs), origin.url);
   }
-  const work = await mkdtemp(join(tmpdir(), "ego-plugin-"));
+  const work = await mkdtemp(join(tmpdir(), "ego-tools-"));
   try {
     const args = ["clone", "--depth", "1"];
     if (origin.ref) args.push("--branch", origin.ref);
@@ -1007,13 +1036,13 @@ function toUrl(location: string): string {
   return isAbsolute(location) ? pathToFileURL(location).href : location;
 }
 
-/** Wrap install-path failures so callers always see the plugin error format. */
-export function installFailure(id: string, error: unknown): PluginError {
-  if (error instanceof PluginError) return error;
-  return new PluginError(
-    "PLUGIN_INSTALL_FAILED",
+/** Wrap install-path failures so callers always see the toolset error format. */
+export function installFailure(id: string, error: unknown): ToolError {
+  if (error instanceof ToolError) return error;
+  return new ToolError(
+    "TOOL_INSTALL_FAILED",
     `could not install ${id}: ${(error as Error)?.message || String(error)}`,
-    { plugin: id, cause: error },
+    { tool: id, cause: error },
   );
 }
 
