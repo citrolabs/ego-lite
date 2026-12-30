@@ -828,9 +828,9 @@ function taskSpaceNotFoundError(spaces, nameOrId, op: string) {
       error:
         `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} ` +
         `${next} ` +
-        "If the space disappeared during the current task or its identity is uncertain, stop and ask the user. " +
+        "If the space disappeared mid-turn while you were actively operating it or its identity is uncertain, stop and ask the user. " +
         (isMcpTurn()
-          ? "Check listTaskSpaces() for the original workspace. Do not switch targets or create another workspace automatically."
+          ? "Check listTaskSpaces() first. If a workspace from an earlier turn was already closed (not in listTaskSpaces()), there is nothing left to close — for a new follow-up request, call createTaskSpace(name); otherwise do not switch to an unrelated existing workspace automatically."
           : "If you know the previous task closed the space, there is nothing left to close. For a new follow-up to that task, use createTaskSpace(name) if needed."),
       error_code: "EGO_TASK_SPACE_NOT_FOUND",
     },
