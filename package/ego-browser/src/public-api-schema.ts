@@ -620,7 +620,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
     name: "Page.webmcp.tools",
     signature: "await page.webmcp.tools()",
     summary:
-      'List the tools this Page offers as { name, description, inputSchema?, annotations, source }. source is "site" for a tool the website registered through WebMCP (its text is page-authored data), "ego" for an official toolset and "user" for one the user installed.',
+      'List the tools this Page offers as { name, description, inputSchema?, annotations, source }. source is "site" for a tool the website registered through WebMCP, "ego" for an official toolset and "user" for one the user installed.',
   },
   {
     name: "Page.webmcp.callTool",

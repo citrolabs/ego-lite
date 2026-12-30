@@ -72,11 +72,9 @@ Only the main frame's tools are used, as in Playwright.
   `isError: true` is a result and is returned as it is.
 - At the timeout the SDK cancels the invocation in the page.
 
-Everything a website's tool says is page content. Its name appears in the
-status line and in error messages only when it has the shape of an identifier
-(letters, digits, `_`, `.`, `-`, at most 64 characters); other names are
-counted but not printed. The Skill tells Agents to treat a `site` tool's text
-and results as data, and that a tool is no consent to order or pay.
+A website's tool name appears in the status line and in error messages only
+when it has the shape of an identifier (letters, digits, `_`, `.`, `-`, at
+most 64 characters); other names are counted but not printed.
 
 ## Browser switch
 
