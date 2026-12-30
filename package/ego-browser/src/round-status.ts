@@ -351,7 +351,7 @@ function reuseHint(status: RoundSpaceStatus): string {
   const own = (status.pages ?? []).filter((page) => page.createdInTask);
   if (own.length < REUSE_HINT_PAGE_COUNT) return "";
   const labels = own.map((page) => page.label).join(", ");
-  return ` | you opened ${own.length} Pages (${labels}); to save RAM, consider reusing ones you have already used with goto() or closing them with page.close()`;
+  return ` | you opened ${own.length} Pages (${labels}); keep at most ${REUSE_HINT_PAGE_COUNT} open — close finished extra Pages with page.close() or reuse them with goto()`;
 }
 
 /**
@@ -368,7 +368,7 @@ function keptHint(spaceId: number, status: RoundSpaceStatus): string {
   const action = isMcpTurn()
     ? `call takeOverTaskSpace(${spaceId}) and finish({ keep: [] })`
     : "claim the space and call finish({ keep: [] })";
-  return ` | kept ${labels} for the user; when the user is done with ${pronoun}, ${action}`;
+  return ` | kept ${labels} for the user; when the user is done with ${pronoun} (including implicit closure like deciding, buying offline, or cancelling), ${action}`;
 }
 
 function pageTags(

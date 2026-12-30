@@ -177,7 +177,7 @@ export const e2eCases = [
     name: "round status: finish keeps a Page",
     body: roundStatusFinishCase,
     expectedOutput:
-      ' round status" finished: p2 "ego-lite secondary" | kept p2 for the user; when the user is done with it, claim the space and call finish({ keep: [] })]',
+      ' round status" finished: p2 "ego-lite secondary" | kept p2 for the user; when the user is done with it (including implicit closure like deciding, buying offline, or cancelling), claim the space and call finish({ keep: [] })]',
   },
   {
     name: "round status: a caught inactive lookup still stops",

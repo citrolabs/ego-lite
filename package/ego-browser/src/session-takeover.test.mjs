@@ -341,7 +341,7 @@ test("MCP distinguishes session-finished-with-kept spaces from user-created and 
         assert.equal(isMcpFinishedWithKept(7), true);
         assert.equal(
           formatRoundStatus([]).line,
-          '[7 "Form" finished: p1 "Form" | kept p1 for the user; when the user is done with it, call takeOverTaskSpace(7) and finish({ keep: [] })]\n',
+          '[7 "Form" finished: p1 "Form" | kept p1 for the user; when the user is done with it (including implicit closure like deciding, buying offline, or cancelling), call takeOverTaskSpace(7) and finish({ keep: [] })]\n',
         );
 
         // Immediately reusing the stale Page in the same round must tell the agent
@@ -595,5 +595,29 @@ test("listTaskSpaces exposes a non-enumerable spaceId alias without changing ser
     // Pre-existing spaceId property on the source entry is preserved.
     assert.equal(spaces[2].spaceId, 99);
     assert.equal(Object.keys(spaces[2]).includes("spaceId"), true);
+  });
+});
+
+test("MCP EGO_TASK_SPACE_NOT_FOUND distinguishes mid-turn loss from a closed prior-turn workspace", async () => {
+  await inMcp([{ id: 9, name: "Other", ownership: "agent" }], async () => {
+    for (const open of [useTaskSpace, takeOverTaskSpace]) {
+      await assert.rejects(open(7), (error) => {
+        assert.equal(error.error_code, "EGO_TASK_SPACE_NOT_FOUND");
+        assert.match(error.message, /Open Agent task spaces: "Other"/);
+        assert.match(
+          error.message,
+          /If the space disappeared mid-turn while you were actively operating it or its identity is uncertain, stop and ask the user\./,
+        );
+        assert.match(
+          error.message,
+          /Check listTaskSpaces\(\) first\. If a workspace from an earlier turn was already closed \(not in listTaskSpaces\(\)\), there is nothing left to close — for a new follow-up request, call createTaskSpace\(name\); otherwise do not switch to an unrelated existing workspace automatically\./,
+        );
+        assert.doesNotMatch(
+          error.message,
+          /Do not switch targets or create another workspace automatically/,
+        );
+        return true;
+      });
+    }
   });
 });

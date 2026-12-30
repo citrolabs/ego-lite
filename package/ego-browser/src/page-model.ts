@@ -5385,9 +5385,15 @@ function compactPageTitle(value: string): string {
   return compact.length > 80 ? `${compact.slice(0, 77)}...` : compact;
 }
 
+const DEFAULT_PAGE_BUDGET = 12;
+
 function configuredPageBudget(): number {
-  const configured = Number(process.env.EGO_BROWSER_PAGE_BUDGET || 8);
-  return Number.isInteger(configured) && configured > 0 ? configured : 8;
+  const configured = Number(
+    process.env.EGO_BROWSER_PAGE_BUDGET || DEFAULT_PAGE_BUDGET,
+  );
+  return Number.isInteger(configured) && configured > 0
+    ? configured
+    : DEFAULT_PAGE_BUDGET;
 }
 
 const REPEATED_HOST_TIMEOUT_THRESHOLD = 2;
