@@ -368,7 +368,7 @@ function keptHint(spaceId: number, status: RoundSpaceStatus): string {
   const action = isMcpTurn()
     ? `call takeOverTaskSpace(${spaceId}) and finish({ keep: [] })`
     : "claim the space and call finish({ keep: [] })";
-  return ` | kept ${labels} for the user; when the user is done with ${pronoun} (including implicit closure like deciding, buying offline, or cancelling), ${action}`;
+  return ` | kept ${labels} for the user; when the user is done with ${pronoun} (including when they indicate they no longer need the page or cancel), ${action}`;
 }
 
 function pageTags(

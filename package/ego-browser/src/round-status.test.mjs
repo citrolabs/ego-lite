@@ -61,7 +61,7 @@ test("only ready and finished spaces list Pages", () => {
         state: "finished",
         pages: [page("p1", "商品详情"), page("p2", "登录", "unknown")],
       },
-      'finished: p1 "商品详情", p2 "登录" (user) | kept p1 for the user; when the user is done with it (including implicit closure like deciding, buying offline, or cancelling), claim the space and call finish({ keep: [] })',
+      'finished: p1 "商品详情", p2 "登录" (user) | kept p1 for the user; when the user is done with it (including when they indicate they no longer need the page or cancel), claim the space and call finish({ keep: [] })',
     ],
     [5, { state: "closed", pages: [] }, "closed"],
   ];
@@ -150,7 +150,7 @@ test("a finished space says to close the Pages the agent kept for the user", () 
   assert.equal(
     line(),
     '[7 "trip" finished: p1 "A", p2 "Sign in" (user), p3 "B"' +
-      " | kept p1, p3 for the user; when the user is done with them (including implicit closure like deciding, buying offline, or cancelling), claim the space and call finish({ keep: [] })]\n",
+      " | kept p1, p3 for the user; when the user is done with them (including when they indicate they no longer need the page or cancel), claim the space and call finish({ keep: [] })]\n",
   );
 
   recordRoundSpaceStatus(7, {
@@ -192,7 +192,7 @@ test("MCP turns emit keptHint using unified takeOverTaskSpace(spaceId) for agent
     assert.equal(
       line(),
       '[7 "trip" finished: p1 "A", p2 "Sign in" (user)' +
-        " | kept p1 for the user; when the user is done with it (including implicit closure like deciding, buying offline, or cancelling), call takeOverTaskSpace(7) and finish({ keep: [] })]\n",
+        " | kept p1 for the user; when the user is done with it (including when they indicate they no longer need the page or cancel), call takeOverTaskSpace(7) and finish({ keep: [] })]\n",
     );
 
     recordRoundSpaceStatus(7, {
@@ -206,7 +206,7 @@ test("MCP turns emit keptHint using unified takeOverTaskSpace(spaceId) for agent
     assert.equal(
       line(),
       '[7 "trip" finished: p1 "A", p2 "Sign in" (user), p3 "B"' +
-        " | kept p1, p3 for the user; when the user is done with them (including implicit closure like deciding, buying offline, or cancelling), call takeOverTaskSpace(7) and finish({ keep: [] })]\n",
+        " | kept p1, p3 for the user; when the user is done with them (including when they indicate they no longer need the page or cancel), call takeOverTaskSpace(7) and finish({ keep: [] })]\n",
     );
 
     recordRoundSpaceStatus(7, {
