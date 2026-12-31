@@ -297,6 +297,79 @@ export class PageLedgerStore {
     return added!;
   }
 
+  /**
+   * Rebind an agent-owned Page in place to a clean replacement target without
+   * consuming a new label or Page budget slot.
+   */
+  async replaceAgentPageTarget(
+    spaceId: number,
+    label: string,
+    expectedOldTargetId: string,
+    newTargetId: string,
+  ): Promise<ManagedPage> {
+    assertLabel(label);
+    assertTargetId(expectedOldTargetId);
+    assertTargetId(newTargetId);
+    if (newTargetId === expectedOldTargetId) {
+      throw new Error(
+        `replacement target ${newTargetId} must differ from page ${label}'s current target`,
+      );
+    }
+    let updated: ManagedPage;
+    await this.#update(spaceId, (ledger) => {
+      const entry = ledger.pages[label];
+      if (!entry) {
+        if (ledger.releasedLabels.includes(label)) {
+          throw new Error(`page ${label} was released`);
+        }
+        if (ledger.usedLabels.includes(label)) {
+          throw new Error(`page ${label} was closed`);
+        }
+        throw new Error(`page label not found: ${label}`);
+      }
+      if (entry.openedBy !== "agent") {
+        throw new Error(
+          `page ${label} is not agent-owned and cannot be replaced`,
+        );
+      }
+      if (entry.targetId !== expectedOldTargetId) {
+        throw new Error(
+          `page ${label} target changed before replacement (expected ${expectedOldTargetId}, found ${entry.targetId})`,
+        );
+      }
+      const existing = Object.entries(ledger.pages).find(
+        ([existingLabel, page]) =>
+          existingLabel !== label && page.targetId === newTargetId,
+      );
+      if (existing) {
+        throw new Error(`target ${newTargetId} is already page ${existing[0]}`);
+      }
+      delete ledger.unmanagedTargets[newTargetId];
+      ledger.unmanagedTargets[expectedOldTargetId] = "agent";
+      // Preserve the monotonic ref counter so old ref ids from before the swap
+      // can never be reissued for unrelated elements on the replacement target.
+      const retiredRefs: PageRefState | undefined = entry.refs
+        ? {
+            nextRef: entry.refs.nextRef,
+            refs: entry.refs.refs.map((ref) => ({
+              ...ref,
+              active: false,
+              frameProvenance: "unknown" as const,
+            })),
+          }
+        : undefined;
+      const nextEntry: PageLedgerEntry = {
+        targetId: newTargetId,
+        openedBy: "agent",
+        ...(entry.createdInTask ? { createdInTask: true } : {}),
+        ...(retiredRefs ? { refs: retiredRefs } : {}),
+      };
+      ledger.pages[label] = nextEntry;
+      updated = { label, ...nextEntry };
+    });
+    return updated!;
+  }
+
   /** A guarded write takes ownership of the registry's detached export. */
   async setPageRefs(
     spaceId: number,

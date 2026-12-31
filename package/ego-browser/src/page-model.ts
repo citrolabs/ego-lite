@@ -2,6 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 
 import {
+  abortableWait,
   notifyPageTouched,
   onAmbientCleanup,
   onAmbientInputPressed,
@@ -100,7 +101,12 @@ import {
   ElementResolutionError,
   resolveElementBackendNode,
 } from "./element-resolver.js";
-import { invokeEgo, probeAgentControl } from "./ego-errors.js";
+import {
+  egoErrorCode,
+  invokeEgo,
+  mcpTakeOverGuidance,
+  probeAgentControl,
+} from "./ego-errors.js";
 import {
   withPage as defaultWithPage,
   withSpace as defaultWithSpace,
@@ -131,11 +137,25 @@ import {
   subscribeUnhandledPageNotices,
   type UnhandledPageNotice,
 } from "./page-discovery.js";
-import { bufferOutput } from "./output-sink.js";
+import {
+  bufferOutput,
+  endTurnAfterHandoff,
+  reserveScreenshot,
+} from "./output-sink.js";
+import {
+  checkTurn,
+  clearMcpFinishedWithKept,
+  isMcpFinishedWithKept,
+  isMcpTurn,
+  recordMcpFinishedWithKept,
+  sessionTurn,
+} from "./session-turn.js";
 import {
   addRoundStatusPage,
+  confirmsClosure,
   forgetRoundSpaceStatus,
   recordRoundSpaceStatus,
+  rememberRoundTask,
   removeRoundStatusPage,
   sortPages,
   touchRoundSpace,
@@ -364,6 +384,7 @@ type PageSnapshotOptions = Omit<SnapshotOptions, "root" | "frameId"> & {
 type PageScreenshotOptions = Omit<CaptureScreenshotOptions, "full"> & {
   path?: string;
   fullPage?: boolean;
+  emit?: boolean;
 };
 
 type CdpOptions = {
@@ -484,6 +505,12 @@ type LedgerPort = {
     targetId: string,
     options?: { openedBy?: PageOrigin },
   ): Promise<ManagedPage>;
+  replaceAgentPageTarget?(
+    spaceId: number,
+    label: string,
+    expectedOldTargetId: string,
+    newTargetId: string,
+  ): Promise<ManagedPage>;
   getPage(
     spaceId: number,
     label: string,
@@ -535,7 +562,7 @@ type PageModelServices = {
    * space no longer exists, `undefined` when it cannot be determined.
    */
   taskSpaceOwnership?(spaceId: number): Promise<string | null | undefined>;
-  handOffTaskSpace(): Promise<void>;
+  handOffTaskSpace(spaceId: number): Promise<void>;
   completeTaskSpace(): Promise<void>;
   closeTaskSpace(): Promise<void>;
   cdp(
@@ -557,11 +584,7 @@ type PageModelServices = {
     },
     page?: { targetId: string },
   ): Promise<any>;
-  screenshot(
-    path: string | undefined,
-    options: CaptureScreenshotOptions,
-    sessionId: string,
-  ): Promise<string>;
+  screenshot: typeof captureScreenshotForSession;
   pendingDialog(sessionId: string): Record<string, unknown> | null;
   prepareFileChooser(
     sessionId: string,
@@ -1010,14 +1033,20 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     const spaces = result?.taskSpaces;
     if (!Array.isArray(spaces)) return undefined;
     const space = spaces.find((item) => item?.id === spaceId);
-    return space ? (space.ownership ?? undefined) : null;
+    if (space) return space.ownership ?? undefined;
+    return !isMcpTurn() || confirmsClosure(spaces, spaceId) ? null : undefined;
   },
-  async handOffTaskSpace() {
+  async handOffTaskSpace(spaceId) {
     const ego = browserEgo();
     if (typeof ego.handOffTaskSpace !== "function") {
       throw new Error("task.handOff requires ego.handOffTaskSpace");
     }
-    await invokeEgo("task.handOff", () => ego.handOffTaskSpace());
+    await invokeEgo(
+      "task.handOff",
+      () =>
+        isMcpTurn() ? ego.handOffTaskSpace(spaceId) : ego.handOffTaskSpace(),
+      spaceId,
+    );
   },
   async completeTaskSpace() {
     const ego = browserEgo();
@@ -1170,7 +1199,7 @@ class TaskSpace {
   /** Popup adoptions started by Target.targetCreated, in event order. */
   #popupDiscovery: Promise<void> = Promise.resolve();
   #backgroundDiscoveryInitialized = false;
-  #finished = false;
+  #finished: false | "closed" | "retained" = false;
 
   constructor(descriptor: TaskSpaceDescriptor, services: PageModelServices) {
     this.taskId = descriptor.taskId;
@@ -1205,14 +1234,17 @@ class TaskSpace {
   }
 
   /** Whether finish() ended this handle's task. Internal. */
-  get [finishedTaskToken](): boolean {
+  get [finishedTaskToken](): false | "closed" | "retained" {
     return this.#finished;
   }
 
   /** List this space in the round-end status line. Internal. */
   [touchRoundToken](): void {
-    touchRoundSpace(this.id, this.name ?? "", (signal) =>
-      this.#roundStatus(signal),
+    touchRoundSpace(
+      this.id,
+      this.name ?? "",
+      (signal) => this.#roundStatus(signal),
+      this.#finished ? undefined : this.ownership,
     );
   }
 
@@ -1417,6 +1449,7 @@ class TaskSpace {
   /** Wait until this space is controllable without taking control from the user. */
   async waitForControl(options: WaitForControlOptions = {}): Promise<void> {
     validatePublicApiOptions("TaskSpace.waitForControl", options);
+    if (!this.#finished) rememberRoundTask(this.id, this.ownership);
     const intervalMs = options.interval ?? CONTROL_POLL_INTERVAL_MS;
     const timeoutMs = options.timeout ?? CONTROL_WAIT_TIMEOUT_MS;
     const deadline = this.#services.now() + timeoutMs;
@@ -1447,13 +1480,14 @@ class TaskSpace {
       await this.#reconcilePages();
       await this.#services.ledger.beginUserControl(this.spaceId);
       try {
-        await this.#services.handOffTaskSpace();
+        await this.#services.handOffTaskSpace(this.spaceId);
         recordRoundSpaceStatus(this.id, { state: "user_control", pages: null });
         this.#stopBackgroundPageDiscovery();
       } catch (error) {
         await this.#services.ledger.cancelUserControl(this.spaceId);
         throw error;
       }
+      endTurnAfterHandoff(this.id);
     });
   }
 
@@ -1522,6 +1556,7 @@ class TaskSpace {
       if (nothingLeft && protectedTabCount === 0) {
         await this.#services.closeTaskSpace();
         recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
+        clearMcpFinishedWithKept(this.id);
         await this.#discardTerminalState();
         return {
           spaceId: this.spaceId,
@@ -1548,6 +1583,14 @@ class TaskSpace {
         pages: kept,
         createdByUser: this.createdBy === "user",
       });
+      if (
+        this.createdBy !== "user" &&
+        kept.some((page) => page.openedBy === "agent")
+      ) {
+        recordMcpFinishedWithKept(this.id);
+      } else {
+        clearMcpFinishedWithKept(this.id);
+      }
       await this.#discardTerminalState({ retain: true });
       return {
         spaceId: this.spaceId,
@@ -1604,6 +1647,9 @@ class TaskSpace {
   async [rollbackCreatedTaskSpaceToken](): Promise<void> {
     await this.#services.gate.withSpace(this.spaceId, async () => {
       await this.#services.closeTaskSpace();
+      if (isMcpTurn())
+        recordRoundSpaceStatus(this.id, { state: "closed", pages: [] });
+      clearMcpFinishedWithKept(this.id);
       await this.#discardTerminalState();
     });
   }
@@ -1611,7 +1657,7 @@ class TaskSpace {
   async #discardTerminalState(
     options: { retain?: boolean } = {},
   ): Promise<void> {
-    this.#finished = true;
+    this.#finished = options.retain ? "retained" : "closed";
     if (options.retain) {
       await this.#services.ledger.retainForUser(this.spaceId);
     } else {
@@ -1647,7 +1693,9 @@ class TaskSpace {
     }
     if (this.ownership !== "agent") {
       return new Error(
-        `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages, and only when the user continues this task`,
+        isMcpTurn()
+          ? `${error.message}. The user controls this workspace. ${mcpTakeOverGuidance(this.id)}`
+          : `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages, and only when the user continues this task`,
         { cause: error },
       );
     }
@@ -1858,6 +1906,8 @@ class TaskSpace {
         signal,
       },
     );
+    signal?.throwIfAborted();
+    checkTurn();
     if (before) {
       const knownTargets = new Set(
         Object.values(before.pages).map((page) => page.targetId),
@@ -2035,6 +2085,7 @@ function recordDiscoveredPage(
   openerLabel?: string,
   url?: string,
 ): void {
+  if (sessionTurn.getStore()?.signal.aborted) return;
   recordUnhandledPage({
     spaceId,
     targetId: page.targetId,
@@ -2145,7 +2196,7 @@ class FileChooser {
   }
 }
 
-/** A Page download backed by a round-local artifact. */
+/** A Page download backed by a temporary file owned by this runtime. */
 class Download {
   readonly #pageHandle: Page;
   readonly #artifact: DownloadArtifact;
@@ -2265,9 +2316,10 @@ class Page {
     const page = await this.#resolve();
     const deadline = startedAt + timeoutMs;
     const host = navigationTimeoutHost(url);
-    try {
-      const { receipt } = await this.#runActionBoundary(
-        page,
+    const runNavigate = (target: PageTarget) => {
+      const remainingMs = Math.max(1, deadline - this.#services.now());
+      return this.#runActionBoundary(
+        target,
         async (sessionId) => {
           await navigateInPage(this.#services, sessionId, url, {
             referer: options.referer,
@@ -2277,8 +2329,25 @@ class Page {
             startedAt,
           });
         },
-        { inputAction: false, sessionTimeoutMs: timeoutMs },
+        { inputAction: false, sessionTimeoutMs: remainingMs },
       );
+    };
+    try {
+      let result: { value: void; receipt: PageActionReceipt };
+      try {
+        result = await runNavigate(page);
+      } catch (error) {
+        if (
+          !isExtensionCdpBlockedError(error) ||
+          isExtensionNewTabUrl(url.trim()) ||
+          /^\s*chrome-extension:/i.test(url)
+        ) {
+          throw error;
+        }
+        const replaced = await this.#replaceExtensionNewTab(page, deadline);
+        if (!replaced) throw error;
+        result = await runNavigate(replaced);
+      }
       if (host) {
         clearHostNavigationTimeout(
           this.#services.hostNavigationTimeouts,
@@ -2286,7 +2355,7 @@ class Page {
           host,
         );
       }
-      return receipt;
+      return result.receipt;
     } catch (error) {
       if (
         host &&
@@ -2608,11 +2677,14 @@ class Page {
     // Subscribe synchronously so the common `const pending = waitForEvent();
     // await click()` pattern cannot miss a popup created by the click.
     return new Promise<Page>((resolve, reject) => {
+      const signal = isMcpTurn() ? sessionTurn.getStore().signal : undefined;
+      const onAbort = () => finish(() => reject(signal.reason));
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (operation: () => void) => {
         if (settled) return;
         settled = true;
+        signal?.removeEventListener("abort", onAbort);
         unsubscribe();
         unregister();
         if (timer) clearTimeout(timer);
@@ -2636,6 +2708,8 @@ class Page {
       const unregister = onAmbientCleanup(() =>
         finish(() => reject(new Error("the site plugin was cancelled"))),
       );
+      if (signal?.aborted) return onAbort();
+      signal?.addEventListener("abort", onAbort, { once: true });
       timer = setTimeout(() => {
         finish(() =>
           reject(
@@ -2683,7 +2757,7 @@ class Page {
       let armed: ArmedDownload | undefined;
       try {
         armed = await pending.arm;
-        const artifact = await armed.interception.event;
+        const artifact = await abortableWait(armed.interception.event);
         const active = artifact.finished.finally(() => {
           if (this.#waiters.activeDownload === active) {
             this.#waiters.activeDownload = undefined;
@@ -3014,12 +3088,19 @@ class Page {
     );
   }
 
-  async screenshot(options: PageScreenshotOptions = {}): Promise<string> {
+  async screenshot(
+    options: PageScreenshotOptions = {},
+  ): Promise<string | Buffer> {
     validatePublicApiOptions("Page.screenshot", options);
-    const { path, fullPage, ...captureOptions } = options;
+    const { path, fullPage, emit, ...captureOptions } = options;
     if (path !== undefined) {
       assertAbsoluteFilePath(path, "page.screenshot path");
     }
+    const mcp = isMcpTurn();
+    const onCapture =
+      mcp && emit !== false
+        ? reserveScreenshot(this.spaceId, this.label)
+        : undefined;
     const page = await this.#resolve();
     return this.#withPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
@@ -3029,6 +3110,7 @@ class Page {
           ? captureOptions
           : { ...captureOptions, full: fullPage },
         sessionId,
+        mcp ? { emit: onCapture } : undefined,
       );
     });
   }
@@ -3271,7 +3353,7 @@ class Page {
       let armed: ArmedFileChooser | undefined;
       try {
         armed = await pending.arm;
-        const event = await armed.interception.event;
+        const event = await abortableWait(armed.interception.event);
         return new FileChooser(this.#services, armed, event);
       } catch (error) {
         if (armed) await armed.interception.dispose(asError(error));
@@ -3352,10 +3434,114 @@ class Page {
     });
   }
 
+  /**
+   * Stopgap until ego lite creates a TaskSpace's initial tab at `about:blank`
+   * (or supports navigating an extension-overridden New Tab natively): when a
+   * profile installs a New Tab extension, `createTaskSpace()`'s default `p1`
+   * tab blocks CDP attach. Replace that initial agent tab in place with a
+   * clean `about:blank` tab on `goto()` without weakening CDP extension
+   * blocking or consuming an extra Page label/budget slot.
+   */
+  async #replaceExtensionNewTab(
+    page: PageTarget,
+    deadline: number,
+  ): Promise<PageTarget | undefined> {
+    if (
+      this.#openedBy !== "agent" ||
+      this.#task.ownership !== "agent" ||
+      this.#waiters.download ||
+      typeof this.#services.ledger.replaceAgentPageTarget !== "function"
+    ) {
+      return undefined;
+    }
+    return this.#services.gate.withSpace(this.spaceId, async () => {
+      const entry = await this.#services.ledger
+        .getPage(this.spaceId, this.label)
+        .catch(() => undefined);
+      if (
+        !entry ||
+        entry.targetId !== page.targetId ||
+        entry.openedBy !== "agent"
+      ) {
+        return undefined;
+      }
+      const tabs = await this.#services.listTabs();
+      const liveTab = tabs.find((tab) => tab.targetId === page.targetId);
+      if (!liveTab || !isExtensionNewTabUrl(liveTab.url)) {
+        return undefined;
+      }
+
+      const replacementTargetId = await this.#services.createTab("about:blank");
+      const existedBeforeCreate = tabs.some(
+        (tab) => tab.targetId === replacementTargetId,
+      );
+      let updated: ManagedPage;
+      try {
+        updated = await this.#services.ledger.replaceAgentPageTarget!(
+          this.spaceId,
+          this.label,
+          page.targetId,
+          replacementTargetId,
+        );
+      } catch (error) {
+        if (!existedBeforeCreate) {
+          await this.#services
+            .cdp("Target.closeTarget", { targetId: replacementTargetId })
+            .catch(() => {});
+          this.#services.invalidateSession(replacementTargetId);
+        }
+        throw error;
+      }
+
+      this.#services.invalidateSession(page.targetId);
+      this.#services.pageRefs.clear(page.targetId);
+      this.#services.pageRefs.clear(replacementTargetId);
+      forgetPageNotice(this.spaceId, page.targetId);
+      this.#targetId = replacementTargetId;
+      markPageObserved(this.spaceId, replacementTargetId);
+      this.#services.setPreferredTarget(replacementTargetId);
+      addRoundStatusPage(this.spaceId, {
+        label: updated.label,
+        title: "",
+        targetId: replacementTargetId,
+        openedBy: updated.openedBy,
+        createdInTask: updated.createdInTask,
+      });
+
+      // replaceAgentPageTarget atomically recorded page.targetId as an
+      // agent-owned unmanaged target before closing it, so even a hard stop or
+      // failed close leaves durable ownership tracking until reconcile prunes it.
+      try {
+        const result = await this.#services.cdp("Target.closeTarget", {
+          targetId: page.targetId,
+        });
+        if (result?.success === true) {
+          await waitForTargetToDisappear(
+            this.#services,
+            page.targetId,
+            Math.min(
+              PAGE_CLOSE_CONFIRM_TIMEOUT_MS,
+              Math.max(0, deadline - this.#services.now()),
+            ),
+          );
+        }
+      } catch (error) {
+        if (isEgoHardStopError(error)) throw error;
+        checkTurn();
+      }
+
+      return { spaceId: this.spaceId, targetId: replacementTargetId };
+    });
+  }
+
   async #resolve(mode?: "snapshot"): Promise<PageTarget> {
-    if (this.#task[finishedTaskToken]) {
+    checkTurn();
+    const finished = this.#task[finishedTaskToken];
+    if (finished) {
       throw new Error(
-        `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
+        isMcpTurn()
+          ? finishedPageMcpMessage(this.spaceId, this.label, finished)
+          : `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`,
       );
     }
     this.#task[touchRoundToken]();
@@ -3364,6 +3550,7 @@ class Page {
       .catch(async (error) => {
         throw await this.#task[describeMissingPageToken](this.label, error);
       });
+    checkTurn();
     this.#targetId = entry.targetId;
     this.#openedBy = entry.openedBy;
     markPageObserved(this.spaceId, entry.targetId);
@@ -4965,6 +5152,32 @@ function assertUrl(url: string): void {
   }
 }
 
+function isExtensionCdpBlockedError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /blocks CDP access to all extensions/i.test(error.message)
+  );
+}
+
+function isExtensionNewTabUrl(url: string | undefined): boolean {
+  if (typeof url !== "string") return false;
+  const lower = url.toLowerCase();
+  return (
+    lower === "" ||
+    lower === "chrome://newtab/" ||
+    lower === "chrome://newtab" ||
+    lower.startsWith("chrome-extension://")
+  );
+}
+
+function isEgoHardStopError(error: unknown): boolean {
+  const code = egoErrorCode(error);
+  return (
+    code === "EGO_TASK_SPACE_USER_IN_CONTROL" ||
+    code === "EGO_TASK_SPACE_INACTIVE"
+  );
+}
+
 function asError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
 }
@@ -5091,6 +5304,30 @@ function isThenable(value: unknown): boolean {
   );
 }
 
+function finishedPageMcpMessage(
+  spaceId: number,
+  label: string,
+  finished: "closed" | "retained",
+): string {
+  const turnState = sessionTurn.getStore()?.observedTasks?.get(spaceId);
+  if (turnState === "finished") {
+    if (finished === "retained" && isMcpFinishedWithKept(spaceId)) {
+      return `This Page belongs to a finished task (workspace ${spaceId}). Do not use Pages after task.finish() in the same round; in a later round, re-open the workspace with await takeOverTaskSpace(${spaceId}) and get a fresh Page handle (do not open a duplicate workspace).`;
+    }
+    return "This Page belongs to a finished task. Do not use Pages after task.finish() in the same round; get fresh authorization before starting a new task.";
+  }
+  if (finished === "closed") {
+    return "This Page belongs to a finished task. Get fresh authorization before starting a new task.";
+  }
+  if (isMcpFinishedWithKept(spaceId)) {
+    return `This Page belongs to a finished task (workspace ${spaceId}). Re-open the workspace with await takeOverTaskSpace(${spaceId}) and get a fresh Page handle (do not open a duplicate workspace).`;
+  }
+  if (turnState === "used") {
+    return `This Page belongs to a finished task (workspace ${spaceId}). Get a fresh Page handle from your active task (for example, task.page(${JSON.stringify(label)}) or task.pages()) instead of reusing the old Page variable.`;
+  }
+  return `This Page belongs to a finished task (workspace ${spaceId}). Only if the user explicitly asks to continue here, re-open the workspace with await takeOverTaskSpace(${spaceId}) and get a fresh Page handle (do not open a duplicate workspace).`;
+}
+
 function pageBudgetError(
   task: TaskSpace,
   limit: number,
@@ -5112,6 +5349,7 @@ function pageBudgetError(
     limit,
     [
       `Page budget reached (${entries.length}/${limit}) in space ${JSON.stringify(task.name)}.`,
+      'Close finished Pages with await page.close(), and reuse existing Pages (createTaskSpace() already opens task.page("p1")) instead of opening extra tabs.',
       "",
       ...lines,
       "",
@@ -5147,9 +5385,15 @@ function compactPageTitle(value: string): string {
   return compact.length > 80 ? `${compact.slice(0, 77)}...` : compact;
 }
 
+const DEFAULT_PAGE_BUDGET = 12;
+
 function configuredPageBudget(): number {
-  const configured = Number(process.env.EGO_BROWSER_PAGE_BUDGET || 8);
-  return Number.isInteger(configured) && configured > 0 ? configured : 8;
+  const configured = Number(
+    process.env.EGO_BROWSER_PAGE_BUDGET || DEFAULT_PAGE_BUDGET,
+  );
+  return Number.isInteger(configured) && configured > 0
+    ? configured
+    : DEFAULT_PAGE_BUDGET;
 }
 
 const REPEATED_HOST_TIMEOUT_THRESHOLD = 2;

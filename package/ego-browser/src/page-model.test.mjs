@@ -1235,9 +1235,10 @@ test("background target discovery adopts a delayed popup and reports its opener"
       },
     });
 
-    // The ledger write can become visible before discovery publishes its notice.
-    await fixture.services.gate.withSpace(7, () => undefined);
     const adopted = await waitForLedgerTarget(ledger, 7, "target-delayed");
+    // Wait for discovery to enter the gate before waiting for it to leave.
+    // Its ledger write can become visible before it publishes the notice.
+    await fixture.services.gate.withSpace(7, () => undefined);
     assert.equal(adopted.label, "p2");
     assert.deepEqual(consumeUnhandledPageNotices(), [
       {
@@ -2108,7 +2109,7 @@ test("the round status reports finish results without reading the space again", 
     await task.finish({ keep: [p1.label] });
     assert.equal(
       await roundStatusLine(),
-      '[7 "research" finished: p1 "https://example.test/one" | kept p1 for the user; when the user is done with it, claim the space and call finish({ keep: [] })]',
+      '[7 "research" finished: p1 "https://example.test/one" | kept p1 for the user; when the user is done with it (including when they indicate they no longer need the page or cancel), claim the space and call finish({ keep: [] })]',
     );
 
     const { task: claimed } = finishFixtureTask(fixture, lifecycleCalls);
@@ -2149,7 +2150,7 @@ test("the round status suggests reusing a Page once the task has five open", asy
     assert.match(
       await roundStatusLine(),
       new RegExp(
-        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); to save RAM, consider reusing ones you have already used with goto\\(\\) or closing them with page\\.close\\(\\)\\]$`,
+        `\\(user\\).* \\| you opened 5 Pages \\(${labels}\\); keep at most 5 open — close finished extra Pages with page\\.close\\(\\) or reuse them with goto\\(\\)\\]$`,
       ),
       "the Page kept by finish() and the user's Page are not offered",
     );
@@ -2382,7 +2383,7 @@ test("finish keep all reports every kept Page in the status line", async () => {
     assert.equal(receipt.preservedUnmanagedCount, 0);
     assert.match(
       capturedRoundOutput(),
-      / finished: p1 "[^"]*", p2 "[^"]*" \(user\) \| kept p1 for the user; when the user is done with it, .*\]\n$/,
+      / finished: p1 "[^"]*", p2 "[^"]*" \(user\) \| kept p1 for the user; when the user is done with it \(including when they indicate they no longer need the page or cancel\), .*\]\n$/,
     );
   });
 });
@@ -9612,9 +9613,17 @@ test("newPage rejects before creating a tab when the managed budget is full", as
     await assert.rejects(
       () => openTestPage(task, "https://example.test/third"),
       (error) => {
+        assert.equal(error.name, "PageBudgetError");
+        assert.equal(error.code, "EGO_PAGE_BUDGET_REACHED");
+        assert.equal(error.spaceId, 7);
+        assert.equal(error.limit, 2);
         assert.match(
           error.message,
           /Page budget reached \(2\/2\) in space "research"/,
+        );
+        assert.match(
+          error.message,
+          /Close finished Pages with await page\.close\(\), and reuse existing Pages \(createTaskSpace\(\) already opens task\.page\("p1"\)\)/,
         );
         assert.match(error.message, /p1\s+"https:\/\/example\.test\/first"/);
         assert.match(
@@ -9662,6 +9671,67 @@ test("a tab closed outside the runtime frees budget on the next newPage", async 
       /page p1 was closed/,
     );
   });
+});
+
+test("configured page budget silently defaults to 12 and still honors EGO_BROWSER_PAGE_BUDGET", async () => {
+  const previous = process.env.EGO_BROWSER_PAGE_BUDGET;
+  try {
+    delete process.env.EGO_BROWSER_PAGE_BUDGET;
+    await withFixture(async (fixture) => {
+      const task = taskForRound(fixture, "round-a");
+      for (let index = 0; index < 12; index += 1) {
+        await openTestPage(task, `https://example.test/page-${index + 1}`);
+      }
+      await assert.rejects(
+        () => openTestPage(task, "https://example.test/page-13"),
+        (error) => {
+          assert.equal(error.code, "EGO_PAGE_BUDGET_REACHED");
+          assert.equal(error.limit, 12);
+          assert.match(error.message, /Page budget reached \(12\/12\)/);
+          return true;
+        },
+      );
+    });
+
+    process.env.EGO_BROWSER_PAGE_BUDGET = "0";
+    await withFixture(async (fixture) => {
+      const task = taskForRound(fixture, "round-a");
+      for (let index = 0; index < 12; index += 1) {
+        await openTestPage(task, `https://example.test/fallback-${index + 1}`);
+      }
+      await assert.rejects(
+        () => openTestPage(task, "https://example.test/fallback-13"),
+        (error) => {
+          assert.equal(error.code, "EGO_PAGE_BUDGET_REACHED");
+          assert.equal(error.limit, 12);
+          return true;
+        },
+      );
+    });
+
+    process.env.EGO_BROWSER_PAGE_BUDGET = "3";
+    await withFixture(async (fixture) => {
+      const task = taskForRound(fixture, "round-a");
+      for (let index = 0; index < 3; index += 1) {
+        await openTestPage(task, `https://example.test/override-${index + 1}`);
+      }
+      await assert.rejects(
+        () => openTestPage(task, "https://example.test/override-4"),
+        (error) => {
+          assert.equal(error.code, "EGO_PAGE_BUDGET_REACHED");
+          assert.equal(error.limit, 3);
+          assert.match(error.message, /Page budget reached \(3\/3\)/);
+          return true;
+        },
+      );
+    });
+  } finally {
+    if (previous === undefined) {
+      delete process.env.EGO_BROWSER_PAGE_BUDGET;
+    } else {
+      process.env.EGO_BROWSER_PAGE_BUDGET = previous;
+    }
+  }
 });
 
 test("newPage never closes a managed page when native returns its target again", async () => {
@@ -10700,5 +10770,317 @@ test("Page.goto suggests switching sources after repeated timeouts to the same h
         return true;
       },
     );
+  });
+});
+
+test("Page.goto transparently swaps an agent-created extension New Tab p1 without consuming a new label or budget slot", async () => {
+  await withFixture(async (fixture) => {
+    const extensionBlockError =
+      "ego-browser blocks CDP access to all extensions by default. If an extension replaces your homepage or New Tab page, use const page = await task.newPage() instead.";
+    fixture.addExternalTab("target-ext-newtab", "chrome://newtab/", {
+      active: true,
+    });
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const blockedEnsureSession = async (targetId, timeoutMs) => {
+      if (targetId === "target-ext-newtab") {
+        throw new Error(extensionBlockError);
+      }
+      return fixture.services.ensureSession(targetId, timeoutMs);
+    };
+    const gate = new NativeOperationGate({
+      async selectSpace(spaceId) {
+        await fixture.gate.withSpace(spaceId, () => {});
+      },
+      ensureSession: blockedEnsureSession,
+    });
+    const task = taskForRound(fixture, "round-ext-newtab", {
+      ledger,
+      gate,
+      ensureSession: blockedEnsureSession,
+    });
+    await initializeTaskSpaceHandle(task, { created: true });
+
+    const page = task.page("p1");
+    await page.goto("https://example.test/ok");
+
+    assert.equal(page.label, "p1");
+    assert.notEqual(page.targetId, "target-ext-newtab");
+    assert.equal(page.openedBy, "agent");
+    assert.equal(fixture.tabs.has("target-ext-newtab"), false);
+    assert.equal(fixture.tabs.size, 1);
+    assert.equal(
+      fixture.tabs.get(page.targetId)?.url,
+      "https://example.test/ok",
+    );
+
+    const pages = await task.pages();
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].label, "p1");
+    assert.equal(pages[0].targetId, page.targetId);
+
+    const stored = await ledger.read(7);
+    assert.deepEqual(stored.usedLabels, ["p1"]);
+    assert.equal(stored.nextLabel, 2);
+    assert.equal(stored.pages.p1.createdInTask, true);
+
+    const next = await task.newPage();
+    assert.equal(next.label, "p2");
+  });
+});
+
+test("Page.goto does not swap user-origin extension tabs, ordinary web pages, extension destinations, or non-goto calls", async () => {
+  await withFixture(async (fixture) => {
+    const extensionBlockError =
+      "ego-browser blocks CDP access to all extensions by default. If an extension replaces your homepage or New Tab page, use const page = await task.newPage() instead.";
+    fixture.addExternalTab(
+      "target-user-ext",
+      "chrome-extension://ext-id/newtab.html",
+      { active: true },
+    );
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const blockedTargets = new Set(["target-user-ext"]);
+    const blockedEnsureSession = async (targetId, timeoutMs) => {
+      if (blockedTargets.has(targetId)) {
+        throw new Error(extensionBlockError);
+      }
+      return fixture.services.ensureSession(targetId, timeoutMs);
+    };
+    const gate = new NativeOperationGate({
+      async selectSpace(spaceId) {
+        await fixture.gate.withSpace(spaceId, () => {});
+      },
+      ensureSession: blockedEnsureSession,
+    });
+    const task = taskForRound(fixture, "round-ext-guards", {
+      ledger,
+      gate,
+      ensureSession: blockedEnsureSession,
+    });
+    await initializeTaskSpaceHandle(task);
+    await captureTaskSpaceUserBoundary(task);
+
+    // 1. User/unknown-origin extension tab must never be swapped or closed.
+    const userTab = task.page("p1");
+    assert.equal(userTab.label, "p1");
+    await assert.rejects(
+      () => userTab.goto("https://example.test/ok"),
+      /blocks CDP access to all extensions/i,
+    );
+    assert.equal(userTab.openedBy, "unknown");
+    assert.equal(fixture.tabs.has("target-user-ext"), true);
+    assert.equal(
+      fixture.calls.filter(([kind]) => kind === "createTab").length,
+      0,
+    );
+
+    // 2. Agent extension tab still blocks snapshot() and navigating to chrome-extension://.
+    fixture.addExternalTab("target-agent-ext", "chrome://newtab/");
+    blockedTargets.add("target-agent-ext");
+    const agentExt = await ledger.addPage(7, "target-agent-ext", {
+      openedBy: "agent",
+    });
+    const agentExtPage = task.page(agentExt.label);
+    await assert.rejects(
+      () => agentExtPage.snapshot(),
+      /blocks CDP access to all extensions/i,
+    );
+    await assert.rejects(
+      () => agentExtPage.goto("chrome-extension://ext-id/options.html"),
+      /blocks CDP access to all extensions/i,
+    );
+    assert.equal(fixture.tabs.has("target-agent-ext"), true);
+    assert.equal(
+      fixture.calls.filter(([kind]) => kind === "createTab").length,
+      0,
+    );
+
+    // 3. Ordinary web URL must never be swapped even if attach throws the extension error.
+    fixture.addExternalTab("target-web", "https://example.test/existing");
+    blockedTargets.add("target-web");
+    const webPageEntry = await ledger.addPage(7, "target-web", {
+      openedBy: "agent",
+    });
+    await assert.rejects(
+      () => task.page(webPageEntry.label).goto("https://example.test/next"),
+      /blocks CDP access to all extensions/i,
+    );
+    assert.equal(fixture.tabs.has("target-web"), true);
+    assert.equal(
+      fixture.calls.filter(([kind]) => kind === "createTab").length,
+      0,
+    );
+  });
+});
+
+test("Page.goto extension New Tab swap rolls back replacement tab on ledger failure and keeps unclosed old target unmanaged", async () => {
+  await withFixture(async (fixture) => {
+    const extensionBlockError =
+      "ego-browser blocks CDP access to all extensions by default.";
+    fixture.addExternalTab("target-ext-1", "", { active: true });
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const blockedEnsureSession = async (targetId, timeoutMs) => {
+      if (targetId === "target-ext-1") {
+        throw new Error(extensionBlockError);
+      }
+      return fixture.services.ensureSession(targetId, timeoutMs);
+    };
+    const gate = new NativeOperationGate({
+      async selectSpace(spaceId) {
+        await fixture.gate.withSpace(spaceId, () => {});
+      },
+      ensureSession: blockedEnsureSession,
+    });
+
+    // 1. Ledger failure rolls back the newly created about:blank tab.
+    let failReplaceOnce = true;
+    const origReplaceAgentPageTarget =
+      ledger.replaceAgentPageTarget.bind(ledger);
+    ledger.replaceAgentPageTarget = async (...args) => {
+      if (failReplaceOnce) {
+        failReplaceOnce = false;
+        throw new Error("simulated ledger conflict");
+      }
+      return origReplaceAgentPageTarget(...args);
+    };
+    const task1 = taskForRound(fixture, "round-ext-rollback", {
+      ledger,
+      gate,
+      ensureSession: blockedEnsureSession,
+    });
+    await initializeTaskSpaceHandle(task1, { created: true });
+    await assert.rejects(
+      () => task1.page("p1").goto("https://example.test/fail"),
+      /simulated ledger conflict/,
+    );
+    assert.deepEqual([...fixture.tabs.keys()], ["target-ext-1"]);
+    assert.equal((await ledger.read(7)).pages.p1.targetId, "target-ext-1");
+
+    // 2. If Target.closeTarget fails for the old extension tab, keep it unmanaged
+    //    so reconcilePages does not adopt it as a duplicate p2 Page.
+    const baseCdp = fixture.services.cdp;
+    const task2 = taskForRound(fixture, "round-ext-unclosed", {
+      ledger,
+      gate,
+      ensureSession: blockedEnsureSession,
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (
+          method === "Target.closeTarget" &&
+          params?.targetId === "target-ext-1"
+        ) {
+          return { success: false };
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    const p1 = task2.page("p1");
+    await p1.goto("https://example.test/recovered");
+
+    const pages = await task2.pages();
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].label, "p1");
+    assert.equal(pages[0].targetId, p1.targetId);
+    assert.equal(
+      (await ledger.read(7)).unmanagedTargets["target-ext-1"],
+      "agent",
+    );
+  });
+});
+
+test("Page.goto extension New Tab swap preserves monotonic ref ids and tracks old target even on user-control hard stop", async () => {
+  await withFixture(async (fixture) => {
+    const extensionBlockError =
+      "ego-browser blocks CDP access to all extensions by default.";
+    fixture.addExternalTab("target-ext-refs", "chrome-extension://ext/page", {
+      active: true,
+    });
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const blockedEnsureSession = async (targetId, timeoutMs) => {
+      if (targetId === "target-ext-refs" || targetId === "target-ext-stop") {
+        throw new Error(extensionBlockError);
+      }
+      return fixture.services.ensureSession(targetId, timeoutMs);
+    };
+    const gate = new NativeOperationGate({
+      async selectSpace(spaceId) {
+        await fixture.gate.withSpace(spaceId, () => {});
+      },
+      ensureSession: blockedEnsureSession,
+    });
+    const task = taskForRound(fixture, "round-ext-refs", {
+      ledger,
+      gate,
+      ensureSession: blockedEnsureSession,
+    });
+    await initializeTaskSpaceHandle(task, { created: true });
+
+    // Seed saved refs as if p1 had a prior snapshot before landing on an extension page.
+    await ledger.setPageRefs(7, "p1", {
+      nextRef: 22,
+      refs: [
+        {
+          refId: "21",
+          backendNodeId: 21,
+          documentId: "old-doc",
+          active: true,
+        },
+      ],
+    });
+
+    const page = task.page("p1");
+    await page.goto("https://example.test/after-swap");
+
+    // Old ref @21 must stay stale and never address the replacement page.
+    await assert.rejects(
+      () => page.click("@21"),
+      /Stale ref: @21; take a new snapshot/,
+    );
+
+    // Next snapshot allocates from nextRef (22), never reusing @21 even with matching backendNodeId.
+    const snap = await page.snapshot();
+    assert.match(snap, /snapshot:https:\/\/example\.test\/after-swap/);
+    const afterSnap = await ledger.getPage(7, "p1");
+    assert.ok(afterSnap.refs);
+    assert.equal(afterSnap.refs.nextRef, 23);
+    assert.equal(
+      afterSnap.refs.refs.find((ref) => ref.refId === "21")?.active,
+      false,
+    );
+    assert.equal(
+      afterSnap.refs.refs.find((ref) => ref.refId === "22")?.active,
+      true,
+    );
+
+    // Hard stop during Target.closeTarget still leaves old target tracked as agent unmanaged.
+    fixture.addExternalTab("target-ext-stop", "chrome://newtab/");
+    const stopEntry = await ledger.addPage(7, "target-ext-stop", {
+      openedBy: "agent",
+    });
+    const baseCdp = fixture.services.cdp;
+    const stopTask = taskForRound(fixture, "round-ext-stop", {
+      ledger,
+      gate,
+      ensureSession: blockedEnsureSession,
+      async cdp(method, params, sessionId, timeoutMs) {
+        if (
+          method === "Target.closeTarget" &&
+          params?.targetId === "target-ext-stop"
+        ) {
+          const err = new Error("user took control");
+          err.error_code = "EGO_TASK_SPACE_USER_IN_CONTROL";
+          throw err;
+        }
+        return baseCdp(method, params, sessionId, timeoutMs);
+      },
+    });
+    await assert.rejects(
+      () => stopTask.page(stopEntry.label).goto("https://example.test/stop"),
+      (error) => error.error_code === "EGO_TASK_SPACE_USER_IN_CONTROL",
+    );
+    const storedAfterStop = await ledger.read(7);
+    assert.notEqual(
+      storedAfterStop.pages[stopEntry.label]?.targetId,
+      "target-ext-stop",
+    );
+    assert.equal(storedAfterStop.unmanagedTargets["target-ext-stop"], "agent");
   });
 });

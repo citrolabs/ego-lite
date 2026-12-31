@@ -5,6 +5,119 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+test("a session delivers each script's output before the next script starts", () => {
+  const script = `
+    import "./index.js";
+    import { markHardStop, registerRoundFinalizer } from "./output-sink.js";
+    import { touchRoundSpace } from "./round-status.js";
+
+    // Like ego-browser nodejs --session, await the end listeners before
+    // collecting the streams and reusing the same JavaScript environment.
+    const delimiter = process.stdout.write.bind(process.stdout, "|");
+    let id = 0;
+    async function run(body, thrown = false) {
+      process.emit("ego:script-start", { id: ++id });
+      await body();
+      await Promise.all(process.listeners("ego:script-end").map(
+        (listener) => listener({ id, thrown }),
+      ));
+      // Native code prints the final value only after the end listeners.
+      if (!thrown) {
+        await new Promise(done => process.stdout.write("implicit value", done));
+      }
+      delimiter();
+      process.stderr.write("|");
+    }
+
+    let x, release, late;
+    const log = console.log;
+    await run(() => {
+      x = 41;
+      console.log(x);
+      console.warn("first");
+      touchRoundSpace(7, "demo", async () => ({ state: "ready", pages: [] }));
+    });
+    await run(() => console.log(++x));
+    await run(() => {});
+    await run(() => process.stdout.write("explicit"));
+    await run(() => {
+      cliLog("partial");
+      registerRoundFinalizer(async () => ({ text: "skip on throw" }));
+    }, true);
+    await run(() => {
+      console.log("private");
+      markHardStop("paused");
+      console.error("private");
+    });
+    await run(() => {
+      console.info(x);
+      late = new Promise(resolve => { release = resolve }).then(() => {
+        log("late");
+        cliLog("late");
+        console.warn("late");
+        registerRoundFinalizer(async () => ({ text: "late hint" }));
+        markHardStop("late stop");
+      });
+    });
+    await run(async () => {
+      release();
+      await late;
+      log("current");
+    });
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "--eval", script],
+    { cwd: new URL("../dist/src/", import.meta.url), encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const stderr = result.stderr.split("|");
+  assert.deepEqual(
+    result.stdout.split("|").map((out, i) => [out, stderr[i]]),
+    [
+      ['41\n[7 "demo" ready]\n', "[warn] first\n"],
+      ["42\n", ""],
+      ["", ""],
+      ["explicit", ""],
+      ["partial\n", ""],
+      ["", "paused\n"],
+      ["42\n", ""],
+      ["current\n", ""],
+      ["", ""], // No replay on exit.
+    ],
+  );
+});
+
+test("saved native bindings stay blocked until a fresh turn calls them", () => {
+  const script = `
+    globalThis.ego = {
+      listTaskSpaces: () => ({ taskSpaces: [] }),
+      listProfiles: async () => ({ error: "manual_takeover", error_code: "EGO_TASK_SPACE_USER_IN_CONTROL" }),
+    };
+    await import("./index.js");
+    const end = process.listeners("ego:script-end")[0];
+    process.emit("ego:script-start", { id: 1 });
+    const saved = ego.listTaskSpaces.bind(ego);
+    console.log("private");
+    try { await profiles(); } catch {}
+    let blocked = false;
+    try { saved(); } catch { blocked = true; }
+    await end({ id: 1, thrown: true });
+    process.stderr.write("private stack");
+    process.emit("ego:script-start", { id: 2 });
+    console.log(blocked, saved().taskSpaces.length);
+    await end({ id: 2, thrown: false });
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "--eval", script],
+    { cwd: new URL("../dist/src/", import.meta.url), encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "true 0\n");
+  assert.equal(result.stderr, "[ego-browser:stopped] USER_CONTROL\n");
+});
+
 test("disposeEgoSdk releases native callbacks and rejects pending CDP work", () => {
   const sdkUrl = new URL("../dist/src/index.js", import.meta.url).href;
   const runtimeUrl = new URL("../dist/src/browser-runtime.js", import.meta.url)

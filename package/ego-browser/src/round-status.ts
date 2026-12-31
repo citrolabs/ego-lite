@@ -1,4 +1,12 @@
 import type { UnhandledPageNotice } from "./page-discovery.js";
+import {
+  checkTurn,
+  isMcpTurn,
+  pruneMcpFinishedWithKept,
+  sessionTurn,
+  stopIfTaskEnded,
+  stopTurn,
+} from "./session-turn.js";
 
 /**
  * Round-end browser status: one line listing the task spaces the script
@@ -12,8 +20,8 @@ import type { UnhandledPageNotice } from "./page-discovery.js";
  * the other states list none (the user's tabs are not read). A `ready` space
  * where the agent has many Pages open for the task ends with a suggestion to
  * reuse or close them, and a `finished` space of the agent's that keeps its
- * Pages says to close them once the user is done. Like the rest of the round
- * output, this state is per process.
+ * Pages says to close them once the user is done. Only spaces touched by
+ * the current script appear, even when a session reuses Page handles.
  */
 
 export type RoundSpaceState =
@@ -70,6 +78,7 @@ const REUSE_HINT_PAGE_COUNT = 5;
 
 const touched = new Map<number, TouchedSpace>();
 const statuses = new Map<number, RoundSpaceStatus>();
+let activeRefresh: AbortController | undefined;
 /** A failed final check freezes the status and explains why it is unknown. */
 const refreshFailures = new Map<
   number,
@@ -84,8 +93,88 @@ export function touchRoundSpace(
   spaceId: number,
   name: string,
   refresh?: RoundStatusRefresher,
+  ownership?: string,
 ): void {
+  checkTurn();
   touched.set(spaceId, { name, refresh });
+  rememberRoundTask(spaceId, ownership);
+}
+
+// Control probes also use a task, but must not trigger a page refresh while
+// the user still has control.
+export function rememberRoundTask(spaceId: number, ownership?: string) {
+  const turn = sessionTurn.getStore();
+  if (
+    turn?.mcpRequestId &&
+    !turn.signal.aborted &&
+    turn.observedTasks?.get(spaceId) !== "finished" &&
+    (ownership === "agent" || ownership === "agentDelegatedToUser")
+  ) {
+    (turn.observedTasks ??= new Map()).set(spaceId, "used");
+  }
+}
+
+// The selected space is checked natively. Final refresh already reads ownership.
+export function hasOtherRoundTask(spaceId?: number): boolean {
+  const tasks = sessionTurn.getStore()?.observedTasks;
+  if (!tasks || activeRefresh) return false;
+  for (const [id, state] of tasks) {
+    if (id !== spaceId && state === "used") return true;
+  }
+  return false;
+}
+
+// Only a complete listing can confirm that a previously used window closed.
+export function confirmsClosure(spaces: { id: number }[], id: number) {
+  return spaces.every((s) => Number.isSafeInteger(s?.id) && s.id !== id);
+}
+
+// A listing may reveal a takeover before the next action. Merely seeing an
+// unrelated user-controlled space, or our own handoff, must not stop work.
+export function observeRoundOwnership(
+  spaces: { id: number; ownership?: string; createdBy?: string }[],
+  selectedSpace?: number,
+) {
+  const turn = sessionTurn.getStore();
+  if (!turn || turn.signal.aborted) return;
+  if (turn.mcpRequestId) pruneMcpFinishedWithKept(spaces);
+  for (const [id, state] of turn.observedTasks ?? []) {
+    if (state === "used" && confirmsClosure(spaces, id)) {
+      stopIfTaskEnded(id, turn);
+      return;
+    }
+  }
+  for (const space of spaces) {
+    if (space?.id == null) continue;
+    const { id, ownership } = space;
+    if (
+      selectedSpace !== undefined &&
+      (id === selectedSpace || turn.observedTasks?.get(id) !== "used")
+    )
+      continue;
+    const delegated = ownership === "agentDelegatedToUser";
+    // If this task becomes user-owned later in the same turn, it ended.
+    // A request to resume it cannot authorize a new claim.
+    if (
+      turn.mcpRequestId &&
+      (ownership === "agent" || delegated) &&
+      !turn.observedTasks?.has(id)
+    ) {
+      (turn.observedTasks ??= new Map()).set(id, "listed");
+    }
+    if (ownership === "user" && turn.observedTasks?.get(id) === "used") {
+      stopIfTaskEnded(id, turn);
+      return;
+    }
+    if (
+      delegated &&
+      touched.has(id) &&
+      statuses.get(id)?.state !== "user_control"
+    ) {
+      stopTurn(id, turn);
+      return;
+    }
+  }
 }
 
 /** Cache the latest known status; the exit path cannot read the browser. */
@@ -93,6 +182,10 @@ export function recordRoundSpaceStatus(
   spaceId: number,
   status: RoundSpaceStatus,
 ): void {
+  if (sessionTurn.getStore()?.signal.aborted) return;
+  if (status.state === "finished" || status.state === "closed") {
+    sessionTurn.getStore()?.observedTasks?.set(spaceId, "finished");
+  }
   if (refreshFailures.has(spaceId)) return;
   statuses.set(spaceId, status);
 }
@@ -103,12 +196,14 @@ export function recordRoundSpaceStatus(
  * `handOff()`, no longer holds and the round-end refresh must read the space.
  */
 export function forgetRoundSpaceStatus(spaceId: number): void {
+  checkTurn();
   statuses.delete(spaceId);
   refreshFailures.delete(spaceId);
 }
 
 /** Update a cached ready Page list after a Page was opened in this round. */
 export function addRoundStatusPage(spaceId: number, page: RoundStatusPage) {
+  if (sessionTurn.getStore()?.signal.aborted) return;
   const status = statuses.get(spaceId);
   if (status?.state !== "ready" || !status.pages) return;
   status.pages = sortPages([
@@ -119,6 +214,7 @@ export function addRoundStatusPage(spaceId: number, page: RoundStatusPage) {
 
 /** Update a cached ready Page list after a Page was closed in this round. */
 export function removeRoundStatusPage(spaceId: number, label: string) {
+  if (sessionTurn.getStore()?.signal.aborted) return;
   const status = statuses.get(spaceId);
   if (status?.state !== "ready" || !status.pages) return;
   status.pages = status.pages.filter((item) => item.label !== label);
@@ -146,6 +242,7 @@ export async function refreshRoundStatus(
     let status: RoundSpaceStatus | undefined;
     let checkFailed = false;
     if (remaining > 0) {
+      activeRefresh = controller;
       try {
         status = await withTimeout(
           space.refresh!(controller.signal),
@@ -154,6 +251,14 @@ export async function refreshRoundStatus(
       } catch {
         checkFailed = true;
       }
+      if (controller.signal.aborted) return;
+      activeRefresh = undefined;
+      // Voluntary handOff() already recorded its terminal status and is
+      // excluded from pending. Only a newly observed takeover stops the turn.
+      if (status?.state === "user_control") stopTurn(spaceId);
+      if (status?.state === "finished" || status?.state === "closed")
+        stopIfTaskEnded(spaceId);
+      if (sessionTurn.getStore()?.signal.aborted) return;
     }
     if (!status) {
       controller.abort();
@@ -215,7 +320,7 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
       const tags = pageTags(page, notice);
       return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
     });
-    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}${keptHint(status)}`;
+    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}${keptHint(spaceId, status)}`;
   });
   return {
     line: `[${parts.join("; ")}]\n`,
@@ -223,8 +328,10 @@ export function formatRoundStatus(notices: UnhandledPageNotice[]): {
   };
 }
 
-/** Clear round state. Real runs get a new process; tests can reuse one. */
+/** Clear the previous script's status and refresh callbacks. */
 export function resetRoundStatus(): void {
+  activeRefresh?.abort();
+  activeRefresh = undefined;
   touched.clear();
   statuses.clear();
   refreshFailures.clear();
@@ -244,7 +351,7 @@ function reuseHint(status: RoundSpaceStatus): string {
   const own = (status.pages ?? []).filter((page) => page.createdInTask);
   if (own.length < REUSE_HINT_PAGE_COUNT) return "";
   const labels = own.map((page) => page.label).join(", ");
-  return ` | you opened ${own.length} Pages (${labels}); to save RAM, consider reusing ones you have already used with goto() or closing them with page.close()`;
+  return ` | you opened ${own.length} Pages (${labels}); keep at most ${REUSE_HINT_PAGE_COUNT} open — close finished extra Pages with page.close() or reuse them with goto()`;
 }
 
 /**
@@ -252,12 +359,16 @@ function reuseHint(status: RoundSpaceStatus): string {
  * no other browser work, and the kept Pages then stay open for good. Say what
  * to do at the moment they are kept.
  */
-function keptHint(status: RoundSpaceStatus): string {
+function keptHint(spaceId: number, status: RoundSpaceStatus): string {
   if (status.state !== "finished" || status.createdByUser) return "";
   const kept = (status.pages ?? []).filter((page) => page.openedBy === "agent");
   if (kept.length === 0) return "";
   const labels = kept.map((page) => page.label).join(", ");
-  return ` | kept ${labels} for the user; when the user is done with ${kept.length === 1 ? "it" : "them"}, claim the space and call finish({ keep: [] })`;
+  const pronoun = kept.length === 1 ? "it" : "them";
+  const action = isMcpTurn()
+    ? `call takeOverTaskSpace(${spaceId}) and finish({ keep: [] })`
+    : "claim the space and call finish({ keep: [] })";
+  return ` | kept ${labels} for the user; when the user is done with ${pronoun} (including when they indicate they no longer need the page or cancel), ${action}`;
 }
 
 function pageTags(

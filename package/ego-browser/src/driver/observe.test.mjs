@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -10,6 +10,7 @@ import {
 } from "../../dist/src/browser-runtime.js";
 import {
   captureScreenshot,
+  captureScreenshotForSession,
   elementCenter,
   snapshot,
   snapshotText,
@@ -241,6 +242,78 @@ test("captureScreenshot clips the currently visible scrolled viewport", async ()
   }
 });
 
+test("captureScreenshot enables captureBeyondViewport for an explicit clip", async () => {
+  const restore = setOverrides({
+    async writeFile() {},
+  });
+  try {
+    await withCdpRuntime(async ({ sent }) => {
+      await captureScreenshot("/tmp/ego-browser-explicit-clip-shot.png", {
+        clip: { x: 10, y: 900, width: 400, height: 800 },
+      });
+
+      const screenshot = sent.find(
+        (request) => request.method === "Page.captureScreenshot",
+      );
+      assert.deepEqual(screenshot.params, {
+        format: "png",
+        captureBeyondViewport: true,
+        clip: {
+          x: 10,
+          y: 900,
+          width: 400,
+          height: 800,
+          scale: 0.5,
+        },
+      });
+    });
+
+    await withCdpRuntime(async ({ sent }) => {
+      await captureScreenshot("/tmp/ego-browser-explicit-clip-no-full.png", {
+        full: false,
+        clip: { x: 10, y: 900, width: 400, height: 800 },
+      });
+
+      const screenshot = sent.find(
+        (request) => request.method === "Page.captureScreenshot",
+      );
+      assert.equal(screenshot.params.captureBeyondViewport, true);
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("captureScreenshot enables captureBeyondViewport for full-page captures", async () => {
+  const restore = setOverrides({
+    async writeFile() {},
+  });
+  try {
+    await withCdpRuntime(async ({ sent }) => {
+      await captureScreenshot("/tmp/ego-browser-full-page-shot.png", {
+        full: true,
+      });
+
+      const screenshot = sent.find(
+        (request) => request.method === "Page.captureScreenshot",
+      );
+      assert.deepEqual(screenshot.params, {
+        format: "png",
+        captureBeyondViewport: true,
+        clip: {
+          x: 0,
+          y: 0,
+          width: 1600,
+          height: 3000,
+          scale: 0.5,
+        },
+      });
+    });
+  } finally {
+    restore();
+  }
+});
+
 test("captureScreenshot keeps CSS-pixel sizing when scale is explicit", async () => {
   const restore = setOverrides({
     async writeFile() {},
@@ -284,6 +357,37 @@ test("captureScreenshot creates missing parent directories", async () => {
     });
     assert.equal(await readFile(outputPath, "utf8"), "png");
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP screenshots stay in memory or overwrite the specified file", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ego-browser-mcp-shot-"));
+  const previous = globalThis.EGO_BROWSER_OUTPUT_DIR;
+  globalThis.EGO_BROWSER_OUTPUT_DIR = root;
+  try {
+    await withCdpRuntime(async ({ sent }) => {
+      const capture = (path, emit) =>
+        captureScreenshotForSession(path, {}, "session-1", { emit });
+      assert.deepEqual(await capture(), Buffer.from("png"));
+      assert.deepEqual(await readdir(root), []);
+
+      const path = join(root, "page.png");
+      await writeFile(path, "previous contents");
+      const images = [];
+      assert.equal(await capture(path, (data) => images.push(data)), path);
+      const saved = await readFile(path);
+      assert.deepEqual(saved, Buffer.from("png"));
+      assert.deepEqual(images, [saved.toString("base64")]);
+      assert.equal(
+        sent.filter(({ method }) => method === "Page.captureScreenshot").length,
+        2,
+      );
+      assert.equal(await captureScreenshot(path), path);
+    });
+  } finally {
+    if (previous === undefined) delete globalThis.EGO_BROWSER_OUTPUT_DIR;
+    else globalThis.EGO_BROWSER_OUTPUT_DIR = previous;
     await rm(root, { recursive: true, force: true });
   }
 });

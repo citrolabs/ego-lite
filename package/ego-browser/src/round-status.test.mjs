@@ -8,6 +8,7 @@ import {
   resetRoundStatus,
   touchRoundSpace,
 } from "../dist/src/round-status.js";
+import { sessionTurn } from "../dist/src/session-turn.js";
 
 function page(label, title, openedBy = "agent") {
   return { label, title, targetId: `target-${label}`, openedBy };
@@ -60,7 +61,7 @@ test("only ready and finished spaces list Pages", () => {
         state: "finished",
         pages: [page("p1", "商品详情"), page("p2", "登录", "unknown")],
       },
-      'finished: p1 "商品详情", p2 "登录" (user) | kept p1 for the user; when the user is done with it, claim the space and call finish({ keep: [] })',
+      'finished: p1 "商品详情", p2 "登录" (user) | kept p1 for the user; when the user is done with it (including when they indicate they no longer need the page or cancel), claim the space and call finish({ keep: [] })',
     ],
     [5, { state: "closed", pages: [] }, "closed"],
   ];
@@ -129,7 +130,7 @@ test("a ready space with five Pages of the current task suggests reusing one", (
   assert.equal(
     line(),
     '[7 "research" ready: p1 "p1", p2 "Sign in" (user), p3 "kept by an earlier finish()", p4 "p4", p5 "p5", p6 "p6", p7 "p7"' +
-      " | you opened 5 Pages (p1, p4, p5, p6, p7); to save RAM, consider reusing ones you have already used with goto() or closing them with page.close()]\n",
+      " | you opened 5 Pages (p1, p4, p5, p6, p7); keep at most 5 open — close finished extra Pages with page.close() or reuse them with goto()]\n",
   );
 
   recordRoundSpaceStatus(7, {
@@ -149,7 +150,7 @@ test("a finished space says to close the Pages the agent kept for the user", () 
   assert.equal(
     line(),
     '[7 "trip" finished: p1 "A", p2 "Sign in" (user), p3 "B"' +
-      " | kept p1, p3 for the user; when the user is done with them, claim the space and call finish({ keep: [] })]\n",
+      " | kept p1, p3 for the user; when the user is done with them (including when they indicate they no longer need the page or cancel), claim the space and call finish({ keep: [] })]\n",
   );
 
   recordRoundSpaceStatus(7, {
@@ -175,6 +176,60 @@ test("a finished space says to close the Pages the agent kept for the user", () 
 
   recordRoundSpaceStatus(7, { state: "ready", pages: [page("p1", "A")] });
   assert.doesNotMatch(line(), /kept/, "a ready space keeps nothing yet");
+});
+
+test("MCP turns emit keptHint using unified takeOverTaskSpace(spaceId) for agent-created spaces only", () => {
+  const mcpTurn = Object.assign(new AbortController(), {
+    mcpRequestId: "b".repeat(32),
+  });
+  sessionTurn.run(mcpTurn, () => {
+    resetRoundStatus();
+    touchRoundSpace(7, "trip");
+    recordRoundSpaceStatus(7, {
+      state: "finished",
+      pages: [page("p1", "A"), page("p2", "Sign in", "unknown")],
+    });
+    assert.equal(
+      line(),
+      '[7 "trip" finished: p1 "A", p2 "Sign in" (user)' +
+        " | kept p1 for the user; when the user is done with it (including when they indicate they no longer need the page or cancel), call takeOverTaskSpace(7) and finish({ keep: [] })]\n",
+    );
+
+    recordRoundSpaceStatus(7, {
+      state: "finished",
+      pages: [
+        page("p1", "A"),
+        page("p2", "Sign in", "unknown"),
+        page("p3", "B"),
+      ],
+    });
+    assert.equal(
+      line(),
+      '[7 "trip" finished: p1 "A", p2 "Sign in" (user), p3 "B"' +
+        " | kept p1, p3 for the user; when the user is done with them (including when they indicate they no longer need the page or cancel), call takeOverTaskSpace(7) and finish({ keep: [] })]\n",
+    );
+
+    recordRoundSpaceStatus(7, {
+      state: "finished",
+      pages: [page("p2", "Sign in", "unknown")],
+    });
+    assert.equal(
+      line(),
+      '[7 "trip" finished: p2 "Sign in" (user)]\n',
+      "only user Pages remain in MCP mode: no kept hint",
+    );
+
+    recordRoundSpaceStatus(7, {
+      state: "finished",
+      pages: [page("p1", "A")],
+      createdByUser: true,
+    });
+    assert.equal(
+      line(),
+      '[7 "trip" finished: p1 "A"]\n',
+      "a user-created space never emits keptHint in MCP mode",
+    );
+  });
 });
 
 test("refresh reads only spaces the agent may still operate", async () => {

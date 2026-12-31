@@ -112,6 +112,10 @@ test("schema-driven option validation rejects unknown and invalid fields", () =>
     /unknown option: trial\. Expected: await page\.click\(selector, \{ button\?, clickCount\?, delay\?, position\?, force\?, timeout\?, label\? \}\)/,
   );
   assert.throws(
+    () => validatePublicApiOptions("Page.screenshot", { emit: true }),
+    /unknown option: emit/,
+  );
+  assert.throws(
     () => validatePublicApiOptions("Page.screenshot", { scale: "invalid" }),
     /scale must be one of css/,
   );
